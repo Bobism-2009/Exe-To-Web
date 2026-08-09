@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Balatro — Open Court</title>
+    <link rel="stylesheet" href="style.css" />
+    <style>
+      body.boot {
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background:
+          radial-gradient(ellipse 80% 60% at 50% 20%, #1a3d38 0%, transparent 55%),
+          radial-gradient(ellipse 60% 50% at 80% 80%, #3a1a2a 0%, transparent 50%),
+          #0a0f0e;
+      }
+      .boot-card {
+        width: min(420px, 92vw);
+        text-align: center;
+        padding: 2rem 1.5rem;
+      }
+      .boot-card h1 {
+        font-size: 2.4rem;
+        letter-spacing: 0.04em;
+        margin: 0 0 0.35rem;
+      }
+      .boot-card p {
+        color: var(--muted);
+        margin: 0 0 1.25rem;
+        line-height: 1.45;
+      }
+      .boot-card a {
+        color: var(--accent);
+      }
+      #progressBar {
+        margin-top: 0.75rem;
+      }
+      #status {
+        margin-top: 0.75rem;
+        color: var(--accent);
+        min-height: 1.4em;
+      }
+      #status.error {
+        color: var(--danger);
+      }
+      .boot-actions {
+        margin-top: 1rem;
+        display: flex;
+        gap: 0.5rem;
+        justify-content: center;
+        flex-wrap: wrap;
+      }
+      .boot-actions a,
+      .boot-actions button {
+        text-decoration: none;
+      }
+    </style>
+    <script src="lib/data.js"></script>
+    <script src="lib/jszip.min.js"></script>
+    <script src="lib/toml.js"></script>
+    <script src="patches.js"></script>
+    <script src="cache.js"></script>
+    <script src="build.js"></script>
+    <script src="runVersion.js"></script>
+    <script src="boot.js"></script>
+  </head>
+  <body class="boot">
+    <div class="boot-card" id="boot-ui">
+      <h1>Balatro</h1>
+      <p>
+        Browser port via
+        <a href="https://github.com/W0W53R/web-balatro" target="_blank" rel="noopener noreferrer">web-balatro</a>
+        + love.js. Uses your local game data.
+      </p>
+      <progress id="progressBar" value="0" max="100"></progress>
+      <p id="status">Starting…</p>
+      <div class="boot-actions">
+        <button type="button" id="retryBtn" class="hidden">Retry</button>
+        <a href="builder.html"><button type="button">Advanced builder</button></a>
+        <a href="/"><button type="button">Back to Open Court</button></a>
+      </div>
+    </div>
+  </body>
+</html>

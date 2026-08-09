@@ -1,0 +1,27 @@
+{
+  "resolvable": [
+    {
+      "need": "Images\\ChestStack_0",
+      "from": "D:\\SteamLibrary\\steamapps\\common\\Terraria\\Content\\Images\\UI\\ChestStack_0.xnb"
+    },
+    {
+      "need": "Images\\ChestStack_1",
+      "from": "D:\\SteamLibrary\\steamapps\\common\\Terraria\\Content\\Images\\UI\\ChestStack_1.xnb"
+    }
+  ],
+  "unresolvable": [
+    "Images/Backgrounds/Ambience/Bat",
+    "Images/Backgrounds/Ambience/ButterflySwarm",
+    "Images/Backgrounds/Ambience/Crimera",
+    "Images/Backgrounds/Ambience/EOS",
+    "Images/Backgrounds/Ambience/HellBat",
+    "Images/Backgrounds/Ambience/PixiePosse",
+    "Images/Backgrounds/Underworld",
+    "Images/TownNPCs/Shimmered",
+    "Images\\GolemLights",
+    "Images\\MapBG",
+    "Images\\MiniMinotaur",
+    "Images\\fade",
+    "Images\\jellyfishBowl"
+  ]
+}

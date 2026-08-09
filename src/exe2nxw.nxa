@@ -1,0 +1,413 @@
+#include <std/io>
+#include <std/file>
+#include <std/inline>
+
+inline_cpp! {
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static uint32_t nxw_crc32(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b)
+            crc = (crc >> 1) ^ (0xEDB88320u & (-(int32_t)(crc & 1u)));
+    }
+    return ~crc;
+}
+
+static bool read_file_bytes(const char* path, std::vector<uint8_t>& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.seekg(0, std::ios::end);
+    std::streamoff sz = f.tellg();
+    if (sz < 0) return false;
+    f.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(out.data()), sz)) return false;
+    return true;
+}
+
+static bool write_bytes(const char* path, const std::vector<uint8_t>& data) {
+    std::ofstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    return static_cast<bool>(f);
+}
+
+static void put_u16(std::vector<uint8_t>& o, uint16_t v) {
+    o.push_back(static_cast<uint8_t>(v & 0xFF));
+    o.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+}
+
+static void put_u32(std::vector<uint8_t>& o, uint32_t v) {
+    o.push_back(static_cast<uint8_t>(v & 0xFF));
+    o.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    o.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    o.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+}
+
+static void put_u64(std::vector<uint8_t>& o, uint64_t v) {
+    put_u32(o, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    put_u32(o, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFu));
+}
+
+static uint16_t get_u16(const std::vector<uint8_t>& d, size_t off) {
+    return static_cast<uint16_t>(d[off] | (d[off + 1] << 8));
+}
+
+static uint32_t get_u32(const std::vector<uint8_t>& d, size_t off) {
+    return static_cast<uint32_t>(d[off] | (d[off + 1] << 8) | (d[off + 2] << 16) | (d[off + 3] << 24));
+}
+
+static std::string json_escape(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '\\' || c == '"') { o += '\\'; o += static_cast<char>(c); }
+        else if (c < 32) { char buf[8]; std::snprintf(buf, sizeof(buf), "\\u%04x", c); o += buf; }
+        else o += static_cast<char>(c);
+    }
+    return o;
+}
+
+extern "C" int exe_to_nxw(const char* input_path, const char* output_path) {
+    std::vector<uint8_t> pe;
+    if (!read_file_bytes(input_path, pe) || pe.size() < 64) return 1;
+    if (pe[0] != 'M' || pe[1] != 'Z') return 2;
+
+    uint32_t pe_off = get_u32(pe, 0x3C);
+    if (pe_off + 24 > pe.size()) return 3;
+    if (pe[pe_off] != 'P' || pe[pe_off + 1] != 'E' || pe[pe_off + 2] != 0 || pe[pe_off + 3] != 0) return 4;
+
+    uint16_t machine = get_u16(pe, pe_off + 4);
+    uint16_t num_sections = get_u16(pe, pe_off + 6);
+    uint16_t characteristics = get_u16(pe, pe_off + 22);
+    bool is_dll = (characteristics & 0x2000) != 0; // IMAGE_FILE_DLL
+    uint32_t opt_size = get_u16(pe, pe_off + 20);
+    size_t opt_off = pe_off + 24;
+    if (opt_off + opt_size > pe.size()) return 5;
+
+    uint16_t magic = get_u16(pe, opt_off);
+    bool pe64 = (magic == 0x20B);
+    if (magic != 0x10B && magic != 0x20B) return 6;
+
+    uint16_t subsystem = get_u16(pe, opt_off + (pe64 ? 68 : 68));
+    uint32_t entry_rva = get_u32(pe, opt_off + 16);
+    uint64_t image_base = pe64 ? get_u32(pe, opt_off + 24) | (uint64_t(get_u32(pe, opt_off + 28)) << 32)
+                               : get_u32(pe, opt_off + 28);
+    uint32_t size_of_image = get_u32(pe, opt_off + (pe64 ? 56 : 56));
+    uint32_t size_of_headers = get_u32(pe, opt_off + (pe64 ? 60 : 60));
+
+    size_t sec_off = opt_off + opt_size;
+    if (sec_off + size_t(num_sections) * 40 > pe.size()) return 7;
+
+    struct SecInfo {
+        char name[9];
+        uint32_t va;
+        uint32_t vsize;
+        uint32_t raw_size;
+        uint32_t raw_ptr;
+        uint32_t characteristics;
+    };
+    std::vector<SecInfo> sections;
+    sections.reserve(num_sections);
+
+    for (uint16_t i = 0; i < num_sections; ++i) {
+        size_t base = sec_off + size_t(i) * 40;
+        SecInfo s{};
+        std::memcpy(s.name, &pe[base], 8);
+        s.name[8] = '\0';
+        s.vsize = get_u32(pe, base + 8);
+        s.va = get_u32(pe, base + 12);
+        s.raw_size = get_u32(pe, base + 16);
+        s.raw_ptr = get_u32(pe, base + 20);
+        s.characteristics = get_u32(pe, base + 36);
+        sections.push_back(s);
+    }
+
+    uint32_t export_rva = 0;
+    uint32_t import_rva = 0;
+    uint32_t import_size = 0;
+    uint32_t reloc_rva = 0;
+    uint32_t reloc_size = 0;
+    {
+        size_t dd_off = opt_off + (pe64 ? 112 : 96);
+        export_rva = get_u32(pe, dd_off + 0);
+        import_rva = get_u32(pe, dd_off + 8);
+        import_size = get_u32(pe, dd_off + 12);
+        reloc_rva = get_u32(pe, dd_off + 40);
+        reloc_size = get_u32(pe, dd_off + 44);
+    }
+
+    struct ImportDll { std::string dll; std::vector<std::string> funcs; };
+    std::vector<ImportDll> imports;
+    struct ExportFn { std::string name; uint32_t ordinal; uint32_t rva; };
+    std::vector<ExportFn> exports;
+    std::string export_dll_name;
+
+    auto rva_to_off = [&](uint32_t rva) -> size_t {
+        for (const auto& s : sections) {
+            if (rva >= s.va && rva < s.va + std::max(s.vsize, s.raw_size))
+                return s.raw_ptr + (rva - s.va);
+        }
+        return SIZE_MAX;
+    };
+
+    if (import_rva && import_size) {
+        size_t imp_off = rva_to_off(import_rva);
+        if (imp_off != SIZE_MAX) {
+            for (size_t idx = 0; idx < 256; ++idx) {
+                size_t desc = imp_off + idx * 20;
+                if (desc + 20 > pe.size()) break;
+                uint32_t name_rva = get_u32(pe, desc + 12);
+                uint32_t ilt_rva = get_u32(pe, desc);
+                uint32_t iat_rva = get_u32(pe, desc + 16);
+                if (!name_rva && !ilt_rva && !iat_rva) break;
+
+                size_t name_off = rva_to_off(name_rva);
+                if (name_off == SIZE_MAX || name_off >= pe.size()) continue;
+                ImportDll id;
+                while (name_off < pe.size() && pe[name_off]) id.dll += static_cast<char>(pe[name_off++]);
+
+                uint32_t thunk_rva = ilt_rva ? ilt_rva : iat_rva;
+                size_t thunk_off = rva_to_off(thunk_rva);
+                if (thunk_off != SIZE_MAX) {
+                    for (size_t t = 0; t < 4096; ++t) {
+                        size_t to = thunk_off + t * (pe64 ? 8 : 4);
+                        if (to + (pe64 ? 8 : 4) > pe.size()) break;
+                        uint64_t val = pe64 ? (get_u32(pe, to) | (uint64_t(get_u32(pe, to + 4)) << 32))
+                                            : get_u32(pe, to);
+                        if (!val) break;
+                        if (val & (pe64 ? (1ull << 63) : (1u << 31))) {
+                            char buf[32];
+                            std::snprintf(buf, sizeof(buf), "ord_%u", static_cast<unsigned>(val & 0xFFFF));
+                            id.funcs.push_back(buf);
+                        } else {
+                            size_t ibn = rva_to_off(static_cast<uint32_t>(val));
+                            if (ibn != SIZE_MAX && ibn + 2 < pe.size()) {
+                                std::string fn;
+                                for (size_t p = ibn + 2; p < pe.size() && pe[p]; ++p)
+                                    fn += static_cast<char>(pe[p]);
+                                if (!fn.empty()) id.funcs.push_back(fn);
+                            }
+                        }
+                    }
+                }
+                if (!id.dll.empty()) imports.push_back(std::move(id));
+            }
+        }
+    }
+
+    if (export_rva) {
+        size_t exp_off = rva_to_off(export_rva);
+        if (exp_off != SIZE_MAX && exp_off + 40 <= pe.size()) {
+            uint32_t name_rva = get_u32(pe, exp_off + 12);
+            uint32_t ordinal_base = get_u32(pe, exp_off + 16);
+            uint32_t num_functions = get_u32(pe, exp_off + 20);
+            uint32_t num_names = get_u32(pe, exp_off + 24);
+            uint32_t funcs_rva = get_u32(pe, exp_off + 28);
+            uint32_t names_rva = get_u32(pe, exp_off + 32);
+            uint32_t ords_rva = get_u32(pe, exp_off + 36);
+            size_t name_off = rva_to_off(name_rva);
+            if (name_off != SIZE_MAX) {
+                while (name_off < pe.size() && pe[name_off])
+                    export_dll_name += static_cast<char>(pe[name_off++]);
+            }
+            size_t funcs_off = rva_to_off(funcs_rva);
+            size_t names_off = rva_to_off(names_rva);
+            size_t ords_off = rva_to_off(ords_rva);
+            if (funcs_off != SIZE_MAX && names_off != SIZE_MAX && ords_off != SIZE_MAX) {
+                for (uint32_t i = 0; i < num_names && i < 4096; ++i) {
+                    uint32_t fn_name_rva = get_u32(pe, names_off + i * 4);
+                    uint16_t ord_index = get_u16(pe, ords_off + i * 2);
+                    if (ord_index >= num_functions) continue;
+                    uint32_t func_rva = get_u32(pe, funcs_off + ord_index * 4);
+                    size_t fn_off = rva_to_off(fn_name_rva);
+                    if (fn_off == SIZE_MAX) continue;
+                    ExportFn ef;
+                    while (fn_off < pe.size() && pe[fn_off]) ef.name += static_cast<char>(pe[fn_off++]);
+                    ef.ordinal = ordinal_base + ord_index;
+                    ef.rva = func_rva;
+                    if (!ef.name.empty()) exports.push_back(std::move(ef));
+                }
+            }
+        }
+    }
+
+    std::ostringstream manifest;
+    manifest << "{";
+    manifest << "\"source\":\"" << json_escape(input_path) << "\",";
+    manifest << "\"machine\":" << machine << ",";
+    manifest << "\"pe64\":" << (pe64 ? "true" : "false") << ",";
+    manifest << "\"dll\":" << (is_dll ? "true" : "false") << ",";
+    if (!export_dll_name.empty())
+        manifest << "\"moduleName\":\"" << json_escape(export_dll_name) << "\",";
+    manifest << "\"relocRva\":" << reloc_rva << ",\"relocSize\":" << reloc_size << ",";
+    manifest << "\"imports\":[";
+    for (size_t i = 0; i < imports.size(); ++i) {
+        if (i) manifest << ",";
+        manifest << "{\"dll\":\"" << json_escape(imports[i].dll) << "\",\"functions\":[";
+        for (size_t j = 0; j < imports[i].funcs.size(); ++j) {
+            if (j) manifest << ",";
+            manifest << "\"" << json_escape(imports[i].funcs[j]) << "\"";
+        }
+        manifest << "]}";
+    }
+    manifest << "],\"exports\":[";
+    for (size_t i = 0; i < exports.size(); ++i) {
+        if (i) manifest << ",";
+        manifest << "{\"name\":\"" << json_escape(exports[i].name) << "\",";
+        manifest << "\"ordinal\":" << exports[i].ordinal << ",";
+        manifest << "\"rva\":" << exports[i].rva << "}";
+    }
+    manifest << "]}";
+    std::string manifest_str = manifest.str();
+
+    const size_t header_size = 52;
+    size_t manifest_off = header_size;
+    size_t sec_dir_off = manifest_off + manifest_str.size();
+    size_t sec_dir_size = sections.size() * 32;
+    size_t payload_off = sec_dir_off + sec_dir_size;
+
+    std::vector<uint8_t> payload;
+    if (size_of_headers > 0 && size_of_headers <= pe.size())
+        payload.insert(payload.end(), pe.begin(), pe.begin() + size_of_headers);
+
+    std::vector<size_t> data_offsets;
+    for (const auto& s : sections) {
+        data_offsets.push_back(payload.size());
+        if (s.raw_size > 0 && s.raw_ptr < pe.size()) {
+            size_t copy = std::min<size_t>(s.raw_size, pe.size() - s.raw_ptr);
+            payload.insert(payload.end(), pe.begin() + s.raw_ptr, pe.begin() + s.raw_ptr + copy);
+            if (copy < s.raw_size)
+                payload.insert(payload.end(), s.raw_size - copy, 0);
+        } else if (s.raw_size > 0) {
+            payload.insert(payload.end(), s.raw_size, 0);
+        }
+    }
+
+    uint32_t crc = nxw_crc32(payload.data(), payload.size());
+    std::vector<uint8_t> out;
+    out.reserve(header_size + manifest_str.size() + sec_dir_size + payload.size());
+
+    out.push_back('N'); out.push_back('X'); out.push_back('W'); out.push_back(1);
+    put_u16(out, 1);
+    put_u16(out, static_cast<uint16_t>((pe64 ? 1 : 0) | (is_dll ? 2 : 0)));
+    put_u16(out, machine);
+    put_u16(out, subsystem);
+    put_u32(out, entry_rva);
+    put_u32(out, static_cast<uint32_t>(image_base & 0xFFFFFFFFu));
+    put_u32(out, static_cast<uint32_t>((image_base >> 32) & 0xFFFFFFFFu));
+    put_u32(out, size_of_image);
+    put_u32(out, size_of_headers);
+    put_u32(out, static_cast<uint32_t>(manifest_str.size()));
+    put_u16(out, static_cast<uint16_t>(sections.size()));
+    put_u16(out, static_cast<uint16_t>(imports.size()));
+    put_u64(out, pe.size());
+    put_u32(out, crc);
+
+    out.insert(out.end(), manifest_str.begin(), manifest_str.end());
+
+    for (size_t i = 0; i < sections.size(); ++i) {
+        const auto& s = sections[i];
+        for (int n = 0; n < 8; ++n)
+            out.push_back(n < 8 ? static_cast<uint8_t>(s.name[n]) : 0);
+        put_u32(out, s.va);
+        put_u32(out, s.vsize);
+        put_u32(out, s.raw_size);
+        put_u32(out, s.characteristics);
+        put_u32(out, static_cast<uint32_t>(payload_off + data_offsets[i]));
+        put_u32(out, 0);
+    }
+
+    out.insert(out.end(), payload.begin(), payload.end());
+
+    if (!write_bytes(output_path, out)) return 8;
+    return 0;
+}
+
+static bool read_two_lines(const char* cfg_path, std::string& in_path, std::string& out_path) {
+    std::ifstream f(cfg_path);
+    if (!f) return false;
+    if (!std::getline(f, in_path)) return false;
+    if (!std::getline(f, out_path)) return false;
+    while (!in_path.empty() && (in_path.back() == '\r' || in_path.back() == '\n')) in_path.pop_back();
+    while (!out_path.empty() && (out_path.back() == '\r' || out_path.back() == '\n')) out_path.pop_back();
+    return !in_path.empty() && !out_path.empty();
+}
+
+extern "C" int exe_to_nxw_from_config(const char* cfg_path) {
+    std::string in_path, out_path;
+    if (!read_two_lines(cfg_path, in_path, out_path)) return 9;
+    int rc = exe_to_nxw(in_path.c_str(), out_path.c_str());
+    std::ofstream rf(".exe2nxw.rc");
+    if (rf) rf << rc;
+    return rc;
+}
+}
+
+fn print_usage(): void {
+    io.println("exe2nxw - Convert a Windows EXE/DLL to NXW web binary format");
+    io.println("");
+    io.println("Usage: exe2nxw <input.exe|input.dll> [output.nxw|.nxd]");
+    io.println("");
+    io.println("  input       Path to a PE executable or DLL");
+    io.println("  output      Default: .nxw for EXE, .nxd for DLL (same container format)");
+}
+
+fn default_output(input: string): string {
+    if (input.ends_with(".dll") || input.ends_with(".DLL")) {
+        return input.substring(0, len(input) - 4) + ".nxd";
+    }
+    if (input.ends_with(".exe") || input.ends_with(".EXE")) {
+        return input.substring(0, len(input) - 4) + ".nxw";
+    }
+    return input + ".nxw";
+}
+
+fn main(args: []string): void {
+    if (len(args) < 2) {
+        print_usage();
+        return;
+    }
+    if (args[1] == "--help" || args[1] == "-h") {
+        print_usage();
+        return;
+    }
+
+    let input: string = args[1];
+    let output: string = default_output(input);
+    if (len(args) > 2) {
+        output = args[2];
+    }
+
+    if (file.exists(input) == 0) {
+        io.println("Error: input file not found: " + input);
+        return;
+    }
+
+    let cfg: string = ".exe2nxw.cfg";
+    file.write(cfg, input + "\n" + output + "\n");
+
+    inline_cpp! {
+        exe_to_nxw_from_config(".exe2nxw.cfg");
+    }
+
+    let rc: int = io.to_int(trim(file.read(".exe2nxw.rc")));
+    file.write(cfg, "");
+    file.write(".exe2nxw.rc", "");
+
+    if (rc != 0) {
+        io.println("Error: conversion failed (code " + rc + ")");
+        return;
+    }
+
+    io.println("Converted: " + input + " -> " + output);
+    io.println("Load the .nxw file in runtime/index.html to run in the browser.");
+}

@@ -1,0 +1,5 @@
+#include <std/io>
+
+fn main(): void {
+    io.println("Hello from NXW web runtime!");
+}

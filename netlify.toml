@@ -1,0 +1,92 @@
+[build]
+  publish = "."
+  command = "echo 'static site — no build'"
+
+[build.environment]
+  NODE_VERSION = "20"
+
+# Terrarium path rewrites (same as serve.json)
+[[redirects]]
+  from = "/_framework/*"
+  to = "/games/terrarium/_framework/:splat"
+  status = 200
+
+[[redirects]]
+  from = "/sw.js"
+  to = "/games/terrarium/sw.js"
+  status = 200
+
+[[redirects]]
+  from = "/MILESTONE"
+  to = "/games/terrarium/MILESTONE"
+  status = 200
+
+[[redirects]]
+  from = "/app.ico"
+  to = "/games/terrarium/app.ico"
+  status = 200
+
+[[redirects]]
+  from = "/backdrop.png"
+  to = "/games/terrarium/backdrop.png"
+  status = 200
+
+[[redirects]]
+  from = "/AndyBold.ttf"
+  to = "/games/terrarium/AndyBold.ttf"
+  status = 200
+
+[[redirects]]
+  from = "/logo.png"
+  to = "/games/terrarium/logo.png"
+  status = 200
+
+[[redirects]]
+  from = "/assets/*"
+  to = "/games/terrarium/assets/:splat"
+  status = 200
+
+[[redirects]]
+  from = "/terraria-wasm.tar.gz"
+  to = "/games/terrarium/terraria-wasm.tar.gz"
+  status = 200
+
+[[redirects]]
+  from = "/terraria-wasm.tar"
+  to = "/games/terrarium/terraria-wasm.tar.gz"
+  status = 200
+
+[[headers]]
+  for = "/games/halflife/*"
+  [headers.values]
+    Cross-Origin-Embedder-Policy = "require-corp"
+    Cross-Origin-Opener-Policy = "same-origin"
+    Cross-Origin-Resource-Policy = "same-origin"
+
+[[headers]]
+  for = "/games/terrarium/*"
+  [headers.values]
+    Cross-Origin-Embedder-Policy = "require-corp"
+    Cross-Origin-Opener-Policy = "same-origin"
+    Cross-Origin-Resource-Policy = "same-origin"
+
+[[headers]]
+  for = "/_framework/*"
+  [headers.values]
+    Cross-Origin-Embedder-Policy = "require-corp"
+    Cross-Origin-Opener-Policy = "same-origin"
+    Cross-Origin-Resource-Policy = "same-origin"
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cross-Origin-Embedder-Policy = "require-corp"
+    Cross-Origin-Opener-Policy = "same-origin"
+    Cross-Origin-Resource-Policy = "same-origin"
+
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cross-Origin-Embedder-Policy = "require-corp"
+    Cross-Origin-Opener-Policy = "same-origin"
+    Cross-Origin-Resource-Policy = "same-origin"

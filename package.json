@@ -1,0 +1,10 @@
+{
+  "type": "module",
+  "scripts": {
+    "start": "npx --yes serve -l 8080 -c serve.json .",
+    "dev": "npx --yes serve -l 8080 -c serve.json ."
+  },
+  "dependencies": {
+    "jpeg-js": "^0.4.4"
+  }
+}

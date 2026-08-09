@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Open Court — Unblocked Games</title>
+  <meta name="description" content="Open Court — play free browser games, no installs.">
+  <link rel="icon" href="/site/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/site/arcade.css">
+</head>
+<body>
+  <a class="skip" href="#games">Skip to games</a>
+  <div class="bg" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a class="brand" href="/">Open <span>Court</span></a>
+    <nav class="nav-links">
+      <a href="#games">Games</a>
+      <a href="/play/?id=pvz">Play</a>
+    </nav>
+  </header>
+
+  <section class="hero" aria-label="Featured">
+    <div class="hero-visual">
+      <img id="hero-img" src="/site/thumbs/pvz.png" alt="">
+    </div>
+    <div class="hero-copy">
+      <h1 class="hero-brand">Open <em>Court</em></h1>
+      <p class="hero-lead">PvZ Portable — Plants vs. Zombies in the browser. Bring your own GOTY files.</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" id="hero-play" href="/play/?id=pvz">Play PvZ Portable</a>
+        <a class="btn btn-ghost" href="#games">Game details</a>
+      </div>
+    </div>
+  </section>
+
+  <main id="games" class="section">
+    <div class="section-head">
+      <h2>Games</h2>
+      <p>Pick a title and play in the browser.</p>
+    </div>
+    <div class="filters" id="filters" role="tablist" aria-label="Filter games"></div>
+    <div class="game-grid" id="game-grid"></div>
+    <p class="empty hidden" id="empty">No games match that filter.</p>
+  </main>
+
+  <section id="about" class="about">
+    <div class="about-inner">
+      <h2>About</h2>
+      <p>
+        Open Court hosts browser ports including
+        <a href="https://terraria.mercurywork.shop/">Terrarium</a>,
+        <a href="https://github.com/wszqkzqk/PvZ-Portable">PvZ Portable</a>,
+        <a href="https://github.com/W0W53R/web-balatro">web-balatro</a>, and
+        <a href="https://github.com/x8BitRain/webXash">WebXash</a> (Half-Life), and
+        <a href="https://github.com/Michaelsoft1853/baldi-s-basics-webgl">Baldi's Basics WebGL</a>, and
+        <a href="https://github.com/aukak/Granny">Granny WebGL</a>.
+        Play is fully in-browser — no install. Add more games via
+        <code>games/catalog.json</code>.
+      </p>
+    </div>
+  </section>
+
+  <footer>
+    <span>Open Court</span>
+    <span>Terrarium · PvZ · Balatro · Half-Life · Baldi · Granny</span>
+  </footer>
+
+  <script type="module" src="/site/arcade.js"></script>
+</body>
+</html>

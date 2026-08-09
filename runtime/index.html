@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NXW Web Runtime — Exe-To-Web</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>NXW Web Runtime</h1>
+    <p>Load <code>.nxw</code>/<code>.nxd</code> modules or <code>.nxp</code> game packages (EXE+DLL+assets) and run them in the browser.</p>
+  </header>
+
+  <main>
+    <section id="drop-zone" class="drop-zone">
+      <input type="file" id="nxw-file" accept=".nxw,.nxd,.nxp,application/octet-stream,application/zip">
+      <label for="nxw-file">Browse for .nxw / .nxd / .nxp</label>
+      <p>or drag and drop here</p>
+    </section>
+
+    <p id="status" class="status"></p>
+
+    <div id="load-progress" class="load-progress hidden" aria-live="polite">
+      <div class="load-progress-head">
+        <span id="load-progress-label" class="load-progress-label">Loading assets</span>
+        <span id="load-progress-counts" class="load-progress-counts">0 / 0</span>
+      </div>
+      <div class="load-progress-track">
+        <div id="load-progress-bar" class="load-progress-bar" style="width: 0%"></div>
+      </div>
+      <div class="load-progress-meta">
+        <span id="load-progress-left">0 left</span>
+        <span id="load-progress-pct">0%</span>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="run-btn" disabled>Run Program</button>
+      <button id="stop-btn" class="btn-secondary" disabled>Stop</button>
+      <label class="jit-toggle" title="Compile basic blocks to WebAssembly (x86-32 and x86-64)">
+        <input type="checkbox" id="jit-toggle" checked title="WASM JIT — speeds up PVZ image decode / load thread">
+        WASM JIT
+      </label>
+    </div>
+
+    <section id="display-panel" class="display-panel">
+      <div class="display-chrome">
+        <div class="display-mode-tabs" role="tablist">
+          <button type="button" id="tab-terminal" class="display-tab active" role="tab" aria-selected="true">Terminal</button>
+          <button type="button" id="tab-screen" class="display-tab" role="tab" aria-selected="false">Screen</button>
+        </div>
+        <span id="display-title" class="display-title"></span>
+        <button type="button" id="close-window" class="btn-secondary display-close hidden">Close</button>
+      </div>
+
+      <div id="terminal-view" class="terminal-view" tabindex="0" role="textbox" aria-label="Guest terminal">
+        <pre id="console-out" class="terminal-scroll"></pre>
+        <div id="terminal-input-line" class="terminal-input-line">
+          <span class="terminal-prompt">&gt;</span>
+          <span id="terminal-draft" class="terminal-draft"></span>
+          <span class="terminal-caret" aria-hidden="true"></span>
+        </div>
+        <p id="terminal-hint" class="terminal-hint">Click here, then type. Press Enter to send.</p>
+      </div>
+
+      <div id="screen-view" class="screen-view hidden">
+        <div class="screen-stage">
+          <canvas id="guest-screen" width="640" height="400" tabindex="0" aria-label="Guest screen"></canvas>
+          <div id="screen-load-overlay" class="screen-load-overlay hidden">
+            <div id="screen-load-text" class="screen-load-text">Loading assets…</div>
+            <div class="screen-load-track">
+              <div id="screen-load-bar" class="screen-load-bar" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
+        <p class="screen-hint">Click the screen for mouse/keyboard focus</p>
+      </div>
+    </section>
+
+    <div class="panels">
+      <section id="meta-panel" class="panel"></section>
+    </div>
+  </main>
+
+  <footer>
+    <p>Built with <a href="https://github.com">Nexa</a> · NXW/NXP v1 · x86-32 / x86-64 · WASM JIT · terminal + screen · multi-module packages</p>
+  </footer>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

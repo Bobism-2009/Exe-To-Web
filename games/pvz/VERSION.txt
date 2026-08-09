@@ -1,0 +1,6 @@
+PvZ-Portable WASM 0.2.0
+Source: https://github.com/wszqkzqk/PvZ-Portable/releases/tag/0.2.0
+Asset: pvz-portable-wasm.zip
+
+No game assets are bundled. Players must import main.pak and properties/
+from a legally purchased Plants vs. Zombies GOTY Edition copy.
