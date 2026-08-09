@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en-us">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, height=device-height, initial-scale=1.0, user-scalable=no, shrink-to-fit=yes"
+    />
+    <title>Granny 3 — Open Court</title>
+    <style>
+      html,
+      body {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: #000;
+      }
+      #unity-container {
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100vh;
+        margin: 0;
+        padding: 0;
+      }
+      #unity-canvas {
+        display: block;
+        width: 100% !important;
+        height: 100% !important;
+        background: #000;
+      }
+      #unity-loading-bar,
+      #unity-footer,
+      #unity-warning {
+        display: none !important;
+      }
+      #loading-ui {
+        position: fixed;
+        inset: 0;
+        z-index: 999999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 0.85rem;
+        background: #000;
+        color: #d4c4a8;
+        font-family: Georgia, "Times New Roman", serif;
+        pointer-events: none;
+        text-align: center;
+      }
+      #loading-ui.hidden {
+        display: none;
+      }
+      #status-text {
+        margin: 0;
+        font-size: 1.35rem;
+        letter-spacing: 0.04em;
+        text-shadow: 0 0 24px rgba(160, 120, 60, 0.35);
+      }
+      #bar-container {
+        width: min(320px, 70vw);
+        height: 6px;
+        background: #2a2418;
+        border-radius: 3px;
+        overflow: hidden;
+      }
+      #bar-fill {
+        width: 0%;
+        height: 100%;
+        background: #c8a96e;
+        border-radius: 3px;
+        transition: width 0.12s linear;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="unity-container" class="unity-desktop">
+      <canvas id="unity-canvas" width="960" height="600" tabindex="-1"></canvas>
+      <div id="unity-loading-bar">
+        <div id="unity-logo"></div>
+        <div id="unity-progress-bar-empty">
+          <div id="unity-progress-bar-full"></div>
+        </div>
+      </div>
+      <div id="unity-warning"></div>
+      <div id="unity-footer">
+        <div id="unity-fullscreen-button"></div>
+      </div>
+    </div>
+    <div id="loading-ui">
+      <p id="status-text">Loading Granny 3…</p>
+      <div id="bar-container"><div id="bar-fill"></div></div>
+    </div>
+    <script>
+      const canvas = document.querySelector("#unity-canvas");
+      const statusText = document.querySelector("#status-text");
+      const barFill = document.querySelector("#bar-fill");
+      const loadingUI = document.querySelector("#loading-ui");
+
+      const TOTAL_MB = 399.9;
+
+      function fitCanvas() {
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        canvas.style.width = w + "px";
+        canvas.style.height = h + "px";
+      }
+      window.addEventListener("resize", fitCanvas);
+      fitCanvas();
+
+      async function start() {
+        try {
+          const cache = await caches.open("granny3-cache");
+          let dataUrl;
+          let codeUrl;
+
+          const cachedData = await cache.match("FinalBuild.data");
+          const cachedWasm = await cache.match("FinalBuild.wasm");
+
+          if (cachedData && cachedWasm) {
+            statusText.textContent = "Loading Granny 3… (cached)";
+            barFill.style.width = "100%";
+            dataUrl = URL.createObjectURL(await cachedData.blob());
+            codeUrl = URL.createObjectURL(await cachedWasm.blob());
+          } else {
+            // 30 data parts + 2 wasm parts ≈ 399.9 MB
+            const approxTotal = TOTAL_MB * 1024 * 1024;
+            const dataParts = [];
+            let received = 0;
+            for (let i = 1; i <= 30; i++) {
+              const url = "Build/FinalBuild.data.part" + i;
+              statusText.textContent =
+                "Loading Granny 3… " +
+                (received / (1024 * 1024)).toFixed(1) +
+                " / " +
+                TOTAL_MB.toFixed(1) +
+                " MB (data " +
+                i +
+                "/30)";
+              const res = await fetch(url);
+              if (!res.ok) throw new Error("Missing " + url);
+              const buf = await res.arrayBuffer();
+              dataParts.push(buf);
+              received += buf.byteLength;
+              barFill.style.width =
+                Math.min(100, (received / approxTotal) * 100).toFixed(1) + "%";
+            }
+            const dataBlob = new Blob(dataParts);
+
+            const wasmParts = [];
+            for (let i = 1; i <= 2; i++) {
+              const url = "Build/FinalBuild.wasm.part" + i;
+              statusText.textContent =
+                "Loading Granny 3… " +
+                (received / (1024 * 1024)).toFixed(1) +
+                " / " +
+                TOTAL_MB.toFixed(1) +
+                " MB (wasm " +
+                i +
+                "/2)";
+              const res = await fetch(url);
+              if (!res.ok) throw new Error("Missing " + url);
+              const buf = await res.arrayBuffer();
+              wasmParts.push(buf);
+              received += buf.byteLength;
+              barFill.style.width =
+                Math.min(100, (received / approxTotal) * 100).toFixed(1) + "%";
+            }
+            const wasmBlob = new Blob(wasmParts);
+
+            await cache.put("FinalBuild.data", new Response(dataBlob));
+            await cache.put("FinalBuild.wasm", new Response(wasmBlob));
+            dataUrl = URL.createObjectURL(dataBlob);
+            codeUrl = URL.createObjectURL(wasmBlob);
+          }
+
+          statusText.textContent = "Starting Granny 3…";
+          const config = {
+            dataUrl: dataUrl,
+            frameworkUrl: "Build/FinalBuild.framework.js",
+            codeUrl: codeUrl,
+            streamingAssetsUrl: "StreamingAssets",
+            companyName: "Dvloper",
+            productName: "Granny 3",
+            productVersion: "0.1.0",
+          };
+
+          const script = document.createElement("script");
+          script.src = "Build/FinalBuild.loader.js";
+          script.onload = () => {
+            createUnityInstance(canvas, config, (progress) => {
+              barFill.style.width = 100 * progress + "%";
+              statusText.textContent =
+                "Starting Granny 3… " + Math.round(progress * 100) + "%";
+            })
+              .then((unityInstance) => {
+                loadingUI.classList.add("hidden");
+                fitCanvas();
+                window.addEventListener("resize", () => {
+                  fitCanvas();
+                  try {
+                    if (unityInstance.Module && unityInstance.Module.setCanvasSize) {
+                      unityInstance.Module.setCanvasSize(
+                        window.innerWidth,
+                        window.innerHeight,
+                      );
+                    }
+                  } catch (_) {}
+                });
+              })
+              .catch((err) => {
+                statusText.textContent =
+                  "Failed to start Granny 3: " + (err.message || err);
+              });
+          };
+          script.onerror = () => {
+            statusText.textContent = "Failed to load Granny 3 loader.";
+          };
+          document.body.appendChild(script);
+        } catch (e) {
+          statusText.textContent =
+            "Failed to load Granny 3: " + (e.message || e);
+        }
+      }
+
+      start();
+    </script>
+  </body>
+</html>

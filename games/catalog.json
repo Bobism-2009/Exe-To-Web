@@ -75,6 +75,35 @@
       "sizeHint": "WebGL"
     },
     {
+      "id": "granny2",
+      "title": "Granny 2",
+      "blurb": "Granny: Chapter Two in the browser — Unity WebGL port. Auto-loads and plays (~305MB first load).",
+      "type": "html",
+      "url": "/games/granny2/",
+      "topLevel": true,
+      "thumb": "/site/thumbs/granny2.png",
+      "cover": "/site/thumbs/granny2.png",
+      "tags": ["horror", "survival", "featured"],
+      "featured": true,
+      "players": "1",
+      "sizeHint": "WebGL"
+    },
+    {
+      "id": "granny3",
+      "title": "Granny 3",
+      "blurb": "Granny Chapter Three in the browser — Unity WebGL port. Auto-loads and plays (~400MB first load).",
+      "type": "html",
+      "url": "/games/granny3/",
+      "topLevel": true,
+      "thumb": "/site/thumbs/granny3.png",
+      "cover": "/site/thumbs/granny3.png",
+      "tags": ["horror", "survival", "featured"],
+      "featured": true,
+      "players": "1",
+      "sizeHint": "WebGL"
+    },
+
+    {
       "id": "terrarium",
       "title": "Terrarium",
       "blurb": "Terraria in the browser via WebAssembly — dig, build, craft, and explore.",
