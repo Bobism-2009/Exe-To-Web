@@ -461,6 +461,7 @@ static JitFn compile_fast(const uint8_t* mem, uint64_t base, uint64_t size, uint
         Dec cur = d; cur.ip = ip;
         Ins one;
         if (!decode_one(cur, one)) break;
+        if (one.kind == K_CALL || one.kind == K_RET) break;
         ins.push_back(one);
         ip = one.next;
         if (one.kind == K_JMP || one.kind == K_JCC) break;
@@ -541,6 +542,7 @@ static JitFn compile_block(const uint8_t* mem, uint64_t base, uint64_t size, uin
         Dec cur = d; cur.ip = ip;
         Ins one;
         if (!decode_one(cur, one)) break;
+        if (one.kind == K_CALL || one.kind == K_RET) break;
         ins.push_back(one);
         ip = one.next;
         if (one.kind == K_JMP) break;

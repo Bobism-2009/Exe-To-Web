@@ -53,7 +53,7 @@ struct Ins {
     uint64_t target;
 };
 
-enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP };
+enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET };
 
 static bool read_ea(Dec& d, EA& ea, int& regf, int& rmreg, int& ismem) {
     uint8_t modrm = d.fetch();
@@ -143,6 +143,31 @@ static bool decode_one(Dec d0, Ins& ins) {
         if (!d.ok) return false;
         ins.kind = K_JMP;
         ins.target = d.ip + rel;
+        return finish();
+    }
+    if (op == 0xe8) {
+        int32_t rel;
+        if (!d.imm32(rel)) return false;
+        ins.kind = K_CALL;
+        ins.target = d.ip + rel;
+        ins.sz = d.is64 ? 8 : 4;
+        return finish();
+    }
+    if (op == 0xc3) {
+        ins.kind = K_RET;
+        ins.sz = d.is64 ? 8 : 4;
+        return finish();
+    }
+    if (!d.is64 && (op == 0xa1 || op == 0xa3)) {
+        int32_t abs;
+        if (!d.imm32(abs)) return false;
+        ins.kind = K_ALU;
+        ins.alu = 8;
+        ins.sz = 4;
+        ins.ea.rip = 2;
+        ins.ea.abs = (uint32_t)abs;
+        if (op == 0xa3) { ins.memdst = 1; ins.rs = 0; }
+        else { ins.memsrc = 1; ins.rd = 0; }
         return finish();
     }
     if (op >= 0x70 && op <= 0x7f) {
