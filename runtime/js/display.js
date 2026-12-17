@@ -90,9 +90,18 @@ export class DisplaySurface {
     this.glOwnsScreen = false;
     /** @type {Map<number, { hwnd: number, id: number, due: number, ms: number }>} */
     this.timers = new Map();
+    this.keys = new Uint8Array(256);
     this._ctx = null;
     this._soft = null;
     this.resize(this.width, this.height);
+  }
+
+  setKey(vk, down) {
+    this.keys[(vk | 0) & 255] = down ? 1 : 0;
+  }
+
+  clearKeys() {
+    this.keys.fill(0);
   }
 
   setTimer(hwnd, id, ms) {

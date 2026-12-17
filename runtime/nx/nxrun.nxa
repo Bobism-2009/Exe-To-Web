@@ -1,0 +1,7 @@
+// nxrun: run an NXW program or NXP package from the command line.
+#include "src/all.nxa"
+#include "src/jitwin.nxa"
+
+fn main(args: []string): int {
+    return cli_main(args);
+}

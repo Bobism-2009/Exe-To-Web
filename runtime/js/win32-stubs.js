@@ -13,6 +13,7 @@ import {
 import { classifyGraphicsLibrary } from "./graphics-detect.js";
 import { createOpenGLStubs } from "./gpu/opengl-stubs.js";
 import { createDDrawStubs } from "./gpu/ddraw-stubs.js";
+import { createD3D9Stubs } from "./gpu/d3d9-stubs.js";
 import { createDSoundStubs } from "./gpu/dsound-stubs.js";
 
 export function createWin32Stubs(runner) {
@@ -99,7 +100,7 @@ export function createWin32Stubs(runner) {
     const cpu = runner.cpu;
     if (!cpu || !sb) return;
     // Only paint a tight set of likely rdbuf slots. Wider paints smash stack
-    // frames when istream/ios are locals (Dungeon of Echoes ifstream path).
+    // frames when istream/ios are locals (e.g. an ifstream local).
     for (const off of [0x40, 0x48, 0x50, 0x58, 0x60]) {
       if (pe64) cpu.writeU64(self + off, sb);
       else cpu.writeU32(self + off, sb >>> 0);
@@ -365,7 +366,7 @@ export function createWin32Stubs(runner) {
   function seedGodotPaths() {
     if (!fs) return;
     const dirs = [
-      "C:/Godot",
+      "C:/NXW",
       "C:/Users/Nexa",
       "C:/Users/Nexa/AppData/Roaming",
       "C:/Users/Nexa/AppData/Roaming/Godot",
@@ -397,7 +398,10 @@ export function createWin32Stubs(runner) {
 
   /** 32-bit WINAPI stdcall return; no-op arity on pe64. */
   function ret(nArgs, value = 0) {
-    if (pe64) return value >>> 0;
+    if (pe64) {
+      const n = Number(value);
+      return Number.isFinite(n) ? n : 0;
+    }
     return { stdcall: nArgs | 0, value: value >>> 0 };
   }
 
@@ -599,19 +603,6 @@ export function createWin32Stubs(runner) {
     const flags = arg(cpu, 1) >>> 0;
     const nArgs = arg(cpu, 2) >>> 0;
     const argsPtr = Number(arg(cpu, 3));
-    // MSVC C++ exception during PVZ asset load often ends in CRT "Runtime Error"
-    // + ExitProcess. log1 continued past the same RaiseException into editbox —
-    // treat as unhandled continue so LoadingThreadProc keeps going.
-    if (
-      code === 0xe06d7363 &&
-      sync._pvzLoadForced &&
-      !sync._pvzLoadDoneLog
-    ) {
-      runner.writeConsole(
-        `[RaiseException 0x${code.toString(16)} continue (asset load)]\n`
-      );
-      return ret(4, 0);
-    }
     const retAddr = cpu.readU32(cpu.esp) >>> 0;
     const record = makeExceptionRecord(cpu, code, flags, nArgs, argsPtr, retAddr);
     const context = makeContext(cpu);
@@ -814,20 +805,11 @@ export function createWin32Stubs(runner) {
   };
   // Probe/debug: let the runner inspect cooperative thread state.
   runner.threadSync = sync;
-  /**
-   * Run guest workers from the host slice loop. PVZ's main thread busy-waits
-   * on LoadingThreadProc completion (0x5ec0c2) without Sleep/GetTickCount, so
-   * API-hook pumps alone starve the loader after CreateThread's initial kick.
-   */
+  /** Run guest workers from the host slice loop (main may busy-wait without Sleep). */
   runner.pumpWorkers = (budget = 500_000) => {
     if (sync.pumping) return 0;
     const cpu = runner.cpu;
     if (!cpu) return 0;
-    if (sync._pvzLoadForced) {
-      const before = cpu.steps;
-      pumpThreads(cpu, budget);
-      return (cpu.steps - before) | 0;
-    }
     const before = cpu.steps;
     pumpThreads(cpu, Math.min(budget, 100_000));
     return (cpu.steps - before) | 0;
@@ -1165,92 +1147,11 @@ export function createWin32Stubs(runner) {
       if (t.status === "runnable" && t !== sync.current) runnables.push(t);
     }
     if (!runnables.length) return null;
-    // PVZ LoadingThreadProc must outrun the cursor Sleep thread or LoaderBar
-    // never finishes (main spins waiting while we only pump the sleeper).
-    if (sync._pvzLoadForced) {
-      const load = runnables.find((t) => t.pvzLoad);
-      if (load) return load;
-    }
     // Round-robin among remaining workers.
     sync._rr = (sync._rr | 0) % runnables.length;
     const t = runnables[sync._rr];
     sync._rr = (sync._rr + 1) % runnables.length;
     return t;
-  }
-
-  /** Run the PVZ load worker for a large quantum (or until done/park). */
-  function pumpPvzLoadThread(cpu, maxSteps = 500000) {
-    if (!sync._pvzLoadForced || sync.pumping) return false;
-    const loadAny = [...sync.threads.values()].find((t) => t.pvzLoad);
-    if (loadAny?.status === "done" && !sync._pvzLoadDoneLog) {
-      sync._pvzLoadDoneLog = true;
-      runner.writeConsole?.(`[pvz] LoadingThreadProc finished\n`);
-      if (typeof runner.markLoadComplete === "function") runner.markLoadComplete();
-      return false;
-    }
-    const load = loadAny && (loadAny.status === "runnable" || loadAny.status === "running")
-      ? loadAny
-      : null;
-    if (!load) return false;
-    // Temporarily make it the only choice.
-    const savedRr = sync._rr;
-    const before = load.status;
-    const eipBefore = load.regs?.eip >>> 0;
-    const ran = pumpOneThread(cpu, maxSteps);
-    sync._rr = savedRr;
-    sync._pvzLoadPumps = (sync._pvzLoadPumps | 0) + 1;
-    if ((sync._pvzLoadPumps % 40) === 0) {
-      const eip = (load.regs?.eip >>> 0) || eipBefore || 0;
-      runner.writeConsole?.(
-        `[pvz] load pump #${sync._pvzLoadPumps} eip=0x${eip.toString(16)} status=${load.status} steps=${cpu.steps}\n`
-      );
-    }
-    return ran || before !== load.status;
-  }
-
-  function loadEipOutOfRange(cpu, t) {
-    const eip = cpu.eip >>> 0;
-    // PVZ image + stubs live well below 192MiB; higher EIPs are stack/heap corruption.
-    if (eip >= 0x10000 && eip < 0x0c000000) return false;
-    runner.writeConsole?.(
-      `[pvz] load EIP out of range 0x${eip.toString(16)} eax=${(cpu.eax >>> 0).toString(16)} ` +
-        `ecx=${(cpu.ecx >>> 0).toString(16)} edx=${(cpu.edx >>> 0).toString(16)} ` +
-        `esp=${(cpu.esp >>> 0).toString(16)} ebp=${(cpu.ebp >>> 0).toString(16)} steps=${cpu.steps}\n`
-    );
-    t.status = "done";
-    t.regs = snapCpu(cpu);
-    return true;
-  }
-
-  /**
-   * PopCap ImageLib SSE memcpy (movdqa ×128B): `mov ecx,[ebp+10]; shr ecx,7`.
-   * A signed size underflow (seen as 0xffff8480 after PvZ_Logo_) becomes a
-   * multi-GB copy and stalls the load thread forever. Clamp before entry / mid-loop.
-   */
-  function clampPopCapImageLibMemcpy(cpu) {
-    const eip = cpu.eip >>> 0;
-    // ImageLib SSE memcpy (movdqa 128B). Size at [ebp+0x10]. Bail only on
-    // signed underflows (e.g. 0xffff84c0 after PvZ_Logo_) — those become
-    // multi-GB copies. ESI/EDI are already poisoned, so return to caller.
-    if (eip < 0x6abe40 || eip > 0x6abf80) return;
-    const ebp = cpu.ebp >>> 0;
-    if (ebp < 0x10000) return;
-    const sz = cpu.readU32((ebp + 0x10) >>> 0) >>> 0;
-    if ((sz & 0x80000000) === 0) return;
-    const ret = cpu.readU32((ebp + 4) >>> 0) >>> 0;
-    if (ret < 0x400000 || ret > 0x0c000000) return;
-    // Safety net after movsx16 fix — bail out of a multi-GB SSE copy.
-    sync._memcpyClamps = (sync._memcpyClamps | 0) + 1;
-    if (sync._memcpyClamps <= 8) {
-      runner.writeConsole?.(
-        `[pvz] skipped ImageLib memcpy size 0x${sz.toString(16)} (#${sync._memcpyClamps})\n`
-      );
-    }
-    cpu.writeU32((ebp + 0x10) >>> 0, 0);
-    cpu.ecx = 0;
-    cpu.eip = ret;
-    cpu.esp = (ebp + 8) >>> 0;
-    cpu.ebp = cpu.readU32(ebp) >>> 0;
   }
 
   /** Run one worker until park/done/preempt. Returns true if any work ran. */
@@ -1271,11 +1172,10 @@ export function createWin32Stubs(runner) {
     }
 
     try {
-      // LoadingThreadProc runs under this pump — JIT after jitReady (post DSound).
+      // Workers JIT once the CPU is jitReady.
       if (cpu.jitReady && typeof cpu.ensureJit === "function") cpu.ensureJit();
       for (let i = 0; i < maxSteps; ) {
         try {
-          clampPopCapImageLibMemcpy(cpu);
           if (cpu.jit && cpu.jitReady) {
             const before = cpu.steps;
             const r = cpu.jit.tryRunBlock();
@@ -1289,14 +1189,12 @@ export function createWin32Stubs(runner) {
               // CALL to import ends a JIT block — dispatch before the next compile.
               if (cpu.dispatchImportStub()) {
                 i++;
-                if (t.pvzLoad && loadEipOutOfRange(cpu, t)) return true;
                 if (t.status === "done" || t.status === "waiting") {
                   t.regs = snapCpu(cpu);
                   return true;
                 }
                 continue;
               }
-              if (t.pvzLoad && loadEipOutOfRange(cpu, t)) return true;
               if (t.status === "done" || t.status === "waiting") {
                 t.regs = snapCpu(cpu);
                 return true;
@@ -1307,7 +1205,6 @@ export function createWin32Stubs(runner) {
           cpu.step();
           cpu.steps++;
           i++;
-          if (t.pvzLoad && loadEipOutOfRange(cpu, t)) return true;
         } catch (e) {
           if (e instanceof ThreadPark) {
             if (t.status !== "done") {
@@ -1347,16 +1244,11 @@ export function createWin32Stubs(runner) {
   function pumpThreads(cpu, budget = 200000) {
     let used = 0;
     let idle = 0;
-    const slice = sync._pvzLoadForced ? 200000 : 30000;
+    const slice = 30000;
     while (used < budget && idle < 4) {
       const before = used;
       const q = Math.min(slice, budget - used);
-      if (sync._pvzLoadForced) {
-        if (!pumpPvzLoadThread(cpu, q) && !pumpOneThread(cpu, q)) {
-          idle++;
-          continue;
-        }
-      } else if (!pumpOneThread(cpu, q)) {
+      if (!pumpOneThread(cpu, q)) {
         idle++;
         continue;
       }
@@ -1563,7 +1455,7 @@ export function createWin32Stubs(runner) {
     // Keep cmdline/argv on the bump heap — the old scratch slot sits in the stub
     // arena and gets overwritten as import trampolines grow (Godot = many imports).
     // Editor builds expect a real path; bare name alone makes Godot hunt for wrong .pck.
-    const prog = pe64 ? `"C:\\Godot\\${exeName}"` : exeName;
+    const prog = pe64 ? `"C:\\NXW\\${exeName}"` : exeName;
     const progZ = `${prog}\0`;
     const progBytes = [...new TextEncoder().encode(progZ)];
     mem.argvData = alloc(Math.max(progBytes.length + 16, 64));
@@ -1573,8 +1465,8 @@ export function createWin32Stubs(runner) {
     writeMem(cpu, mem.cmdline, progBytes);
     for (let i = 0; i < prog.length; i++) cpu.writeU16(mem.cmdlineW + i * 2, prog.charCodeAt(i));
     cpu.writeU16(mem.cmdlineW + prog.length * 2, 0);
-    mem.cwdW = "C:\\Godot";
-    mem.modulePathW = `C:\\Godot\\${exeName}`;
+    mem.cwdW = "C:\\NXW";
+    mem.modulePathW = `C:\\NXW\\${exeName}`;
     mem.lcCodePagePtr = alloc(4);
     cpu.writeU32(mem.lcCodePagePtr, 1252);
     mem.mbCurMaxPtr = alloc(4);
@@ -1620,7 +1512,7 @@ export function createWin32Stubs(runner) {
     wireStdioObjects(cpu);
     seedGodotPaths();
     if (fs) {
-      fs.seed(`C:/Godot/${exeName}`, new Uint8Array([0x4d, 0x5a])); // MZ stub so attributes succeed
+      fs.seed(`C:/NXW/${exeName}`, new Uint8Array([0x4d, 0x5a])); // MZ stub so attributes succeed
       fs.createDir(`C:/Users/Nexa/AppData/Roaming/Godot`);
       fs.createDir(`C:/Users/Nexa/AppData/Local/Godot`);
     }
@@ -1653,29 +1545,6 @@ export function createWin32Stubs(runner) {
     return n;
   }
   for (const n of Object.values(REG_ROOT_NAMES)) regRoot(n);
-  // Pre-create PopCap keys + defaults SexyApp queries during video init.
-  function seedPopCapKey(rootName) {
-    let n = regRoot(rootName);
-    for (const part of ["software", "popcap", "plantsvszombies"]) {
-      if (!n.children.has(part)) n.children.set(part, makeRegNode());
-      n = n.children.get(part);
-    }
-    const dword = (v) => {
-      const d = new Uint8Array(4);
-      d[0] = v & 0xff;
-      d[1] = (v >> 8) & 0xff;
-      d[2] = (v >> 16) & 0xff;
-      d[3] = (v >>> 24) & 0xff;
-      return d;
-    };
-    // Is3D=0 → 2D DirectDraw path (our software ddraw stubs).
-    if (!n.values.has("is3d")) n.values.set("is3d", { type: 4, data: dword(0) });
-    if (!n.values.has("screenmode")) n.values.set("screenmode", { type: 4, data: dword(0) });
-    if (!n.values.has("waitforvsync")) n.values.set("waitforvsync", { type: 4, data: dword(0) });
-    return n;
-  }
-  seedPopCapKey("HKCU");
-  seedPopCapKey("HKLM");
   function regNormPart(s) {
     return String(s || "")
       .replace(/^\\+|\\+$/g, "")
@@ -1824,20 +1693,6 @@ export function createWin32Stubs(runner) {
   const api = {
     "kernel32::exitprocess": (cpu) => {
       const code = arg(cpu, 0) >>> 0;
-      // During PVZ asset load, CRT aborts after some ImageLib failures. log1
-      // continued past SEH into editbox — do not mark the load thread done and
-      // do not halt the emulator; return to the caller and keep pumping.
-      // Also ignore while hosting LoadingCompleted/ShowGameSelector — GetImageThrow
-      // Fail→ExitProcess must not kill the session before the menu is live.
-      if (
-        sync._pvzIgnoreExitProcess ||
-        (sync._pvzLoadForced && !sync._pvzLoadDoneLog)
-      ) {
-        runner.writeConsole(
-          `\n[ExitProcess code=${code} ignored — continuing]\n`
-        );
-        return ret(0, 0);
-      }
       runner.writeConsole(`\n[ExitProcess code=${code}]\n`);
       return "halt";
     },
@@ -1898,9 +1753,8 @@ export function createWin32Stubs(runner) {
       return ret(1, 0);
     },
     "kernel32::openprocess": () => ret(3, 0),
-    // Registry: in-memory store (PopCap writes SOFTWARE\\PopCap\\… during init).
-    // Bare `() => 0` fallbacks for RegCreate/Set were returning ERROR_SUCCESS without
-    // stdcall cleanup — that smashed the stack and aborted later in SexyApp.
+    // Registry: in-memory store. Bare `() => 0` fallbacks for RegCreate/Set returned
+    // ERROR_SUCCESS without stdcall cleanup, which smashed the guest stack.
     "advapi32::regopenkeyexa": (cpu) => regOpenKey(cpu, false, false),
     "advapi32::regopenkeyexw": (cpu) => regOpenKey(cpu, true, false),
     "advapi32::regopenkeya": (cpu) => regOpenKeyACompat(cpu, false),
@@ -2043,33 +1897,18 @@ export function createWin32Stubs(runner) {
       if (h === 0xffffffff) runner.writeConsole(`[CreateFileW fail: ${path}]\n`);
       else {
         runner.writeConsole(`[CreateFileW: ${path}]\n`);
-        if (typeof runner.noteAssetOpen === "function") runner.noteAssetOpen(path);
       }
       return ret(7, h === 0xffffffff ? 0xffffffff : h);
     },
     "kernel32::createfilea": (cpu) => {
       if (!fs) { setLastError(2); return ret(7, 0xffffffff); }
       const path = readCString(cpu, arg(cpu, 0));
-      // PopCap SexyApp CheckSignature: missing .sig → skip check (fopen NULL).
-      // Emulated RSA/hash over the XML buffer does not match; hide sig files.
-      if (/\.sig$/i.test(path)) {
-        setLastError(2);
-        return ret(7, 0xffffffff);
-      }
       const access = arg(cpu, 1) >>> 0;
       const disposition = arg(cpu, 4) >>> 0;
       const h = fs.createFile(path, access, disposition || 3);
       setLastError(fs.lastError);
-      // Log loader-visible assets (CreateFileW already logs everything).
-      if (
-        h !== 0xffffffff &&
-        /title|logo|loadbar|dirt|grass|SodRoll|Brianne|\.ogg|\.gif|\.reanim/i.test(path)
-      ) {
-        runner.writeConsole(`[CreateFileA: ${path}]\n`);
-      }
-      if (h !== 0xffffffff && typeof runner.noteAssetOpen === "function") {
-        runner.noteAssetOpen(path);
-      }
+      if (h === 0xffffffff) runner.writeConsole(`[CreateFileA fail: ${path}]\n`);
+      else runner.writeConsole(`[CreateFileA: ${path}]\n`);
       return ret(7, h === 0xffffffff ? 0xffffffff : h);
     },
     "kernel32::getfilesize": (cpu) => {
@@ -3221,7 +3060,7 @@ export function createWin32Stubs(runner) {
     "kernel32::getcurrentdirectoryw": (cpu) => {
       const n = arg(cpu, 0) >>> 0;
       const buf = Number(arg(cpu, 1));
-      const path = mem.cwdW || "C:\\Godot";
+      const path = mem.cwdW || "C:\\NXW";
       if (!buf || n === 0) return ret(2, path.length + 1);
       if (n < path.length + 1) return ret(2, path.length + 1);
       for (let i = 0; i < path.length; i++) cpu.writeU16(buf + i * 2, path.charCodeAt(i));
@@ -3231,7 +3070,7 @@ export function createWin32Stubs(runner) {
     "kernel32::getcurrentdirectorya": (cpu) => {
       const n = arg(cpu, 0) >>> 0;
       const buf = Number(arg(cpu, 1));
-      const path = mem.cwdW || "C:\\Godot";
+      const path = mem.cwdW || "C:\\NXW";
       if (!buf || n === 0) return ret(2, path.length + 1);
       if (n < path.length + 1) return ret(2, path.length + 1);
       for (let i = 0; i < path.length; i++) cpu.writeU8(buf + i, path.charCodeAt(i) & 0xff);
@@ -3265,7 +3104,7 @@ export function createWin32Stubs(runner) {
       const dst = Number(arg(cpu, 2));
       let full = src;
       if (!/^[A-Za-z]:[\\/]/.test(full) && !full.startsWith("\\\\")) {
-        full = `${mem.cwdW || "C:\\Godot"}\\${src}`.replace(/\\+/g, "\\");
+        full = `${mem.cwdW || "C:\\NXW"}\\${src}`.replace(/\\+/g, "\\");
       }
       if (!dst || n === 0) return ret(4, full.length + 1);
       if (n < full.length + 1) return ret(4, full.length + 1);
@@ -3284,7 +3123,7 @@ export function createWin32Stubs(runner) {
       const dst = Number(arg(cpu, 2));
       let full = src;
       if (!/^[A-Za-z]:[\\/]/.test(full) && !full.startsWith("\\\\")) {
-        full = `${mem.cwdW || "C:\\Godot"}\\${src}`.replace(/\\+/g, "\\");
+        full = `${mem.cwdW || "C:\\NXW"}\\${src}`.replace(/\\+/g, "\\");
       }
       if (!dst || n === 0) return ret(4, full.length + 1);
       if (n < full.length + 1) return ret(4, full.length + 1);
@@ -3300,7 +3139,7 @@ export function createWin32Stubs(runner) {
     "kernel32::getmodulefilenamew": (cpu) => {
       const buf = Number(arg(cpu, 1));
       const n = arg(cpu, 2) >>> 0;
-      const path = mem.modulePathW || "C:\\Godot\\PlantsVsZombies.exe";
+      const path = mem.modulePathW || "C:\\NXW\\app.exe";
       if (!buf || n === 0) return ret(3, 0);
       const copy = path.slice(0, Math.max(0, n - 1));
       for (let i = 0; i < copy.length; i++) cpu.writeU16(buf + i * 2, copy.charCodeAt(i));
@@ -3310,7 +3149,7 @@ export function createWin32Stubs(runner) {
     "kernel32::getmodulefilenamea": (cpu) => {
       const buf = Number(arg(cpu, 1));
       const n = arg(cpu, 2) >>> 0;
-      const path = mem.modulePathW || "C:\\Godot\\PlantsVsZombies.exe";
+      const path = mem.modulePathW || "C:\\NXW\\app.exe";
       if (!buf || n === 0) return ret(3, 0);
       const copy = path.slice(0, Math.max(0, n - 1));
       for (let i = 0; i < copy.length; i++) cpu.writeU8(buf + i, copy.charCodeAt(i) & 0xff);
@@ -3646,15 +3485,11 @@ export function createWin32Stubs(runner) {
         c.owner = null;
         const hadWaiters = c.waiters.length > 0;
         wakeLockWaiters(c.waiters);
-        // PVZ pe32: main often spins on CS without Sleep/Wait while a load
-        // worker is runnable. After Init (~150M), opportunistically pump so
-        // LoaderBar/titlescreen can finish. Underscore CreateFile probes after
-        // a GIF open are ImageLib alpha-channel search, not decode failure.
+        // Main can spin on a CS without Sleep/Wait while a worker is runnable;
+        // after a long run, opportunistically pump workers on release.
         if (!sync.current && !sync.pumping && sync.threads.size >= 1 && (cpu.steps | 0) > 150000000) {
-          const loadHeavy = !!sync._pvzLoadForced;
-          if (hadWaiters || loadHeavy) {
-            if (loadHeavy) pumpPvzLoadThread(cpu, 500000);
-            else pumpOneThread(cpu, 50000);
+          if (hadWaiters) {
+            pumpOneThread(cpu, 50000);
           } else {
             sync._csPump = (sync._csPump | 0) + 1;
             if ((sync._csPump & 0x1f) === 0) pumpOneThread(cpu, 40000);
@@ -3965,12 +3800,21 @@ export function createWin32Stubs(runner) {
       return WAIT_TIMEOUT;
     },
     "kernel32::sleep": (cpu) => {
-      void arg(cpu, 0);
+      const ms = arg(cpu, 0) >>> 0;
       // Main Sleep: run workers. Worker Sleep: return immediately; the
       // pump quantum preempts so main can progress (do not park on the
       // stub eip — that would re-enter Sleep forever without RET).
       if (!sync.pumping) {
-        pumpThreads(cpu, sync._pvzLoadForced ? 2_000_000 : 60000);
+        pumpThreads(cpu, 60000);
+      }
+      // A GUI frame loop that sleeps needs one host frame, then the call returns.
+      if (ms > 0 && runner.guiMode && !sync.pumping) {
+        if (runner._sleepYield) {
+          runner._sleepYield = false;
+          return 0;
+        }
+        runner._sleepYield = true;
+        return "yield";
       }
       return 0;
     },
@@ -3984,64 +3828,6 @@ export function createWin32Stubs(runner) {
       const flags = arg(cpu, 4) >>> 0;
       const tidAddr = arg(cpu, 5) >>> 0;
       const handle = createFakeThread(cpu, start, param, tidAddr, flags);
-      // PVZ: StartLoadingThread uses CRT _beginthread → CreateThread(0x6a5ab0 trampoline).
-      // That trampoline only runs CursorThreadProc (GetCursorPos/Sleep). LawnApp::
-      // LoadingThreadProc (LoaderBar/titlescreen) never runs. Schedule it ourselves
-      // with the real app pointer stored at CRT thread-block +0x58.
-      if (!pe64 && start === 0x6a5ab0 && param && !sync._pvzLoadForced) {
-        const app = cpu.readU32((param + 0x58) >>> 0) >>> 0;
-        const userStart = cpu.readU32((param + 0x54) >>> 0) >>> 0;
-        if (app > 0x10000 && userStart === 0x5dc190) {
-          sync._pvzLoadForced = true;
-          const stub = alloc(48);
-          // stdcall ThreadProc(lpParam):
-          //   push ebp / mov ebp,esp
-          //   mov ecx, [ebp+8]          ; LawnApp*
-          //   push ecx
-          //   call 0x457aa0             ; LoadingThreadProc (thiscall)
-          //   pop ecx
-          //   mov byte [ecx+0x56a], 1   ; load-ready (LoadingCompleted requires this)
-          //   mov byte [ecx+0x56c], 1   ; mLoadingThreadStarted
-          //   mov byte [ecx+0x56d], 1   ; mLoadingThreadCompleted
-          //   xor eax, eax / pop ebp / ret 4
-          const code = [
-            0x55, 0x8b, 0xec, 0x8b, 0x4d, 0x08, 0x51, 0xe8, 0, 0, 0, 0, 0x59,
-            0xc6, 0x81, 0x6a, 0x05, 0x00, 0x00, 0x01,
-            0xc6, 0x81, 0x6c, 0x05, 0x00, 0x00, 0x01,
-            0xc6, 0x81, 0x6d, 0x05, 0x00, 0x00, 0x01,
-            0x33, 0xc0, 0x5d, 0xc2, 0x04, 0x00,
-          ];
-          for (let i = 0; i < code.length; i++) cpu.writeU8(stub + i, code[i]);
-          const callAt = stub + 7;
-          const rel = (0x457aa0 - (callAt + 5)) | 0;
-          cpu.writeU32(callAt + 1, rel >>> 0);
-          const loadHandle = createFakeThread(cpu, stub, app, 0, 0);
-          const loadThr = sync.threads.get(loadHandle >>> 0);
-          if (loadThr) loadThr.pvzLoad = true;
-          runner.writeConsole?.(
-            `[pvz] forced LoadingThreadProc app=0x${app.toString(16)} stub=0x${stub.toString(16)}\n`
-          );
-          // Kick the loader hard now — Sleep/CS pumping alone starves it behind
-          // the cursor thread and the GUI looks frozen for minutes.
-          if (!sync.pumping) {
-            for (let i = 0; i < 200; i++) {
-              const thr = [...sync.threads.values()].find((t) => t.pvzLoad);
-              if (!thr || thr.status === "done") break;
-              // If the loader parked on Wait/CS, pump peers that may signal it,
-              // then continue — do not abort the kick on the first park.
-              if (thr.status === "waiting") {
-                if (!pumpOneThread(cpu, 200000) && !pumpPvzLoadThread(cpu, 500000)) {
-                  // Still parked with nothing runnable: give up this kick;
-                  // runAsync.pumpWorkers will resume once main yields a slice.
-                  break;
-                }
-                continue;
-              }
-              if (!pumpPvzLoadThread(cpu, 500000) && !pumpOneThread(cpu, 500000)) break;
-            }
-          }
-        }
-      }
       return ret(6, handle);
     },
     "kernel32::resumethread": (cpu) => {
@@ -4107,7 +3893,7 @@ export function createWin32Stubs(runner) {
       // LPWSTR* CommandLineToArgvW(LPCWSTR lpCmdLine, int *pNumArgs)
       const cmdPtr = arg(cpu, 0);
       const argcPtr = Number(arg(cpu, 1));
-      const cmd = (cmdPtr ? readWString(cpu, cmdPtr) : "") || "godot.exe";
+      const cmd = (cmdPtr ? readWString(cpu, cmdPtr) : "") || "app.exe";
       const args = [];
       let cur = "";
       let inQ = false;
@@ -4127,7 +3913,7 @@ export function createWin32Stubs(runner) {
         cur += ch;
       }
       if (cur) args.push(cur);
-      if (!args.length) args.push("godot.exe");
+      if (!args.length) args.push("app.exe");
 
       const ptrSize = pe64 ? 8 : 4;
       const tableSize = (args.length + 1) * ptrSize;
@@ -5075,7 +4861,7 @@ export function createWin32Stubs(runner) {
     "user32::loadicona": () => S(n32(2), 0x5001),
     "user32::loadiconw": () => S(n32(2), 0x5001),
     // GetCursorPos/ScreenToClient: user32 fallback assumed 1 stdcall arg, but
-    // ScreenToClient is 2 — PVZ's load thread leaked stack every Sleep loop.
+    // ScreenToClient is 2 — the mismatch leaked guest stack on every call.
     "user32::getcursorpos": (cpu) => {
       const p = Number(arg(cpu, 0));
       if (p) {
@@ -5099,7 +4885,9 @@ export function createWin32Stubs(runner) {
             : vk === 4
               ? 4
               : 0;
-      const down = bit ? ((display._mouseButtons | 0) & bit) !== 0 : false;
+      const down = bit
+        ? ((display._mouseButtons | 0) & bit) !== 0
+        : !!(display.keys && display.keys[vk]);
       // high bit set while down; low bit is "was pressed since last call" (approx)
       return S(n32(1), down ? 0x8001 : 0);
     },
@@ -5252,8 +5040,7 @@ export function createWin32Stubs(runner) {
       display._hdcSelected?.delete(arg(cpu, 0) >>> 0);
       return S(n32(1), 1);
     },
-    // CreateDIBSection(hdc, pbmi, usage, ppvBits, hSection, offset) — PopCap
-    // DDImage::CommitBits / windowed present uses DIB sections + BitBlt.
+    // CreateDIBSection(hdc, pbmi, usage, ppvBits, hSection, offset)
     "gdi32::createdibsection": (cpu) => {
       const bmi = Number(arg(cpu, 1)) >>> 0;
       const ppvBits = Number(arg(cpu, 3)) >>> 0;
@@ -5354,7 +5141,7 @@ export function createWin32Stubs(runner) {
   runner._glStubs = glStubs;
   Object.assign(api, glStubs.api);
 
-  // ---- DirectDraw software path (PopCap / SexyApp) ----
+  // ---- DirectDraw (software path) ----
   const ddStubs = createDDrawStubs(runner, {
     arg,
     pe64,
@@ -5366,7 +5153,12 @@ export function createWin32Stubs(runner) {
   });
   Object.assign(api, ddStubs.api);
 
-  // ---- DirectSound (PopCap SoundManager init) ----
+  // ---- Direct3D 9 (Clear / Present / XYZRHW+DIFFUSE triangles) ----
+  const d3d9Stubs = createD3D9Stubs(runner, { arg, pe64, alloc, ret });
+  runner._d3d9Stubs = d3d9Stubs;
+  Object.assign(api, d3d9Stubs.api);
+
+  // ---- DirectSound ----
   const dsStubs = createDSoundStubs(runner, { arg, pe64, alloc, ret });
   Object.assign(api, dsStubs.api);
 
@@ -5380,12 +5172,16 @@ export function createWin32Stubs(runner) {
       }
       return glStubs.installFakeModule();
     }
+    if (gpu === "d3d9") {
+      display.noteGpuLibrary(gpu);
+      return d3d9Stubs.installFakeModule();
+    }
     if (gpu) {
       display.noteGpuLibrary(gpu);
       if (!runner._gpuLibLogged) {
         runner._gpuLibLogged = true;
         runner.writeConsole(
-          `[graphics] “${gpu}” is not emulated yet (D3D/Vulkan). OpenGL via HostGL is the current path.\n`
+          `[graphics] “${gpu}” is not emulated yet (D3D10+/Vulkan). D3D9 clear/present/triangles and OpenGL via HostGL are the current path.\n`
         );
       }
       // Keep loaders alive; GetProcAddress will return 0 for missing D3D exports.
@@ -5452,14 +5248,10 @@ export function createWin32Stubs(runner) {
     return ret(2, 1);
   };
   api["kernel32::gettickcount"] = (cpu) => {
-    // Yield to guest workers on pe32 spin-wait loops (PVZ load thread).
+    // Yield to guest workers on spin-wait loops.
     if (!sync.current && !sync.pumping && findRunnableThread()) {
       sync._tickPump = (sync._tickPump | 0) + 1;
-      const every = sync._pvzLoadForced ? 0x03 : 0xff;
-      if ((sync._tickPump & every) === 0) {
-        if (sync._pvzLoadForced) pumpPvzLoadThread(cpu, 400000);
-        else pumpOneThread(cpu, 12000);
-      }
+      if ((sync._tickPump & 0xff) === 0) pumpOneThread(cpu, 12000);
     }
     return ret(0, (Date.now() & 0xffffffff) >>> 0);
   };
@@ -5473,11 +5265,7 @@ export function createWin32Stubs(runner) {
     }
     if (!sync.current && !sync.pumping && findRunnableThread()) {
       sync._qpcPump = (sync._qpcPump | 0) + 1;
-      const every = sync._pvzLoadForced ? 0x01 : 0x7f;
-      if ((sync._qpcPump & every) === 0) {
-        if (sync._pvzLoadForced) pumpPvzLoadThread(cpu, 400000);
-        else pumpOneThread(cpu, 12000);
-      }
+      if ((sync._qpcPump & 0x7f) === 0) pumpOneThread(cpu, 12000);
     }
     return ret(1, 1);
   };

@@ -1,4 +1,4 @@
-import { parseNXW, MACHINE_NAMES, SUBSYSTEM_NAMES } from "./nxw-format.js";
+import { openNXW, MACHINE_NAMES, SUBSYSTEM_NAMES } from "./nxw-format.js";
 import { parseNXP, isZipBuffer } from "./nxp-format.js";
 import { NXWRunner, isGuiPackage } from "./nxw-runner.js";
 import {
@@ -6,6 +6,7 @@ import {
   WM_LBUTTONUP,
   WM_MOUSEMOVE,
   WM_KEYDOWN,
+  WM_KEYUP,
   WM_CLOSE,
 } from "./display.js";
 import { detectUnsupportedGraphics } from "./graphics-detect.js";
@@ -18,15 +19,6 @@ const stopBtn = document.getElementById("stop-btn");
 const jitToggle = document.getElementById("jit-toggle");
 const consoleOut = document.getElementById("console-out");
 const statusEl = document.getElementById("status");
-const loadProgressEl = document.getElementById("load-progress");
-const loadProgressLabel = document.getElementById("load-progress-label");
-const loadProgressCounts = document.getElementById("load-progress-counts");
-const loadProgressBar = document.getElementById("load-progress-bar");
-const loadProgressLeft = document.getElementById("load-progress-left");
-const loadProgressPct = document.getElementById("load-progress-pct");
-const screenLoadOverlay = document.getElementById("screen-load-overlay");
-const screenLoadText = document.getElementById("screen-load-text");
-const screenLoadBar = document.getElementById("screen-load-bar");
 const displayTitle = document.getElementById("display-title");
 const tabTerminal = document.getElementById("tab-terminal");
 const tabScreen = document.getElementById("tab-screen");
@@ -49,55 +41,6 @@ let logBase = ""; // console text without the live draft echo
 function setStatus(msg, kind = "") {
   statusEl.textContent = msg;
   statusEl.className = kind ? `status ${kind}` : "status";
-}
-
-function hideLoadProgressUi() {
-  loadProgressEl?.classList.add("hidden");
-  screenLoadOverlay?.classList.add("hidden");
-}
-
-/** @param {{ done: number, total: number, left: number, complete?: boolean } | null | undefined} lp */
-function updateLoadProgressUi(lp, steps = 0) {
-  if (!lp || !(lp.total > 0)) {
-    hideLoadProgressUi();
-    return;
-  }
-  const done = lp.done | 0;
-  const total = lp.total | 0;
-  const left = Math.max(0, lp.left ?? total - done);
-  const pct = lp.complete ? 100 : Math.min(100, Math.floor((done * 100) / Math.max(1, total)));
-  const stepsM = (steps / 1e6).toFixed(1);
-
-  loadProgressEl?.classList.remove("hidden");
-  if (loadProgressLabel) {
-    loadProgressLabel.textContent = lp.complete ? "Assets loaded" : "Loading assets";
-  }
-  if (loadProgressCounts) loadProgressCounts.textContent = `${done} / ${total}`;
-  if (loadProgressBar) loadProgressBar.style.width = `${pct}%`;
-  if (loadProgressLeft) {
-    loadProgressLeft.textContent = lp.complete ? "done" : `${left} left · ${stepsM}M steps`;
-  }
-  if (loadProgressPct) loadProgressPct.textContent = `${pct}%`;
-
-  if (screenLoadOverlay && screenLoadText && screenLoadBar) {
-    if (lp.complete) {
-      screenLoadOverlay.classList.add("hidden");
-    } else {
-      screenLoadOverlay.classList.remove("hidden");
-      screenLoadText.textContent = `${done} / ${total} loaded · ${left} left (${pct}%)`;
-      screenLoadBar.style.width = `${pct}%`;
-    }
-  }
-
-  setStatus(
-    lp.complete
-      ? `Assets loaded: ${total} / ${total}`
-      : `Loading assets: ${done} / ${total} (${left} left, ${pct}%) · ${stepsM}M steps`,
-    lp.complete ? "ok" : ""
-  );
-  if (displayTitle && !lp.complete) {
-    displayTitle.textContent = `Screen — ${done}/${total} (${left} left)`;
-  }
 }
 
 function formatBytes(n) {
@@ -205,6 +148,10 @@ function graphicsWarningHtml(gfx) {
   if (gfx.level === "hostgl") {
     return `<p class="graphics-warn graphics-warn-hostgl"><strong>HostGL (experimental):</strong> OpenGL via WebGL —
       clear/swap, shaders, buffers, textures, and draw calls are wired. Godot may still miss extensions/probes.</p>`;
+  }
+  if (gfx.level === "d3d9") {
+    return `<p class="graphics-warn graphics-warn-hostgl"><strong>D3D9 (experimental):</strong> clear, present, colored triangles, and A8R8G8B8 textures.
+      Shaders and D3D10+ are not covered yet.</p>`;
   }
   return `<p class="graphics-warn"><strong>Screen will stay blank:</strong> this package needs
     <code>${gfx.label}</code>. D3D/Vulkan are not emulated yet (roadmap: OpenGL HostGL → D3D9/11 for XNA/FNA).</p>`;
@@ -324,7 +271,7 @@ async function loadBuffer(buffer, name) {
       }
       return;
     }
-    const nxw = parseNXW(buffer);
+    const nxw = await openNXW(buffer);
     const { gui, gfx } = renderNXW(nxw, u8);
     current = { kind: "nxw", data: nxw, name, buffer, gui, gfx };
     runBtn.disabled = false;
@@ -379,11 +326,6 @@ function wireDisplayInput(display) {
     display._mouseY = y;
     display._mouseButtons = (display._mouseButtons | 0) | 1;
     display.post(display.hwnd, WM_LBUTTONDOWN, 1, (y << 16) | (x & 0xffff));
-    // Queue host SexyApp mouse inject for the next yield (safe vs mid-slice).
-    if (activeRunner) {
-      if (!activeRunner._pvzPendingMouse) activeRunner._pvzPendingMouse = [];
-      activeRunner._pvzPendingMouse.push({ x, y, down: true });
-    }
   };
   guestScreen.onmouseup = (ev) => {
     const { x, y } = toGuest(ev);
@@ -391,10 +333,6 @@ function wireDisplayInput(display) {
     display._mouseY = y;
     display._mouseButtons = (display._mouseButtons | 0) & ~1;
     display.post(display.hwnd, WM_LBUTTONUP, 0, (y << 16) | (x & 0xffff));
-    if (activeRunner) {
-      if (!activeRunner._pvzPendingMouse) activeRunner._pvzPendingMouse = [];
-      activeRunner._pvzPendingMouse.push({ x, y, down: false });
-    }
   };
   guestScreen.onmousemove = (ev) => {
     const { x, y } = toGuest(ev);
@@ -409,7 +347,14 @@ function wireDisplayInput(display) {
   };
   guestScreen.onkeydown = (ev) => {
     if (!activeRunner?.guiMode || displayMode !== "screen") return;
-    display.post(display.hwnd, WM_KEYDOWN, ev.keyCode || 0, 0);
+    if (ev.key.startsWith("Arrow") || ev.key === " ") ev.preventDefault();
+    display.setKey(ev.keyCode || 0, true);
+    if (!ev.repeat) display.post(display.hwnd, WM_KEYDOWN, ev.keyCode || 0, 0);
+  };
+  guestScreen.onkeyup = (ev) => {
+    if (!activeRunner?.guiMode || displayMode !== "screen") return;
+    display.setKey(ev.keyCode || 0, false);
+    display.post(display.hwnd, WM_KEYUP, ev.keyCode || 0, 0);
   };
 }
 
@@ -493,28 +438,12 @@ runBtn.addEventListener("click", async () => {
     }
 
     const t0 = performance.now();
-    // Show progress as soon as the runner has counted pack assets.
-    updateLoadProgressUi(runner.loadProgress, 0);
-    // Coalesce DOM updates — firing on every CreateFile during a tight load
-    // can itself stall the tab.
-    let loadUiRaf = 0;
-    runner.onLoadProgress = (lp) => {
-      if (loadUiRaf) return;
-      loadUiRaf = requestAnimationFrame(() => {
-        loadUiRaf = 0;
-        updateLoadProgressUi(lp, runner.cpu?.steps || 0);
-      });
-    };
     const result = await runner.runAsync({
       interactive: true,
       maxFrames: 1_000_000,
       maxWallMs: 30 * 60_000,
-      // Larger slices so LoadingThreadProc + ShowGameSelector finish in-browser.
       sliceSteps: 1_000_000,
-      onFrame: () => {
-        updateLoadProgressUi(runner.loadProgress, runner.cpu?.steps || 0);
-        return new Promise((r) => requestAnimationFrame(r));
-      },
+      onFrame: () => new Promise((r) => requestAnimationFrame(r)),
       onConsole: (text) => {
         renderTerminalLog(text || "(no output)");
       },
@@ -558,13 +487,6 @@ runBtn.addEventListener("click", async () => {
         if (top) final += `\nJIT miss ops: ${top}`;
       }
     }
-    if (runner.loadProgress?.total) {
-      const lp = runner.loadProgress;
-      final += `\nLoad: ${lp.done} / ${lp.total} assets` + (lp.complete ? " (complete)" : ` (${lp.left} left)`);
-      updateLoadProgressUi(lp, result.steps || 0);
-    } else {
-      hideLoadProgressUi();
-    }
     renderTerminalLog(final);
 
     let status = result.stopped
@@ -579,12 +501,6 @@ runBtn.addEventListener("click", async () => {
       setStatus(status, "warn");
       setDisplayMode("terminal");
       displayTitle.textContent = "Terminal — see errors above";
-    } else if (runner.loadProgress?.total && !runner.loadProgress.complete) {
-      const lp = runner.loadProgress;
-      setStatus(
-        `${status} — assets ${lp.done}/${lp.total} (${lp.left} left)`,
-        "warn"
-      );
     } else {
       setStatus(status, result.halted && !result.stopped ? "ok" : "warn");
     }
@@ -594,15 +510,11 @@ runBtn.addEventListener("click", async () => {
   } catch (err) {
     renderTerminalLog((logBase || "") + `\nError: ${err.message}`);
     setStatus(err.message, "err");
-    if (activeRunner?.loadProgress?.total) {
-      updateLoadProgressUi(activeRunner.loadProgress, activeRunner.cpu?.steps || 0);
-    }
   } finally {
     running = false;
     runBtn.disabled = false;
     stopBtn.disabled = true;
     setTerminalEnabled(false, false);
-    if (activeRunner) activeRunner.onLoadProgress = null;
   }
 });
 
@@ -611,8 +523,8 @@ setDisplayMode("terminal");
 setTerminalEnabled(false, false);
 setStatus("Drop a .nxw / .nxd / .nxp file or click Browse", "");
 
-// Auto-load from arcade / deep links:
-//   /runtime/?pkg=/games/pvz/pvz.nxp&run=1&embed=1
+// Auto-load from deep links:
+//   /runtime/?pkg=/samples/game/game.nxp&run=1&embed=1
 //   /runtime/?nxp=...  /runtime/?nxw=...  (aliases)
 (async () => {
   try {

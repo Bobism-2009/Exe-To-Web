@@ -1,0 +1,143 @@
+// Host side: console output, idling, stdin. Native builds print to stdout and
+// read stdin; the wasm build hands these to the page UI (webui.nxa).
+#include <std/inline>
+#include <std/time>
+#include <std/os>
+
+inline_cpp! {
+#include <stdio.h>
+#include <string>
+static void nx_out(const std::string& s) {
+    fwrite(s.data(), 1, s.size(), stdout);
+    fflush(stdout);
+}
+static int nx_stdin_line(std::string* out) {
+    char buf[4096];
+    if (!fgets(buf, sizeof buf, stdin)) return 0;
+    *out = buf;
+    return 1;
+}
+static std::string nx_read_file(const std::string& path, bool* ok) {
+    FILE* f = fopen(path.c_str(), "rb");
+    *ok = false;
+    if (!f) return std::string();
+    std::string s;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+    fclose(f);
+    *ok = true;
+    return s;
+}
+}
+
+let HOST_ECHO: bool = true;
+
+fn host_print(s: string) {
+#if defined(__wasm__)
+    ui_console_append(s);
+#else
+    if (HOST_ECHO) nx_out(s);
+#endif
+}
+
+// called about every 16 ms while the guest runs
+fn host_frame() {
+#if defined(__wasm__)
+    ui_frame();
+#else
+    gui_host_frame();
+#endif
+}
+
+// nothing runnable: wait up to ms
+fn host_idle(ms: int) {
+#if defined(__wasm__)
+    ui_idle(ms);
+#else
+    gui_host_frame();
+    time.sleep(ms < 1 ? 1 : ms);
+#endif
+}
+
+// make more stdin available (may block on native; on wasm returns at once and
+// the caller blocks the guest thread until the user enters a line)
+fn host_stdin_fill() {
+    if (STDIN_EOF) return;
+#if defined(__wasm__)
+    ui_stdin_take();
+#else
+    let line: string = "";
+    if (nx_stdin_line(&line) == 1) STDIN_BUF += line;
+    else STDIN_EOF = true;
+#endif
+}
+
+fn host_stdin_poll() {
+#if defined(__wasm__)
+    ui_stdin_take();
+#endif
+}
+
+fn host_read_file(path: string, ok: *bool): string {
+    let good = false;
+    let s: string = nx_read_file(path, &good);
+    *ok = good;
+    return s;
+}
+
+// An asset beside the program. Native reads the disk. The page reads a file
+// the HTML already fetched, then a URL next to the page.
+fn host_asset(rel: string, ok: *bool): string {
+    let p = rel;
+    if (len(FS_ROOT) > 0 && FS_ROOT != ".") p = FS_ROOT + "/" + rel;
+#if defined(__wasm__)
+    return ui_asset(p, ok);
+#else
+    return host_read_file(p, ok);
+#endif
+}
+
+fn host_asset_url(rel: string): string {
+    if (len(FS_ROOT) > 0 && FS_ROOT != ".") return FS_ROOT + "/" + rel;
+    return rel;
+}
+
+// Byte length of an asset, or -1 when the host would have to read the whole file.
+fn host_asset_size(rel: string): int {
+#if defined(__wasm__)
+    return ui_asset_size(host_asset_url(rel));
+#else
+    return -1;
+#endif
+}
+
+// One slice of a large asset. Empty when this host has no ranged reads.
+fn host_asset_span(rel: string, off: int, n: int): string {
+#if defined(__wasm__)
+    return ui_asset_span(host_asset_url(rel), off, n);
+#else
+    return "";
+#endif
+}
+
+// Save bundles: a file on disk natively, browser storage on the page.
+fn host_read_save(path: string, ok: *bool): string {
+#if defined(__wasm__)
+    return ui_read_save(path, ok);
+#else
+    return host_read_file(path, ok);
+#endif
+}
+
+fn host_write_save(path: string, data: string): bool {
+#if defined(__wasm__)
+    return ui_write_save(path, data);
+#else
+    return host_write_file(path, data);
+#endif
+}
+
+fn host_write_file(path: string, data: string): bool {
+    return os.save(path, data) == 1;
+}

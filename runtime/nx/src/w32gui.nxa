@@ -1,0 +1,1652 @@
+// user32 / gdi32: windows, messages, device contexts and software drawing.
+// Every top-level window owns a pixel surface (0xRRGGBB per pixel) for its
+// client area; child windows draw into their top-level window's surface.
+
+struct GClass {
+    name: string;
+    proc: unsigned long;
+    style: unsigned long;
+    brush: unsigned long;
+    inst: unsigned long;
+    cursor: unsigned long;
+    icon: unsigned long;
+    cls_extra: unsigned long;
+    wnd_extra: int;
+    menu: unsigned long;
+    wide: bool;
+}
+
+struct GWin {
+    hwnd: unsigned long;
+    cls: string;
+    proc: unsigned long;
+    title: string;
+    style: unsigned long;
+    exstyle: unsigned long;
+    x: int;
+    y: int;
+    w: int;
+    h: int;
+    parent: unsigned long;
+    owner: unsigned long;
+    id: unsigned long;
+    inst: unsigned long;
+    visible: bool;
+    dirty: bool;
+    erase: bool;
+    alive: bool;
+    user: unsigned long;
+    extra: unsigned long;
+    thread: int;
+    sw: int;
+    sh: int;
+    builtin: bool;
+    wide: bool;
+}
+
+struct GObj {
+    kind: int;
+    color: int;
+    style: int;
+    width: int;
+    height: int;
+    weight: int;
+    w: int;
+    h: int;
+    bpp: int;
+    px: []int;
+    bits: unsigned long;
+    stride: int;
+    topdown: bool;
+    stock: bool;
+    pal: []int;
+    face: string;
+}
+
+struct GDC {
+    hwnd: unsigned long;
+    bitmap: unsigned long;
+    brush: unsigned long;
+    pen: unsigned long;
+    font: unsigned long;
+    text: int;
+    bk: int;
+    bkmode: int;
+    align: unsigned long;
+    px: int;
+    py: int;
+    ox: int;
+    oy: int;
+    rop: int;
+    stretch: int;
+    dc_brush: int;
+    dc_pen: int;
+    paint: bool;
+}
+
+struct GMsg {
+    hwnd: unsigned long;
+    msg: unsigned long;
+    wp: unsigned long;
+    lp: unsigned long;
+    tid: unsigned long;
+    time: unsigned long;
+}
+
+struct GTimer {
+    hwnd: unsigned long;
+    id: unsigned long;
+    ms: float;
+    due: float;
+    proc: unsigned long;
+}
+
+let const GO_BRUSH: int = 1;
+let const GO_PEN: int = 2;
+let const GO_FONT: int = 3;
+let const GO_BITMAP: int = 4;
+let const GO_OTHER: int = 5;
+
+let GCLASSES: map[string]GClass;
+let GATOMS: map[unsigned long]string;
+let NEXT_ATOM: unsigned long = 0xc000;
+let WINS: map[unsigned long]GWin;
+let WIN_ORDER: []unsigned long;
+let NEXT_HWND: unsigned long = 0x10010;
+let GOBJS: map[unsigned long]GObj;
+let NEXT_GOBJ: unsigned long = 0x20000;
+let DCS: map[unsigned long]GDC;
+let NEXT_DC: unsigned long = 0x30000;
+let MSGQ: []GMsg;
+let QUIT_TID: map[unsigned long]unsigned long;
+let TIMERS: []GTimer;
+let MAIN_HWND: unsigned long = 0;
+let FOCUS_HWND: unsigned long = 0;
+let CAPTURE_HWND: unsigned long = 0;
+let ACTIVE_HWND: unsigned long = 0;
+let DISPLAY_DIRTY: bool = false;
+let GUI_USED: bool = false;
+// bumped by BeginPaint / ValidateRect
+let PAINT_SEQ: int = 0;
+// the main window's last picture, kept for --shot after it closes
+let LAST_SURF: []int;
+let LAST_W: int = 0;
+let LAST_H: int = 0;
+let STOCK: []unsigned long;
+let DEF_PROC_A: unsigned long = 0;
+let DEF_PROC_W: unsigned long = 0;
+let KEYS: []int;
+let MOUSE_X: int = 0;
+let MOUSE_Y: int = 0;
+let MOUSE_BTN: int = 0;
+let CURSOR_SHOWN: int = 0;
+let SCREEN_W: int = 1280;
+let SCREEN_H: int = 720;
+let GUI_HEADLESS: bool = false;
+let GUI_CLOSE_AFTER: float = 0.0;
+let GUI_CLOSE_SENT: bool = false;
+let GUI_SHOT: string = "";
+// test harness (native CLI): periodic screenshots and scripted input
+let GUI_SHOT_DIR: string = "";
+let GUI_SHOT_EVERY: float = 0.0;
+let GUI_SHOT_LAST: float = 0.0;
+let GUI_SHOT_N: int = 0;
+let GUI_SCRIPT: string = "";
+let GUI_SCRIPT_AT: int = 0;
+let GUI_STAT_LAST: float = 0.0;
+let GUI_STAT_STEPS: long = 0;
+let GUI_STATS: bool = false;
+let D3D_PRES: int = 0;
+// window back surfaces (0xRRGGBB), apart from GWin so window copies stay small
+let WSURF: map[unsigned long][]int;
+let CLIP_TEXT: string = "";
+let CLIP_OPEN: bool = false;
+let MSG_TIME: unsigned long = 0;
+let SURF_EMPTY: []int;
+
+// target resolved by dc_target()
+let T_OK: bool = false;
+let T_W: int = 0;
+let T_H: int = 0;
+let T_OX: int = 0;
+let T_OY: int = 0;
+let T_CX0: int = 0;
+let T_CY0: int = 0;
+let T_CX1: int = 0;
+let T_CY1: int = 0;
+let T_WIN: unsigned long = 0;
+let T_BMP: unsigned long = 0;
+
+// 5x7 font from std/gfx, columns left to right, bit 0 = top row
+let FONT5X7: []int = [
+    0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x5F,0x00,0x00, 0x00,0x07,0x00,0x07,0x00,
+    0x14,0x7F,0x14,0x7F,0x14, 0x24,0x2A,0x7F,0x2A,0x12, 0x23,0x13,0x08,0x64,0x62,
+    0x36,0x49,0x56,0x20,0x50, 0x00,0x08,0x07,0x03,0x00, 0x00,0x1C,0x22,0x41,0x00,
+    0x00,0x41,0x22,0x1C,0x00, 0x2A,0x1C,0x7F,0x1C,0x2A, 0x08,0x08,0x3E,0x08,0x08,
+    0x00,0x80,0x70,0x30,0x00, 0x08,0x08,0x08,0x08,0x08, 0x00,0x00,0x60,0x60,0x00,
+    0x20,0x10,0x08,0x04,0x02, 0x3E,0x51,0x49,0x45,0x3E, 0x00,0x42,0x7F,0x40,0x00,
+    0x72,0x49,0x49,0x49,0x46, 0x21,0x41,0x49,0x4D,0x33, 0x18,0x14,0x12,0x7F,0x10,
+    0x27,0x45,0x45,0x45,0x39, 0x3C,0x4A,0x49,0x49,0x31, 0x41,0x21,0x11,0x09,0x07,
+    0x36,0x49,0x49,0x49,0x36, 0x46,0x49,0x49,0x29,0x1E, 0x00,0x00,0x14,0x00,0x00,
+    0x00,0x40,0x34,0x00,0x00, 0x00,0x08,0x14,0x22,0x41, 0x14,0x14,0x14,0x14,0x14,
+    0x00,0x41,0x22,0x14,0x08, 0x02,0x01,0x59,0x09,0x06, 0x3E,0x41,0x5D,0x59,0x4E,
+    0x7C,0x12,0x11,0x12,0x7C, 0x7F,0x49,0x49,0x49,0x36, 0x3E,0x41,0x41,0x41,0x22,
+    0x7F,0x41,0x41,0x22,0x1C, 0x7F,0x49,0x49,0x49,0x41, 0x7F,0x09,0x09,0x09,0x01,
+    0x3E,0x41,0x41,0x51,0x73, 0x7F,0x08,0x08,0x08,0x7F, 0x00,0x41,0x7F,0x41,0x00,
+    0x20,0x40,0x41,0x3F,0x01, 0x7F,0x08,0x14,0x22,0x41, 0x7F,0x40,0x40,0x40,0x40,
+    0x7F,0x02,0x1C,0x02,0x7F, 0x7F,0x04,0x08,0x10,0x7F, 0x3E,0x41,0x41,0x41,0x3E,
+    0x7F,0x09,0x09,0x09,0x06, 0x3E,0x41,0x51,0x21,0x5E, 0x7F,0x09,0x19,0x29,0x46,
+    0x26,0x49,0x49,0x49,0x32, 0x01,0x01,0x7F,0x01,0x01, 0x3F,0x40,0x40,0x40,0x3F,
+    0x1F,0x20,0x40,0x20,0x1F, 0x3F,0x40,0x38,0x40,0x3F, 0x63,0x14,0x08,0x14,0x63,
+    0x03,0x04,0x78,0x04,0x03, 0x61,0x51,0x49,0x45,0x43, 0x00,0x7F,0x41,0x41,0x41,
+    0x02,0x04,0x08,0x10,0x20, 0x00,0x41,0x41,0x41,0x7F, 0x04,0x02,0x01,0x02,0x04,
+    0x40,0x40,0x40,0x40,0x40, 0x00,0x03,0x07,0x08,0x00, 0x20,0x54,0x54,0x54,0x78,
+    0x7F,0x48,0x44,0x44,0x38, 0x38,0x44,0x44,0x44,0x20, 0x38,0x44,0x44,0x48,0x7F,
+    0x38,0x54,0x54,0x54,0x18, 0x08,0x7E,0x09,0x01,0x02, 0x18,0xA4,0xA4,0xA4,0x7C,
+    0x7F,0x08,0x04,0x04,0x78, 0x00,0x44,0x7D,0x40,0x00, 0x40,0x80,0x84,0x7D,0x00,
+    0x7F,0x10,0x28,0x44,0x00, 0x00,0x41,0x7F,0x40,0x00, 0x7C,0x04,0x78,0x04,0x78,
+    0x7C,0x08,0x04,0x04,0x78, 0x38,0x44,0x44,0x44,0x38, 0xFC,0x18,0x24,0x24,0x18,
+    0x18,0x24,0x24,0x18,0xFC, 0x7C,0x08,0x04,0x04,0x08, 0x48,0x54,0x54,0x54,0x24,
+    0x04,0x3F,0x44,0x40,0x20, 0x3C,0x40,0x40,0x20,0x7C, 0x1C,0x20,0x40,0x20,0x1C,
+    0x3C,0x40,0x30,0x40,0x3C, 0x44,0x28,0x10,0x28,0x44, 0x1C,0xA0,0xA0,0xA0,0x7C,
+    0x44,0x64,0x54,0x4C,0x44, 0x00,0x08,0x36,0x41,0x00, 0x00,0x00,0x77,0x00,0x00,
+    0x00,0x41,0x36,0x08,0x00, 0x08,0x04,0x08,0x10,0x08
+];
+
+// ------------------------------------------------------------ colors
+
+fn rgb_of_colorref(c: unsigned long): int {
+    return (int)(((c & 0xff) << 16) | (c & 0xff00) | ((c >> 16) & 0xff));
+}
+
+fn colorref_of_rgb(c: int): unsigned long {
+    let v = (unsigned long)c;
+    return ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
+}
+
+fn sys_color(i: int): int {
+    switch (i) {
+        case 0: return 0xc8c8c8;
+        case 1: return 0x000000;
+        case 2: return 0x99b4d1;
+        case 3: return 0xbfcddb;
+        case 4: return 0xf0f0f0;
+        case 5: return 0xffffff;
+        case 6: return 0x646464;
+        case 7: return 0x000000;
+        case 8: return 0x000000;
+        case 9: return 0x000000;
+        case 10: return 0xb4b4b4;
+        case 11: return 0xf4f7fc;
+        case 12: return 0xababab;
+        case 13: return 0x0078d7;
+        case 14: return 0xffffff;
+        case 15: return 0xf0f0f0;
+        case 16: return 0xa0a0a0;
+        case 17: return 0x6d6d6d;
+        case 18: return 0x000000;
+        case 19: return 0x000000;
+        case 20: return 0xffffff;
+        case 21: return 0x696969;
+        case 22: return 0xe3e3e3;
+        case 23: return 0x000000;
+        case 24: return 0xffffe1;
+        default: return 0xf0f0f0;
+    }
+    return 0xf0f0f0;
+}
+
+// ------------------------------------------------------------ GDI objects
+
+fn new_gobj(kind: int): unsigned long {
+    let h = NEXT_GOBJ;
+    NEXT_GOBJ += 4;
+    let o: GObj;
+    o.kind = kind;
+    o.bpp = 32;
+    GOBJS[h] = o;
+    return h;
+}
+
+fn new_brush(color: int, style: int): unsigned long {
+    let h = new_gobj(GO_BRUSH);
+    GOBJS[h].color = color;
+    GOBJS[h].style = style;
+    return h;
+}
+
+fn new_pen(color: int, style: int, width: int): unsigned long {
+    let h = new_gobj(GO_PEN);
+    GOBJS[h].color = color;
+    GOBJS[h].style = style;
+    GOBJS[h].width = width < 1 ? 1 : width;
+    return h;
+}
+
+fn new_font(height: int, weight: int, face: string): unsigned long {
+    let h = new_gobj(GO_FONT);
+    GOBJS[h].height = height;
+    GOBJS[h].weight = weight;
+    GOBJS[h].face = face;
+    return h;
+}
+
+fn new_bitmap(w: int, h: int, bpp: int): unsigned long {
+    let b = new_gobj(GO_BITMAP);
+    let o = &GOBJS[b];
+    o.w = w < 1 ? 1 : w;
+    o.h = h < 1 ? 1 : h;
+    o.bpp = bpp;
+    for (i, o.w * o.h) o.px.push(0);
+    return b;
+}
+
+// brush handle -> color, or -1 for a null/hollow brush
+fn brush_color(h: unsigned long): int {
+    if (h == 0) return -1;
+    if (h <= 32) return sys_color((int)h - 1);
+    if (!GOBJS.has(h)) return -1;
+    let o = GOBJS[h];
+    if (o.kind != GO_BRUSH || o.style == 1) return -1;
+    return o.color;
+}
+
+fn stock_init() {
+    STOCK.clear();
+    let colors: []int = [0xffffff, 0xc0c0c0, 0x808080, 0x404040, 0x000000];
+    for (c in colors) {
+        let b = new_brush(c, 0);
+        GOBJS[b].stock = true;
+        STOCK.push(b);
+    }
+    let nb = new_brush(0, 1);
+    GOBJS[nb].stock = true;
+    STOCK.push(nb);
+    let pens: []int = [0xffffff, 0x000000];
+    for (c in pens) {
+        let p = new_pen(c, 0, 1);
+        GOBJS[p].stock = true;
+        STOCK.push(p);
+    }
+    let np = new_pen(0, 5, 1);
+    GOBJS[np].stock = true;
+    STOCK.push(np);
+    STOCK.push(0);
+    for (i, 5) {
+        let f = new_font(16, 400, "System");
+        GOBJS[f].stock = true;
+        STOCK.push(f);
+    }
+    let pal = new_gobj(GO_OTHER);
+    GOBJS[pal].stock = true;
+    STOCK.push(pal);
+    let f16 = new_font(16, 400, "Fixedsys");
+    GOBJS[f16].stock = true;
+    STOCK.push(f16);
+    let gui = new_font(15, 400, "Segoe UI");
+    GOBJS[gui].stock = true;
+    STOCK.push(gui);
+    let dcb = new_brush(0xffffff, 0);
+    GOBJS[dcb].stock = true;
+    STOCK.push(dcb);
+    let dcp = new_pen(0, 0, 1);
+    GOBJS[dcp].stock = true;
+    STOCK.push(dcp);
+    let mono = new_bitmap(1, 1, 1);
+    GOBJS[mono].stock = true;
+    STOCK.push(mono);
+}
+
+fn font_scale(f: unsigned long): int {
+    let h = 16;
+    if (GOBJS.has(f) && GOBJS[f].kind == GO_FONT) h = GOBJS[f].height;
+    if (h < 0) h = 0 - h;
+    if (h == 0) h = 16;
+    let s = (h + 4) / 9;
+    if (s < 1) s = 1;
+    if (s > 8) s = 8;
+    return s;
+}
+
+fn text_adv(scale: int): int {
+    return 6 * scale;
+}
+
+fn text_height(scale: int): int {
+    return 9 * scale;
+}
+
+// ------------------------------------------------------------ windows
+
+fn win_alive(h: unsigned long): bool {
+    return WINS.has(h) && WINS[h].alive;
+}
+
+fn border_l(w: GWin): int {
+    if (w.parent != 0 && (w.style & 0x40000000) != 0) return (w.style & 0x800000) != 0 ? 1 : 0;
+    // sizing frame 4 + padded border 4; a fixed (dialog) frame is 3
+    if ((w.style & 0x40000) != 0) return 8;
+    if ((w.style & 0x400000) != 0) return 3;
+    if ((w.style & 0x800000) != 0) return 1;
+    return 0;
+}
+
+fn border_t(w: GWin): int {
+    if (w.parent != 0 && (w.style & 0x40000000) != 0) return (w.style & 0x800000) != 0 ? 1 : 0;
+    if ((w.style & 0xc00000) == 0xc00000) return border_l(w) + 23;
+    return border_l(w);
+}
+
+fn client_w(w: GWin): int {
+    let v = w.w - border_l(w) * 2;
+    return v < 0 ? 0 : v;
+}
+
+fn client_h(w: GWin): int {
+    let v = w.h - border_t(w) - border_l(w);
+    return v < 0 ? 0 : v;
+}
+
+fn is_child(w: GWin): bool {
+    return w.parent != 0 && (w.style & 0x40000000) != 0;
+}
+
+fn top_of(h: unsigned long): unsigned long {
+    let cur = h;
+    let guard = 0;
+    while (win_alive(cur) && is_child(WINS[cur]) && guard < 64) {
+        cur = WINS[cur].parent;
+        guard += 1;
+    }
+    return cur;
+}
+
+// client origin of a window inside its top-level window's client area
+fn client_origin(h: unsigned long, ox: *int, oy: *int) {
+    let x = 0;
+    let y = 0;
+    let cur = h;
+    let guard = 0;
+    while (win_alive(cur) && is_child(WINS[cur]) && guard < 64) {
+        let w = WINS[cur];
+        x += w.x + border_l(w);
+        y += w.y + border_t(w);
+        cur = w.parent;
+        guard += 1;
+    }
+    *ox = x;
+    *oy = y;
+}
+
+// client origin in screen coordinates
+fn screen_origin(h: unsigned long, sx: *int, sy: *int) {
+    let ox = 0;
+    let oy = 0;
+    client_origin(h, &ox, &oy);
+    let t = top_of(h);
+    if (win_alive(t)) {
+        ox += WINS[t].x + border_l(WINS[t]);
+        oy += WINS[t].y + border_t(WINS[t]);
+    }
+    *sx = ox;
+    *sy = oy;
+}
+
+fn ensure_surface(h: unsigned long) {
+    if (!win_alive(h)) return;
+    let w = &WINS[h];
+    if (is_child(*w)) return;
+    let cw = client_w(*w);
+    let ch = client_h(*w);
+    if (cw == w.sw && ch == w.sh) return;
+    let old = WSURF[h];
+    let ow = w.sw;
+    let oh = w.sh;
+    let ns = &WSURF[h];
+    ns.clear();
+    let fill = 0xffffff;
+    for (i, cw * ch) ns.push(fill);
+    let _n1 = oh < ch ? oh : ch;
+    for (y, _n1) {
+        let _n2 = ow < cw ? ow : cw;
+        for (x, _n2) (*ns)[y * cw + x] = old[y * ow + x];
+    }
+    w.sw = cw;
+    w.sh = ch;
+}
+
+fn mark_dirty(h: unsigned long, erase: bool) {
+    if (!win_alive(h)) return;
+    WINS[h].dirty = true;
+    if (erase) WINS[h].erase = true;
+    for (c in WIN_ORDER) {
+        if (win_alive(c) && WINS[c].parent == h && is_child(WINS[c])) mark_dirty(c, erase);
+    }
+}
+
+fn post_msg(h: unsigned long, msg: unsigned long, wp: unsigned long, lp: unsigned long) {
+    let m: GMsg;
+    m.hwnd = h;
+    m.msg = msg;
+    m.wp = wp;
+    m.lp = lp;
+    m.tid = win_alive(h) ? THREADS[WINS[h].thread].tid : cur_tid();
+    m.time = (unsigned long)(long)(now_ms() - START_MS);
+    MSGQ.push(m);
+}
+
+// Send a message: call the window procedure now.
+fn send_msg(h: unsigned long, msg: unsigned long, wp: unsigned long, lp: unsigned long): unsigned long {
+    if (!win_alive(h)) return 0;
+    let proc = WINS[h].proc;
+    if (proc == 0) return 0;
+    return call_guest4(proc, h, msg, wp, lp);
+}
+
+fn class_of(v: unsigned long, wide: bool): string {
+    if (v < 0x10000) {
+        if (GATOMS.has(v)) return GATOMS[v];
+        return "#" + (string)(long)v;
+    }
+    return lower(wide ? read_wstr(v, 256) : read_cstr(v, 256));
+}
+
+fn register_class(name: string, proc: unsigned long, style: unsigned long, brush: unsigned long, inst: unsigned long, wnd_extra: int, wide: bool): unsigned long {
+    let k = lower(name);
+    let c: GClass;
+    c.name = name;
+    c.proc = proc;
+    c.style = style;
+    c.brush = brush;
+    c.inst = inst;
+    c.wnd_extra = wnd_extra;
+    c.wide = wide;
+    GCLASSES[k] = c;
+    let atom = NEXT_ATOM;
+    NEXT_ATOM += 1;
+    GATOMS[atom] = k;
+    return atom;
+}
+
+fn builtin_class(k: string): bool {
+    return k == "button" || k == "static" || k == "edit" || k == "listbox" || k == "combobox" || k == "scrollbar" || k == "msctls_progress32" || k == "#32770";
+}
+
+fn create_window(ex: unsigned long, cls: string, title: string, style: unsigned long, x0: unsigned long, y0: unsigned long, w0: unsigned long, h0: unsigned long, parent: unsigned long, menu: unsigned long, inst: unsigned long, param: unsigned long, wide: bool): unsigned long {
+    let k = lower(cls);
+    if (!GCLASSES.has(k) && !builtin_class(k)) {
+        set_last_error(1407);
+        return 0;
+    }
+    let h = NEXT_HWND;
+    NEXT_HWND += 2;
+    let w: GWin;
+    w.hwnd = h;
+    w.cls = k;
+    w.title = title;
+    w.style = style & 0xffffffff;
+    w.exstyle = ex & 0xffffffff;
+    w.parent = (style & 0x40000000) != 0 ? parent : (unsigned long)0;
+    w.owner = (style & 0x40000000) != 0 ? (unsigned long)0 : parent;
+    w.id = (style & 0x40000000) != 0 ? menu : (unsigned long)0;
+    w.inst = inst;
+    w.alive = true;
+    w.thread = CUR_THREAD;
+    w.wide = wide;
+    if (GCLASSES.has(k)) {
+        w.proc = GCLASSES[k].proc;
+        if (GCLASSES[k].wnd_extra > 0) w.extra = heap_alloc((unsigned long)GCLASSES[k].wnd_extra, true);
+    } else {
+        w.proc = wide ? DEF_PROC_W : DEF_PROC_A;
+        w.builtin = true;
+    }
+    let cw_default = (unsigned int)0x80000000;
+    let x = (int)sx32(x0);
+    let y = (int)sx32(y0);
+    let ww = (int)sx32(w0);
+    let hh = (int)sx32(h0);
+    if ((unsigned int)(x0 & 0xffffffff) == cw_default) {
+        x = 60;
+        y = 40;
+    }
+    if ((unsigned int)(w0 & 0xffffffff) == cw_default) {
+        ww = 816;
+        hh = 639;
+    }
+    if (ww < 0) ww = 0;
+    if (hh < 0) hh = 0;
+    w.x = x;
+    w.y = y;
+    w.w = ww;
+    w.h = hh;
+    WINS[h] = w;
+    WIN_ORDER.push(h);
+    ensure_surface(h);
+    // CREATESTRUCT
+    let ps = ptr_size();
+    let cs = heap_alloc(ps * 12, true);
+    wrptr(cs, param);
+    wrptr(cs + ps, inst);
+    wrptr(cs + ps * 2, menu);
+    wrptr(cs + ps * 3, parent);
+    wr32(cs + ps * 4, (unsigned long)hh);
+    wr32(cs + ps * 4 + 4, (unsigned long)ww);
+    wr32(cs + ps * 4 + 8, (unsigned long)y);
+    wr32(cs + ps * 4 + 12, (unsigned long)x);
+    wr32(cs + ps * 4 + 16, style & 0xffffffff);
+    let r = send_msg(h, 0x81, 0, cs);
+    if (CPU_STOP != STOP_NONE) return 0;
+    if ((r & 0xffffffff) == 0) {
+        WINS[h].alive = false;
+        return 0;
+    }
+    send_msg(h, 0x83, 0, 0);
+    r = send_msg(h, 0x1, 0, cs);
+    if (CPU_STOP != STOP_NONE) return 0;
+    if ((r & 0xffffffff) == 0xffffffff) {
+        destroy_window(h);
+        return 0;
+    }
+    heap_free(cs);
+    if (win_alive(h)) {
+        send_msg(h, 0x5, 0, (unsigned long)(client_w(WINS[h]) & 0xffff) | ((unsigned long)(client_h(WINS[h]) & 0xffff) << 16));
+        send_msg(h, 0x3, 0, 0);
+    }
+    if ((style & 0x10000000) != 0 && win_alive(h)) show_window(h, 5);
+    if (is_child(WINS[h]) && WINS[h].parent != 0) send_msg(WINS[h].parent, 0x210, 1, h);
+    return h;
+}
+
+fn show_window(h: unsigned long, cmd: unsigned long) {
+    if (!win_alive(h)) return;
+    let show = cmd != 0;
+    let was = WINS[h].visible;
+    WINS[h].visible = show;
+    if (show) WINS[h].style = WINS[h].style | 0x10000000;
+    else WINS[h].style = WINS[h].style & ~(unsigned long)0x10000000;
+    if (show != was) send_msg(h, 0x18, show ? (unsigned long)1 : (unsigned long)0, 0);
+    if (show && !is_child(WINS[h])) {
+        GUI_USED = true;
+        if (MAIN_HWND == 0 || !win_alive(MAIN_HWND) || !WINS[MAIN_HWND].visible) MAIN_HWND = h;
+        if (!was) {
+            ACTIVE_HWND = h;
+            send_msg(h, 0x1c, 1, 0);
+            send_msg(h, 0x86, 1, 0);
+            send_msg(h, 0x6, 1, 0);
+            if (FOCUS_HWND == 0) {
+                FOCUS_HWND = h;
+                send_msg(h, 0x7, 0, 0);
+            }
+        }
+    }
+    if (show) mark_dirty(h, true);
+    DISPLAY_DIRTY = true;
+}
+
+fn destroy_window(h: unsigned long) {
+    if (!win_alive(h)) return;
+    // children first
+    for (c in WIN_ORDER) {
+        if (win_alive(c) && (WINS[c].parent == h || WINS[c].owner == h)) destroy_window(c);
+    }
+    send_msg(h, 0x2, 0, 0);
+    send_msg(h, 0x82, 0, 0);
+    if (WINS.has(h)) {
+        if (h == MAIN_HWND && WINS[h].sw > 0) {
+            LAST_SURF = WSURF[h];
+            LAST_W = WINS[h].sw;
+            LAST_H = WINS[h].sh;
+        }
+        WINS[h].alive = false;
+        WINS[h].visible = false;
+        WSURF[h].clear();
+    }
+    let keep: []GTimer;
+    for (t in TIMERS) {
+        if (t.hwnd != h) keep.push(t);
+    }
+    TIMERS = keep;
+    if (FOCUS_HWND == h) FOCUS_HWND = 0;
+    if (ACTIVE_HWND == h) ACTIVE_HWND = 0;
+    if (MAIN_HWND == h) {
+        MAIN_HWND = 0;
+        for (o in WIN_ORDER) {
+            if (win_alive(o) && WINS[o].visible && !is_child(WINS[o])) {
+                MAIN_HWND = o;
+                break;
+            }
+        }
+    }
+    DISPLAY_DIRTY = true;
+}
+
+fn move_window(h: unsigned long, x: int, y: int, w: int, hh: int, flags: unsigned long) {
+    if (!win_alive(h)) return;
+    let win = &WINS[h];
+    let old_cw = client_w(*win);
+    let old_ch = client_h(*win);
+    if ((flags & 2) == 0) {
+        win.x = x;
+        win.y = y;
+    }
+    if ((flags & 1) == 0) {
+        win.w = w < 0 ? 0 : w;
+        win.h = hh < 0 ? 0 : hh;
+    }
+    ensure_surface(h);
+    let cw = client_w(WINS[h]);
+    let ch = client_h(WINS[h]);
+    if (cw != old_cw || ch != old_ch) {
+        send_msg(h, 0x5, 0, (unsigned long)(cw & 0xffff) | ((unsigned long)(ch & 0xffff) << 16));
+        mark_dirty(h, true);
+    }
+    if ((flags & 2) == 0) send_msg(h, 0x3, 0, 0);
+    if ((flags & 0x40) != 0) show_window(h, 5);
+    if ((flags & 0x80) != 0) show_window(h, 0);
+    DISPLAY_DIRTY = true;
+}
+
+fn window_text_set(h: unsigned long, s: string) {
+    if (!win_alive(h)) return;
+    WINS[h].title = s;
+    if (WINS[h].builtin) mark_dirty(h, true);
+}
+
+// ------------------------------------------------------------ DCs and targets
+
+fn new_dc(hwnd: unsigned long): unsigned long {
+    let h = NEXT_DC;
+    NEXT_DC += 4;
+    let d: GDC;
+    d.hwnd = hwnd;
+    d.brush = STOCK[0];
+    d.pen = STOCK[7];
+    d.font = STOCK[13];
+    d.text = 0;
+    d.bk = 0xffffff;
+    d.bkmode = 2;
+    d.rop = 13;
+    d.dc_brush = 0xffffff;
+    d.dc_pen = 0;
+    if (hwnd == 0) d.bitmap = STOCK[20];
+    DCS[h] = d;
+    return h;
+}
+
+fn dc_of_window(h: unsigned long): unsigned long {
+    return new_dc(h == 0 ? MAIN_HWND : h);
+}
+
+// Resolve a DC to its pixels. Sets the T_* globals; false when nothing to draw on.
+fn dc_target(hdc: unsigned long): bool {
+    T_OK = false;
+    T_WIN = 0;
+    T_BMP = 0;
+    if (!DCS.has(hdc)) return false;
+    let d = DCS[hdc];
+    if (d.bitmap != 0) {
+        if (!GOBJS.has(d.bitmap)) return false;
+        let b = GOBJS[d.bitmap];
+        T_BMP = d.bitmap;
+        T_W = b.w;
+        T_H = b.h;
+        T_OX = d.ox;
+        T_OY = d.oy;
+        T_CX0 = 0;
+        T_CY0 = 0;
+        T_CX1 = b.w;
+        T_CY1 = b.h;
+        if (b.bits != 0) dib_load(d.bitmap);
+        T_OK = true;
+        return true;
+    }
+    let hw = d.hwnd;
+    if (!win_alive(hw)) return false;
+    let top = top_of(hw);
+    if (!win_alive(top)) return false;
+    ensure_surface(top);
+    T_WIN = top;
+    T_W = WINS[top].sw;
+    T_H = WINS[top].sh;
+    let ox = 0;
+    let oy = 0;
+    client_origin(hw, &ox, &oy);
+    T_OX = ox + d.ox;
+    T_OY = oy + d.oy;
+    T_CX0 = ox;
+    T_CY0 = oy;
+    T_CX1 = ox + client_w(WINS[hw]);
+    T_CY1 = oy + client_h(WINS[hw]);
+    if (T_CX0 < 0) T_CX0 = 0;
+    if (T_CY0 < 0) T_CY0 = 0;
+    if (T_CX1 > T_W) T_CX1 = T_W;
+    if (T_CY1 > T_H) T_CY1 = T_H;
+    T_OK = true;
+    return true;
+}
+
+// write back a DIB section after drawing into it; mark windows for display
+fn dc_done() {
+    if (!T_OK) return;
+    if (T_BMP != 0 && GOBJS[T_BMP].bits != 0) dib_store(T_BMP);
+    if (T_WIN != 0) DISPLAY_DIRTY = true;
+}
+
+fn tpx_set(x: int, y: int, c: int) {
+    if (x < T_CX0 || y < T_CY0 || x >= T_CX1 || y >= T_CY1) return;
+    if (T_BMP != 0) GOBJS[T_BMP].px[y * T_W + x] = c;
+    else WSURF[T_WIN][y * T_W + x] = c;
+}
+
+fn tpx_get(x: int, y: int): int {
+    if (x < 0 || y < 0 || x >= T_W || y >= T_H) return 0;
+    if (T_BMP != 0) return GOBJS[T_BMP].px[y * T_W + x];
+    return WSURF[T_WIN][y * T_W + x];
+}
+
+// fill a rectangle in target coordinates (already offset), clipped
+fn tfill(x0: int, y0: int, x1: int, y1: int, c: int) {
+    let ax = x0 < T_CX0 ? T_CX0 : x0;
+    let ay = y0 < T_CY0 ? T_CY0 : y0;
+    let bx = x1 > T_CX1 ? T_CX1 : x1;
+    let by = y1 > T_CY1 ? T_CY1 : y1;
+    if (ax >= bx || ay >= by) return;
+    if (T_BMP != 0) {
+        let p = &GOBJS[T_BMP].px;
+        for (y in ay..<by) {
+            let row = y * T_W;
+            for (x in ax..<bx) (*p)[row + x] = c;
+        }
+    } else {
+        let p = &WSURF[T_WIN];
+        for (y in ay..<by) {
+            let row = y * T_W;
+            for (x in ax..<bx) (*p)[row + x] = c;
+        }
+    }
+}
+
+fn tinvert(x0: int, y0: int, x1: int, y1: int) {
+    for (y in y0..<y1) {
+        for (x in x0..<x1) {
+            if (x >= T_CX0 && y >= T_CY0 && x < T_CX1 && y < T_CY1) tpx_set(x, y, (~tpx_get(x, y)) & 0xffffff);
+        }
+    }
+}
+
+fn tline(x0: int, y0: int, x1: int, y1: int, c: int, width: int) {
+    let dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    let dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    let sx = x0 < x1 ? 1 : -1;
+    let sy = y0 < y1 ? 1 : -1;
+    let err = dx - dy;
+    let x = x0;
+    let y = y0;
+    let half = width / 2;
+    let guard = 0;
+    while (guard < 100000) {
+        if (x == x1 && y == y1) break;
+        if (width <= 1) tpx_set(x, y, c);
+        else tfill(x - half, y - half, x - half + width, y - half + width, c);
+        let e2 = err * 2;
+        if (e2 > 0 - dy) {
+            err -= dy;
+            x += sx;
+        }
+        if (e2 < dx) {
+            err += dx;
+            y += sy;
+        }
+        guard += 1;
+    }
+}
+
+fn tglyph(x: int, y: int, ch: int, c: int, scale: int) {
+    let code = ch;
+    if (code < 32 || code > 126) code = 63;
+    let base = (code - 32) * 5;
+    for (i, 5) {
+        let bits = FONT5X7[base + i];
+        for (j, 8) {
+            if ((bits & (1 << j)) == 0) continue;
+            if (scale == 1) tpx_set(x + i, y + j, c);
+            else tfill(x + i * scale, y + j * scale, x + (i + 1) * scale, y + (j + 1) * scale, c);
+        }
+    }
+}
+
+fn text_width(s: string, scale: int): int {
+    return len(utf8_codes(s)) * text_adv(scale);
+}
+
+// draw text at target coordinates; returns width
+fn ttext(x: int, y: int, s: string, d: GDC): int {
+    let scale = font_scale(d.font);
+    let codes = utf8_codes(s);
+    let w = len(codes) * text_adv(scale);
+    if (d.bkmode == 2) tfill(x, y, x + w, y + text_height(scale), d.bk);
+    let cx = x;
+    for (cp in codes) {
+        let ch = (int)cp;
+        if (ch >= 0xa0 && ch <= 0xff) ch = 63;
+        tglyph(cx, y + scale, ch, d.text, scale);
+        cx += text_adv(scale);
+    }
+    if (GOBJS.has(d.font) && GOBJS[d.font].kind == GO_FONT && GOBJS[d.font].weight >= 600) {
+        // fake bold: draw again one pixel to the right
+        cx = x + 1;
+        for (cp in codes) {
+            tglyph(cx, y + scale, (int)cp, d.text, scale);
+            cx += text_adv(scale);
+        }
+    }
+    return w;
+}
+
+fn read_rect(p: unsigned long, l: *int, t: *int, r: *int, b: *int) {
+    *l = (int)sx32((unsigned long)rd32(p));
+    *t = (int)sx32((unsigned long)rd32(p + 4));
+    *r = (int)sx32((unsigned long)rd32(p + 8));
+    *b = (int)sx32((unsigned long)rd32(p + 12));
+}
+
+fn write_rect(p: unsigned long, l: int, t: int, r: int, b: int) {
+    wr32(p, (unsigned long)l & 0xffffffff);
+    wr32(p + 4, (unsigned long)t & 0xffffffff);
+    wr32(p + 8, (unsigned long)r & 0xffffffff);
+    wr32(p + 12, (unsigned long)b & 0xffffffff);
+}
+
+fn dc_brush_color(d: GDC): int {
+    if (d.brush == STOCK[18]) return d.dc_brush;
+    return brush_color(d.brush);
+}
+
+fn dc_pen(d: GDC, color: *int, width: *int): bool {
+    if (d.pen == STOCK[19]) {
+        *color = d.dc_pen;
+        *width = 1;
+        return true;
+    }
+    if (!GOBJS.has(d.pen)) return false;
+    let p = GOBJS[d.pen];
+    if (p.kind != GO_PEN || p.style == 5) return false;
+    *color = p.color;
+    *width = p.width;
+    return true;
+}
+
+// ------------------------------------------------------------ DIBs
+
+// Decode a DIB (BITMAPINFO at bmi, pixels at bits) row `row` (top-down index).
+fn dib_info(bmi: unsigned long, w: *int, h: *int, bpp: *int, topdown: *bool) {
+    let hh = (int)sx32((unsigned long)rd32(bmi + 8));
+    *w = (int)sx32((unsigned long)rd32(bmi + 4));
+    *topdown = hh < 0;
+    *h = hh < 0 ? 0 - hh : hh;
+    *bpp = (int)rd16(bmi + 14);
+}
+
+fn dib_palette(bmi: unsigned long, bpp: int): []int {
+    let pal: []int;
+    let hsize = (unsigned long)rd32(bmi);
+    let used = (int)rd32(bmi + 32);
+    let n = used > 0 ? used : (bpp <= 8 ? 1 << bpp : 0);
+    let comp = rd32(bmi + 16);
+    let off = bmi + hsize;
+    if (comp == 3 && hsize == 40) off += 12;
+    for (i, n) {
+        let v = (unsigned long)rd32(off + (unsigned long)(i * 4));
+        pal.push((int)(v & 0xffffff));
+    }
+    return pal;
+}
+
+fn dib_stride(w: int, bpp: int): int {
+    return ((w * bpp + 31) / 32) * 4;
+}
+
+fn dib_masks(bmi: unsigned long, bpp: int, rm: *unsigned long, gm: *unsigned long, bm: *unsigned long) {
+    let comp = rd32(bmi + 16);
+    if (comp == 3) {
+        let hsize = (unsigned long)rd32(bmi);
+        let off = hsize >= 52 ? bmi + 40 : bmi + hsize;
+        *rm = (unsigned long)rd32(off);
+        *gm = (unsigned long)rd32(off + 4);
+        *bm = (unsigned long)rd32(off + 8);
+        return;
+    }
+    if (bpp == 16) {
+        *rm = 0x7c00;
+        *gm = 0x3e0;
+        *bm = 0x1f;
+    } else {
+        *rm = 0xff0000;
+        *gm = 0xff00;
+        *bm = 0xff;
+    }
+}
+
+fn mask_scale(v: unsigned long, m: unsigned long): int {
+    if (m == 0) return 0;
+    let shift = 0;
+    let mm = m;
+    while ((mm & 1) == 0) {
+        mm = mm >> 1;
+        shift += 1;
+    }
+    let x = (v & m) >> (unsigned long)shift;
+    if (mm == 0xff) return (int)x;
+    return (int)(x * 255 / mm);
+}
+
+// read one pixel of a DIB in guest memory (x, y in top-down coordinates)
+fn dib_pixel(bits: unsigned long, stride: int, h: int, topdown: bool, bpp: int, pal: []int, rm: unsigned long, gm: unsigned long, bm: unsigned long, x: int, y: int): int {
+    let row = topdown ? y : h - 1 - y;
+    let p = bits + (unsigned long)(row * stride);
+    if (bpp == 32) {
+        let v = (unsigned long)rd32(p + (unsigned long)(x * 4));
+        if (rm == 0xff0000) return (int)(v & 0xffffff);
+        return (mask_scale(v, rm) << 16) | (mask_scale(v, gm) << 8) | mask_scale(v, bm);
+    }
+    if (bpp == 24) {
+        let q = p + (unsigned long)(x * 3);
+        return (int)(rd8(q) | (rd8(q + 1) << 8) | (rd8(q + 2) << 16));
+    }
+    if (bpp == 16) {
+        let v = (unsigned long)rd16(p + (unsigned long)(x * 2));
+        return (mask_scale(v, rm) << 16) | (mask_scale(v, gm) << 8) | mask_scale(v, bm);
+    }
+    if (bpp == 8) {
+        let i = (int)rd8(p + (unsigned long)x);
+        return i < len(pal) ? pal[i] : 0;
+    }
+    if (bpp == 4) {
+        let b = rd8(p + (unsigned long)(x / 2));
+        let i = (int)((x & 1) == 0 ? b >> 4 : b & 15);
+        return i < len(pal) ? pal[i] : 0;
+    }
+    if (bpp == 1) {
+        let b = rd8(p + (unsigned long)(x / 8));
+        let i = (int)((b >> (unsigned int)(7 - (x & 7))) & 1);
+        return i < len(pal) ? pal[i] : (i == 1 ? 0xffffff : 0);
+    }
+    return 0;
+}
+
+// DIB section bitmap: guest memory -> px
+fn dib_load(b: unsigned long) {
+    let o = &GOBJS[b];
+    if (o.bits == 0) return;
+    let w = o.w;
+    let h = o.h;
+    if (o.bpp == 32) {
+        for (y, h) {
+            let row = o.topdown ? y : h - 1 - y;
+            let p = o.bits + (unsigned long)(row * o.stride);
+            for (x, w) o.px[y * w + x] = (int)((unsigned long)rd32(p + (unsigned long)(x * 4)) & 0xffffff);
+        }
+        return;
+    }
+    let rm: unsigned long = 0;
+    let gm: unsigned long = 0;
+    let bm: unsigned long = 0;
+    if (o.bpp == 16) {
+        rm = o.style == 565 ? (unsigned long)0xf800 : (unsigned long)0x7c00;
+        gm = o.style == 565 ? (unsigned long)0x7e0 : (unsigned long)0x3e0;
+        bm = 0x1f;
+    }
+    for (y, h) {
+        for (x, w) o.px[y * w + x] = dib_pixel(o.bits, o.stride, h, o.topdown, o.bpp, o.pal, rm, gm, bm, x, y);
+    }
+}
+
+fn dib_store(b: unsigned long) {
+    let o = &GOBJS[b];
+    if (o.bits == 0) return;
+    let w = o.w;
+    let h = o.h;
+    for (y, h) {
+        let row = o.topdown ? y : h - 1 - y;
+        let p = o.bits + (unsigned long)(row * o.stride);
+        for (x, w) {
+            let c = (unsigned long)o.px[y * w + x];
+            if (o.bpp == 32) wr32(p + (unsigned long)(x * 4), c);
+            else if (o.bpp == 24) {
+                let q = p + (unsigned long)(x * 3);
+                wr8(q, c & 0xff);
+                wr8(q + 1, (c >> 8) & 0xff);
+                wr8(q + 2, (c >> 16) & 0xff);
+            } else if (o.bpp == 16) {
+                let r = (c >> 16) & 0xff;
+                let g = (c >> 8) & 0xff;
+                let bl = c & 0xff;
+                let v = o.style == 565 ? ((r >> 3) << 11) | ((g >> 2) << 5) | (bl >> 3) : ((r >> 3) << 10) | ((g >> 3) << 5) | (bl >> 3);
+                wr16(p + (unsigned long)(x * 2), v);
+            } else if (o.bpp == 8) {
+                // nearest palette entry
+                let best = 0;
+                let bd = 1 << 30;
+                for (i, pc in o.pal) {
+                    let dr = ((pc >> 16) & 255) - (int)((c >> 16) & 255);
+                    let dg = ((pc >> 8) & 255) - (int)((c >> 8) & 255);
+                    let db = (pc & 255) - (int)(c & 255);
+                    let dd = dr * dr + dg * dg + db * db;
+                    if (dd < bd) {
+                        bd = dd;
+                        best = i;
+                    }
+                }
+                wr8(p + (unsigned long)x, (unsigned long)best);
+            }
+        }
+    }
+}
+
+// Copy a source rectangle (from a DC or a DIB) into the current target with scaling.
+// The source pixels come from src_px (w x h, row-major, top-down).
+fn blit_px(src: *[]int, sw: int, sh: int, sx: int, sy: int, sww: int, shh: int, dx: int, dy: int, dw: int, dh: int, rop: unsigned long, transparent: int) {
+    if (dw == 0 || dh == 0 || sww == 0 || shh == 0) return;
+    let adw = dw < 0 ? 0 - dw : dw;
+    let adh = dh < 0 ? 0 - dh : dh;
+    let flipx = (dw < 0) != (sww < 0);
+    let flipy = (dh < 0) != (shh < 0);
+    let asw = sww < 0 ? 0 - sww : sww;
+    let ash = shh < 0 ? 0 - shh : shh;
+    let x0 = dw < 0 ? dx + dw : dx;
+    let y0 = dh < 0 ? dy + dh : dy;
+    let sx0 = sww < 0 ? sx + sww : sx;
+    let sy0 = shh < 0 ? sy + shh : sy;
+    let same = adw == asw && adh == ash;
+    for (j, adh) {
+        let ty = y0 + j;
+        if (ty < T_CY0 || ty >= T_CY1) continue;
+        let jj = flipy ? adh - 1 - j : j;
+        let syy = sy0 + (same ? jj : jj * ash / adh);
+        if (syy < 0 || syy >= sh) continue;
+        for (i, adw) {
+            let tx = x0 + i;
+            if (tx < T_CX0 || tx >= T_CX1) continue;
+            let ii = flipx ? adw - 1 - i : i;
+            let sxx = sx0 + (same ? ii : ii * asw / adw);
+            if (sxx < 0 || sxx >= sw) continue;
+            let c = (*src)[syy * sw + sxx];
+            if (transparent >= 0 && c == transparent) continue;
+            if (rop == 0xcc0020 || rop == 0) {
+                tpx_set(tx, ty, c);
+            } else if (rop == 0x8800c6) {
+                tpx_set(tx, ty, tpx_get(tx, ty) & c);
+            } else if (rop == 0xee0086) {
+                tpx_set(tx, ty, tpx_get(tx, ty) | c);
+            } else if (rop == 0x660046) {
+                tpx_set(tx, ty, tpx_get(tx, ty) ^ c);
+            } else if (rop == 0x330008) {
+                tpx_set(tx, ty, (~c) & 0xffffff);
+            } else if (rop == 0x550009) {
+                tpx_set(tx, ty, (~tpx_get(tx, ty)) & 0xffffff);
+            } else if (rop == 0x42) {
+                tpx_set(tx, ty, 0);
+            } else if (rop == 0xff0062) {
+                tpx_set(tx, ty, 0xffffff);
+            } else if (rop == 0x440328) {
+                tpx_set(tx, ty, c & ((~tpx_get(tx, ty)) & 0xffffff));
+            } else if (rop == 0x1100a6) {
+                tpx_set(tx, ty, (~(c | tpx_get(tx, ty))) & 0xffffff);
+            } else if (rop == 0xbb0226) {
+                tpx_set(tx, ty, tpx_get(tx, ty) | ((~c) & 0xffffff));
+            } else {
+                tpx_set(tx, ty, c);
+            }
+        }
+    }
+}
+
+// copy the source DC's pixels into a temporary slice
+fn dc_pixels(hdc: unsigned long, out: *[]int, w: *int, h: *int, ox: *int, oy: *int): bool {
+    if (!dc_target(hdc)) return false;
+    *w = T_W;
+    *h = T_H;
+    *ox = T_OX;
+    *oy = T_OY;
+    if (T_BMP != 0) *out = GOBJS[T_BMP].px;
+    else *out = WSURF[T_WIN];
+    return true;
+}
+
+// read a guest DIB region into a slice (top-down)
+fn dib_read(bits: unsigned long, bmi: unsigned long, out: *[]int, w: *int, h: *int) {
+    let bw = 0;
+    let bh = 0;
+    let bpp = 0;
+    let td = false;
+    dib_info(bmi, &bw, &bh, &bpp, &td);
+    let pal = dib_palette(bmi, bpp);
+    let rm: unsigned long = 0;
+    let gm: unsigned long = 0;
+    let bm: unsigned long = 0;
+    dib_masks(bmi, bpp, &rm, &gm, &bm);
+    let stride = dib_stride(bw, bpp);
+    (*out).clear();
+    if (bpp == 32 && rm == 0xff0000) {
+        for (y, bh) {
+            let row = td ? y : bh - 1 - y;
+            let p = bits + (unsigned long)(row * stride);
+            for (x, bw) (*out).push((int)((unsigned long)rd32(p + (unsigned long)(x * 4)) & 0xffffff));
+        }
+    } else {
+        for (y, bh) {
+            for (x, bw) (*out).push(dib_pixel(bits, stride, bh, td, bpp, pal, rm, gm, bm, x, y));
+        }
+    }
+    *w = bw;
+    *h = bh;
+}
+
+// ------------------------------------------------------------ messages
+
+fn msg_matches(m: GMsg, hwnd: unsigned long, lo: unsigned long, hi: unsigned long): bool {
+    if (m.tid != cur_tid()) return false;
+    if (hwnd != 0 && hwnd != 0xffffffffffffffff && hwnd != 0xffffffff && m.hwnd != hwnd) {
+        // a child of the filter window also matches
+        if (!(win_alive(m.hwnd) && top_of(m.hwnd) == hwnd)) return false;
+    }
+    if (hwnd == 0xffffffffffffffff || hwnd == 0xffffffff) {
+        if (m.hwnd != 0) return false;
+    }
+    if (lo == 0 && hi == 0) return true;
+    return m.msg >= lo && m.msg <= hi;
+}
+
+fn write_msg(p: unsigned long, m: GMsg) {
+    let ps = ptr_size();
+    wrptr(p, m.hwnd);
+    wr32(p + ps, m.msg);
+    wrptr(p + ps * 2, m.wp);
+    wrptr(p + ps * 3, m.lp);
+    wr32(p + ps * 4, m.time);
+    wr32(p + ps * 4 + 4, (unsigned long)MOUSE_X & 0xffffffff);
+    wr32(p + ps * 4 + 8, (unsigned long)MOUSE_Y & 0xffffffff);
+}
+
+// Find the next message for this thread. remove: take it off the queue.
+// Returns true and writes MSG at p.
+fn next_message(p: unsigned long, hwnd: unsigned long, lo: unsigned long, hi: unsigned long, remove: bool): bool {
+    for (i, m in MSGQ) {
+        if (msg_matches(m, hwnd, lo, hi)) {
+            write_msg(p, m);
+            if (remove) MSGQ.remove(i);
+            return true;
+        }
+    }
+    let tid = cur_tid();
+    if (QUIT_TID.has(tid) && (lo == 0 && hi == 0 || (lo <= 0x12 && hi >= 0x12))) {
+        let m: GMsg;
+        m.msg = 0x12;
+        m.wp = QUIT_TID[tid];
+        m.tid = tid;
+        write_msg(p, m);
+        if (remove) QUIT_TID.remove(tid);
+        return true;
+    }
+    if (lo == 0 && hi == 0 || (lo <= 0xf && hi >= 0xf)) {
+        for (h in WIN_ORDER) {
+            if (!win_alive(h)) continue;
+            let w = WINS[h];
+            if (!w.dirty || !w.visible || THREADS[w.thread].tid != tid) continue;
+            if (is_child(w) && !(win_alive(w.parent) && WINS[w.parent].visible)) continue;
+            if (hwnd != 0 && hwnd != 0xffffffffffffffff && hwnd != 0xffffffff && h != hwnd && top_of(h) != hwnd) continue;
+            let m: GMsg;
+            m.hwnd = h;
+            m.msg = 0xf;
+            m.tid = tid;
+            write_msg(p, m);
+            return true;
+        }
+    }
+    if (lo == 0 && hi == 0 || (lo <= 0x113 && hi >= 0x113)) {
+        let t = now_ms();
+        for (i, tm in TIMERS) {
+            if (tm.due > t) continue;
+            if (tm.hwnd != 0 && (!win_alive(tm.hwnd) || THREADS[WINS[tm.hwnd].thread].tid != tid)) continue;
+            if (hwnd != 0 && hwnd != 0xffffffffffffffff && hwnd != 0xffffffff && tm.hwnd != hwnd) continue;
+            let m: GMsg;
+            m.hwnd = tm.hwnd;
+            m.msg = 0x113;
+            m.wp = tm.id;
+            m.lp = tm.proc;
+            m.tid = tid;
+            m.time = (unsigned long)(long)(t - START_MS);
+            write_msg(p, m);
+            if (remove) TIMERS[i].due = t + (tm.ms < 1.0 ? 1.0 : tm.ms);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn next_timer_ms(): float {
+    let best = 1000000.0;
+    for (t in TIMERS) {
+        if (t.due < best) best = t.due;
+    }
+    return best;
+}
+
+fn dispatch_message(p: unsigned long): unsigned long {
+    let ps = ptr_size();
+    let h = rdptr(p);
+    let msg = (unsigned long)rd32(p + ps);
+    let wp = rdptr(p + ps * 2);
+    let lp = rdptr(p + ps * 3);
+    if (msg == 0x113 && lp != 0) {
+        return call_guest4(lp, h, 0x113, wp, (unsigned long)rd32(p + ps * 4));
+    }
+    if (!win_alive(h)) return 0;
+    let seq = PAINT_SEQ;
+    let r = send_msg(h, msg, wp, lp);
+    if (msg == 0xf && win_alive(h) && WINS[h].dirty && PAINT_SEQ == seq) {
+        // a WM_PAINT handler that did not validate: validate like DefWindowProc
+        WINS[h].dirty = false;
+        WINS[h].erase = false;
+    }
+    return r;
+}
+
+// DefWindowProc
+fn def_window_proc(h: unsigned long, msg: unsigned long, wp: unsigned long, lp: unsigned long, wide: bool): unsigned long {
+    switch ((int)msg) {
+        case 0x10:
+            destroy_window(h);
+            return 0;
+        case 0xf:
+            if (win_alive(h)) {
+                if (WINS[h].builtin) paint_builtin(h);
+                WINS[h].dirty = false;
+                WINS[h].erase = false;
+            }
+            return 0;
+        case 0x14:
+            if (win_alive(h)) {
+                let k = WINS[h].cls;
+                let br: unsigned long = GCLASSES.has(k) ? GCLASSES[k].brush : (unsigned long)16;
+                let c = brush_color(br);
+                if (c >= 0 && dc_target(wp)) {
+                    tfill(T_CX0, T_CY0, T_CX1, T_CY1, c);
+                    dc_done();
+                }
+                return 1;
+            }
+            return 0;
+        case 0x81:
+            return 1;
+        case 0x84:
+            return 1;
+        case 0x86:
+            return 1;
+        case 0x20:
+            return 0;
+        case 0xc:
+            window_text_set(h, wide ? read_wstr(lp, 4096) : ansi_to_utf8(read_cstr(lp, 4096)));
+            return 1;
+        case 0xd:
+            if (!win_alive(h)) return 0;
+            if (wide) return put_wstr_buf(lp, wp, WINS[h].title);
+            return put_cstr_buf(lp, wp, utf8_to_ansi(WINS[h].title));
+        case 0xe:
+            if (!win_alive(h)) return 0;
+            return wide ? (unsigned long)len(utf16_units(WINS[h].title)) : (unsigned long)len(utf8_to_ansi(WINS[h].title));
+        case 0x112:
+            if ((wp & 0xfff0) == 0xf060) post_msg(h, 0x10, 0, 0);
+            return 0;
+        case 0x24:
+            return 0;
+        case 0x7f:
+            return 0;
+        case 0x31:
+            return STOCK[17];
+        case 0x104:
+            if (wp == 0x73 && (lp & 0x20000000) != 0) post_msg(h, 0x10, 0, 0);
+            return 0;
+        default:
+            return 0;
+    }
+    return 0;
+}
+
+// simple look for the predefined control classes
+fn paint_builtin(h: unsigned long) {
+    let w = WINS[h];
+    let hdc = new_dc(h);
+    if (!dc_target(hdc)) {
+        DCS.remove(hdc);
+        return;
+    }
+    let cw = client_w(w);
+    let ch = client_h(w);
+    let d = DCS[hdc];
+    d.bkmode = 1;
+    let x0 = T_OX;
+    let y0 = T_OY;
+    if (w.cls == "button") {
+        let kind = w.style & 0xf;
+        if (kind == 7) {
+            tline(x0, y0 + 6, x0 + cw - 1, y0 + 6, 0xa0a0a0, 1);
+            d.bkmode = 2;
+            d.bk = 0xf0f0f0;
+            ttext(x0 + 8, y0, w.title, d);
+        } else if (kind == 2 || kind == 3 || kind == 4 || kind == 9 || kind == 5 || kind == 6) {
+            tfill(x0, y0, x0 + cw, y0 + ch, 0xf0f0f0);
+            tfill(x0 + 1, y0 + ch / 2 - 6, x0 + 13, y0 + ch / 2 + 6, 0x333333);
+            tfill(x0 + 2, y0 + ch / 2 - 5, x0 + 12, y0 + ch / 2 + 5, 0xffffff);
+            ttext(x0 + 18, y0 + (ch - 9 * font_scale(d.font)) / 2, w.title, d);
+        } else {
+            tfill(x0, y0, x0 + cw, y0 + ch, 0xadadad);
+            tfill(x0 + 1, y0 + 1, x0 + cw - 1, y0 + ch - 1, 0xe1e1e1);
+            let tw = text_width(w.title, font_scale(d.font));
+            ttext(x0 + (cw - tw) / 2, y0 + (ch - text_height(font_scale(d.font))) / 2, w.title, d);
+        }
+    } else if (w.cls == "static") {
+        tfill(x0, y0, x0 + cw, y0 + ch, 0xf0f0f0);
+        ttext(x0, y0, w.title, d);
+    } else if (w.cls == "edit" || w.cls == "listbox" || w.cls == "combobox") {
+        tfill(x0, y0, x0 + cw, y0 + ch, 0x7a7a7a);
+        tfill(x0 + 1, y0 + 1, x0 + cw - 1, y0 + ch - 1, 0xffffff);
+        ttext(x0 + 3, y0 + 3, w.title, d);
+    } else if (w.cls == "msctls_progress32") {
+        tfill(x0, y0, x0 + cw, y0 + ch, 0xbcbcbc);
+        tfill(x0 + 1, y0 + 1, x0 + cw - 1, y0 + ch - 1, 0xe6e6e6);
+    } else {
+        tfill(x0, y0, x0 + cw, y0 + ch, 0xf0f0f0);
+    }
+    dc_done();
+    DCS.remove(hdc);
+}
+
+// ------------------------------------------------------------ host side
+
+let VK_NAMES: []string = ["backspace", "tab", "enter", "shift", "ctrl", "alt", "escape", "space", "pageup", "pagedown", "end", "home", "left", "up", "right", "down", "insert", "delete", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12"];
+let VK_CODES: []int = [0x08, 0x09, 0x0d, 0x10, 0x11, 0x12, 0x1b, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2d, 0x2e, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b];
+
+fn vk_down(vk: int): bool {
+    if (vk < 0 || vk >= len(KEYS)) return false;
+    return KEYS[vk] != 0;
+}
+
+fn input_target(): unsigned long {
+    if (win_alive(FOCUS_HWND)) return FOCUS_HWND;
+    return MAIN_HWND;
+}
+
+// key event from the host (vk code, down/up)
+fn gui_key(vk: int, down: bool) {
+    if (vk <= 0 || vk >= 256) return;
+    let was = KEYS[vk] != 0;
+    KEYS[vk] = down ? 1 : 0;
+    let h = input_target();
+    if (!win_alive(h)) return;
+    let alt = vk_down(0x12);
+    let lp: unsigned long = 1;
+    if (was) lp |= 0x40000000;
+    if (!down) lp |= 0xc0000000;
+    if (alt) lp |= 0x20000000;
+    let msg: unsigned long = down ? 0x100 : 0x101;
+    if (alt || vk == 0x12) msg = down ? 0x104 : 0x105;
+    post_msg(h, msg, (unsigned long)vk, lp);
+}
+
+fn gui_char(code: unsigned int) {
+    let h = input_target();
+    if (!win_alive(h)) return;
+    post_msg(h, 0x102, (unsigned long)code, 1);
+}
+
+// Windows turns the second press of a quick double click into WM_xBUTTONDBLCLK
+// (down message + 2) when the window's class has CS_DBLCLKS.
+let DBL_AT: float = -1000000.0;
+let DBL_X = 0;
+let DBL_Y = 0;
+let DBL_BTN = 0;
+let DBL_WIN: unsigned long = 0;
+
+fn mouse_down_msg(h: unsigned long, btn: int, x: int, y: int, down: unsigned long): unsigned long {
+    let now = now_ms();
+    let dbl = btn == DBL_BTN && h == DBL_WIN && now - DBL_AT <= 500.0 && x - DBL_X <= 2 && DBL_X - x <= 2 && y - DBL_Y <= 2 && DBL_Y - y <= 2;
+    let k = WINS[h].cls;
+    let cs = GCLASSES.has(k) && (GCLASSES[k].style & 8) != 0;
+    if (dbl && cs) {
+        DBL_AT = -1000000.0;
+        return down + 2;
+    }
+    DBL_AT = now;
+    DBL_X = x;
+    DBL_Y = y;
+    DBL_BTN = btn;
+    DBL_WIN = h;
+    return down;
+}
+
+// mouse position in main window client coordinates; buttons bit 0 left 1 right 2 middle
+fn gui_mouse(x: int, y: int, buttons: int, wheel: int) {
+    let h = MAIN_HWND;
+    if (win_alive(CAPTURE_HWND)) h = CAPTURE_HWND;
+    if (!win_alive(h)) return;
+    // find the deepest visible child under the point
+    let target = h;
+    for (c in WIN_ORDER) {
+        if (!win_alive(c) || !WINS[c].visible || !is_child(WINS[c]) || top_of(c) != MAIN_HWND) continue;
+        let ox = 0;
+        let oy = 0;
+        client_origin(c, &ox, &oy);
+        if (x >= ox && y >= oy && x < ox + client_w(WINS[c]) && y < oy + client_h(WINS[c])) target = c;
+    }
+    if (win_alive(CAPTURE_HWND)) target = CAPTURE_HWND;
+    let tx = 0;
+    let ty = 0;
+    client_origin(target, &tx, &ty);
+    let lx = x - tx;
+    let ly = y - ty;
+    let mk: unsigned long = 0;
+    if ((buttons & 1) != 0) mk |= 1;
+    if ((buttons & 2) != 0) mk |= 2;
+    if ((buttons & 4) != 0) mk |= 0x10;
+    if (vk_down(0x10)) mk |= 4;
+    if (vk_down(0x11)) mk |= 8;
+    let lp = ((unsigned long)lx & 0xffff) | (((unsigned long)ly & 0xffff) << 16);
+    let moved = x != MOUSE_X || y != MOUSE_Y;
+    MOUSE_X = x;
+    MOUSE_Y = y;
+    if (moved) post_msg(target, 0x200, mk, lp);
+    let changed = buttons ^ MOUSE_BTN;
+    if ((changed & 1) != 0) post_msg(target, (buttons & 1) != 0 ? mouse_down_msg(target, 1, x, y, 0x201) : (unsigned long)0x202, mk, lp);
+    if ((changed & 2) != 0) post_msg(target, (buttons & 2) != 0 ? mouse_down_msg(target, 2, x, y, 0x204) : (unsigned long)0x205, mk, lp);
+    if ((changed & 4) != 0) post_msg(target, (buttons & 4) != 0 ? mouse_down_msg(target, 4, x, y, 0x207) : (unsigned long)0x208, mk, lp);
+    KEYS[1] = (buttons & 1) != 0 ? 1 : 0;
+    KEYS[2] = (buttons & 2) != 0 ? 1 : 0;
+    KEYS[4] = (buttons & 4) != 0 ? 1 : 0;
+    MOUSE_BTN = buttons;
+    if (wheel != 0) {
+        let sx = 0;
+        let sy = 0;
+        screen_origin(MAIN_HWND, &sx, &sy);
+        let slp = ((unsigned long)(x + sx) & 0xffff) | (((unsigned long)(y + sy) & 0xffff) << 16);
+        post_msg(input_target(), 0x20a, mk | (((unsigned long)(wheel * 120) & 0xffff) << 16), slp);
+    }
+}
+
+fn gui_close_main() {
+    if (win_alive(MAIN_HWND)) post_msg(MAIN_HWND, 0x10, 0, 0);
+}
+
+// main window surface for display
+fn gui_screen_w(): int {
+    if (!win_alive(MAIN_HWND)) return 0;
+    return WINS[MAIN_HWND].sw;
+}
+
+fn gui_screen_h(): int {
+    if (!win_alive(MAIN_HWND)) return 0;
+    return WINS[MAIN_HWND].sh;
+}
+
+fn gui_screen_title(): string {
+    if (!win_alive(MAIN_HWND)) return "";
+    return WINS[MAIN_HWND].title;
+}
+
+fn gui_reset() {
+    GCLASSES.clear();
+    GATOMS.clear();
+    NEXT_ATOM = 0xc000;
+    WINS.clear();
+    WIN_ORDER.clear();
+    NEXT_HWND = 0x10010;
+    GOBJS.clear();
+    NEXT_GOBJ = 0x20000;
+    DCS.clear();
+    NEXT_DC = 0x30000;
+    MSGQ.clear();
+    QUIT_TID.clear();
+    TIMERS.clear();
+    MAIN_HWND = 0;
+    FOCUS_HWND = 0;
+    CAPTURE_HWND = 0;
+    ACTIVE_HWND = 0;
+    DISPLAY_DIRTY = false;
+    GUI_USED = false;
+    GUI_CLOSE_SENT = false;
+    KEYS.clear();
+    for (i, 256) KEYS.push(0);
+    MOUSE_X = 0;
+    MOUSE_Y = 0;
+    MOUSE_BTN = 0;
+    CURSOR_SHOWN = 0;
+    PAINT_SEQ = 0;
+    LAST_SURF.clear();
+    LAST_W = 0;
+    LAST_H = 0;
+    gl_reset();
+}
+
+// write the main window surface as a 24-bit BMP file
+fn gui_screenshot(path: string): bool {
+    let px: []int;
+    let w = 0;
+    let h = 0;
+    if (win_alive(MAIN_HWND) && WINS[MAIN_HWND].sw > 0) {
+        px = WSURF[MAIN_HWND];
+        w = WINS[MAIN_HWND].sw;
+        h = WINS[MAIN_HWND].sh;
+    } else {
+        px = LAST_SURF;
+        w = LAST_W;
+        h = LAST_H;
+    }
+    if (w <= 0 || h <= 0 || len(px) < w * h) return false;
+    let stride = (w * 3 + 3) / 4 * 4;
+    let out: string = "BM";
+    put32(&out, (unsigned int)(54 + stride * h));
+    put32(&out, 0);
+    put32(&out, 54);
+    put32(&out, 40);
+    put32(&out, (unsigned int)w);
+    put32(&out, (unsigned int)h);
+    put16(&out, 1);
+    put16(&out, 24);
+    put32(&out, 0);
+    put32(&out, (unsigned int)(stride * h));
+    put32(&out, 2835);
+    put32(&out, 2835);
+    put32(&out, 0);
+    put32(&out, 0);
+    let y = h - 1;
+    while (y >= 0) {
+        for (x, w) {
+            let c = px[y * w + x];
+            put8(&out, (unsigned int)(c & 255));
+            put8(&out, (unsigned int)((c >> 8) & 255));
+            put8(&out, (unsigned int)((c >> 16) & 255));
+        }
+        for (k, stride - w * 3) put8(&out, 0);
+        y -= 1;
+    }
+    return host_write_file(path, out);
+}
+
+fn gui_finish() {
+    if (len(GUI_SHOT) > 0) {
+        if (gui_screenshot(GUI_SHOT)) host_print("[screenshot] " + GUI_SHOT + "\n");
+        else host_print("[screenshot] no window to capture\n");
+    }
+    gl_finish();
+}
+
+// ------------------------------------------------------------ registration
+
+fn reg_gui() {
+    stock_init();
+    DEF_PROC_A = new_stub("user32.dll", "DefWindowProcA");
+    DEF_PROC_W = new_stub("user32.dll", "DefWindowProcW");
+    reg_user32();
+    reg_gdi32();
+    reg_gl();
+}

@@ -1,0 +1,2814 @@
+// C runtime (msvcrt / ucrt / vcruntime) as host functions.
+#include <math.h>
+
+struct CFile {
+    handle: unsigned long;
+    kind: int;
+    eof: bool;
+    err: bool;
+    unget: int;
+    path: string;
+}
+
+let const CF_OUT: int = 0;
+let const CF_ERR: int = 1;
+let const CF_IN: int = 2;
+let const CF_FILE: int = 3;
+
+let CFILES: map[unsigned long]CFile;
+let IOB_BASE: unsigned long = 0;
+let IOB_STRIDE: unsigned long = 0;
+let CRT_ERRNO: unsigned long = 0;
+let CRT_ARGC: unsigned long = 0;
+let CRT_ARGV: unsigned long = 0;
+let CRT_WARGV: unsigned long = 0;
+let CRT_ENVP: unsigned long = 0;
+let CRT_WENVP: unsigned long = 0;
+let CRT_ACMDLN: unsigned long = 0;
+let CRT_WCMDLN: unsigned long = 0;
+let CRT_CMDLINE: unsigned long = 0;
+let CRT_WCMDLINE: unsigned long = 0;
+let CRT_COMMODE: unsigned long = 0;
+let CRT_FMODE: unsigned long = 0;
+let CRT_MBCUR: unsigned long = 0;
+let CRT_CTYPE: unsigned long = 0;
+let CRT_CTYPE_PTR: unsigned long = 0;
+let CRT_WCTYPE: unsigned long = 0;
+let CRT_TIMEBUF: unsigned long = 0;
+let CRT_STRTOK: unsigned long = 0;
+let CRT_WCSTOK: unsigned long = 0;
+let CRT_ATEXIT: []unsigned long;
+let CRT_RAND: unsigned long = 1;
+let CRT_ERRBUF: unsigned long = 0;
+let CRT_LCONV: unsigned long = 0;
+let CRT_DOUBLE_TMP: unsigned long = 0;
+let STDIN_BUF: string = "";
+let STDIN_EOF: bool = false;
+let PROGRAM_ARGS: []string;
+let PROGRAM_PATH: string = "C:\\NXW\\app.exe";
+
+fn set_errno(e: unsigned long) {
+    wr32(CRT_ERRNO, e);
+}
+
+// Return a double from a host function (x87 ST0 on 32-bit, xmm0 on 64-bit).
+fn ret_double(x: float): unsigned long {
+    if (PE64) {
+        vsg(xreg(0), x);
+        vsq(xreg(0) + 8, 0);
+        return bits(x);
+    }
+    fpu_push(x);
+    return 0;
+}
+
+fn ret_float(x: float): unsigned long {
+    if (PE64) {
+        vzero(xreg(0), 16);
+        vsf(xreg(0), (float32)x);
+        return (unsigned long)bits((float32)x);
+    }
+    fpu_push((float)(float32)x);
+    return 0;
+}
+
+// float32 argument i (64-bit: xmm i or stack; 32-bit: one slot)
+fn argf32(i: int): float {
+    if (PE64) {
+        if (i < 4) return (float)vf(xreg(i));
+        return (float)from_bits32((unsigned int)arg(i));
+    }
+    return (float)from_bits32((unsigned int)arg32(i));
+}
+
+// 32-bit doubles take two slots: slot index of the k-th double when all args are doubles
+fn dslot(k: int): int {
+    return PE64 ? k : k * 2;
+}
+
+// ------------------------------------------------------------ stdin
+
+// Make at least one complete line (or EOF) available. false = must block.
+fn stdin_need_line(): bool {
+    if (STDIN_BUF.index_of("\n") >= 0 || STDIN_EOF) return true;
+    host_stdin_fill();
+    return STDIN_BUF.index_of("\n") >= 0 || STDIN_EOF;
+}
+
+fn stdin_need_any(): bool {
+    if (len(STDIN_BUF) > 0 || STDIN_EOF) return true;
+    host_stdin_fill();
+    return len(STDIN_BUF) > 0 || STDIN_EOF;
+}
+
+fn stdin_push_line(s: string) {
+    STDIN_BUF += s;
+    if (!s.ends_with("\n")) STDIN_BUF += "\n";
+}
+
+// ------------------------------------------------------------ FILE
+
+fn cfile_add(fp: unsigned long, kind: int, h: unsigned long, path: string) {
+    let f: CFile;
+    f.handle = h;
+    f.kind = kind;
+    f.unget = -1;
+    f.path = path;
+    CFILES[fp] = f;
+}
+
+fn cfile_new(kind: int, h: unsigned long, path: string): unsigned long {
+    let fp = heap_alloc(0x60, true);
+    cfile_add(fp, kind, h, path);
+    return fp;
+}
+
+fn cfile_write(fp: unsigned long, data: string): long {
+    if (!CFILES.has(fp)) return -1;
+    let f = CFILES[fp];
+    if (f.kind == CF_OUT || f.kind == CF_ERR) {
+        con_write(data);
+        return (long)len(data);
+    }
+    if (f.kind == CF_FILE) return fs_write((int)f.handle, data);
+    return -1;
+}
+
+// read up to n bytes; blocks (returns -2) when console input is not ready
+fn cfile_read(fp: unsigned long, n: long): string {
+    if (!CFILES.has(fp)) return "";
+    let f = CFILES[fp];
+    let out: string = "";
+    let need = n;
+    if (f.unget >= 0 && need > 0) {
+        out += (char)f.unget;
+        CFILES[fp].unget = -1;
+        need -= 1;
+    }
+    if (need <= 0) return out;
+    if (f.kind == CF_IN) {
+        let take = (int)need;
+        if (take > len(STDIN_BUF)) take = len(STDIN_BUF);
+        out += STDIN_BUF.substring(0, take);
+        STDIN_BUF = STDIN_BUF.substring(take, -1);
+        if (len(out) == 0 && STDIN_EOF) CFILES[fp].eof = true;
+        return out;
+    }
+    if (f.kind == CF_FILE) {
+        let d = fs_read((int)f.handle, need);
+        out += d;
+        if ((long)len(d) < need) CFILES[fp].eof = true;
+    }
+    return out;
+}
+
+fn cfile_getc(fp: unsigned long): int {
+    let s = cfile_read(fp, 1);
+    if (len(s) == 0) {
+        if (CFILES.has(fp)) CFILES[fp].eof = true;
+        return -1;
+    }
+    return (int)b8(s, 0);
+}
+
+fn file_of_stream(fp: unsigned long): unsigned long {
+    if (!CFILES.has(fp)) return 0;
+    return fp;
+}
+
+// stdin FILE* ? Then make sure input is available, else block.
+fn stdin_ready_for(fp: unsigned long, whole_line: bool): bool {
+    if (!CFILES.has(fp)) return true;
+    if (CFILES[fp].kind != CF_IN) return true;
+    if (CFILES[fp].unget >= 0) return true;
+    return whole_line ? stdin_need_line() : stdin_need_any();
+}
+
+fn crt_fopen(path: string, mode: string): unsigned long {
+    let m = lower(mode);
+    let disp: unsigned int = 3;
+    let access: unsigned int = 0x80000000;
+    if (m.starts_with("w")) {
+        disp = 2;
+        access = 0xc0000000;
+    } else if (m.starts_with("a")) {
+        disp = 4;
+        access = 0xc0000000;
+    } else if (m.index_of("+") >= 0) {
+        access = 0xc0000000;
+    }
+    let h = fs_open(path, access, disp);
+    if (h == 0) {
+        set_errno(2);
+        return 0;
+    }
+    if (m.starts_with("a")) fs_seek(h, 0, 2);
+    return cfile_new(CF_FILE, (unsigned long)h, path);
+}
+
+fn crt_fclose(fp: unsigned long): unsigned long {
+    if (!CFILES.has(fp)) return 0xffffffff;
+    let f = CFILES[fp];
+    if (f.kind == CF_FILE) fs_close((int)f.handle);
+    CFILES.remove(fp);
+    return 0;
+}
+
+// ------------------------------------------------------------ strings
+
+fn crt_strlen(p: unsigned long): unsigned long {
+    if (p == 0) return 0;
+    let h = p - MEM_BASE;
+    if (h < MEM_SIZE) {
+        let n: unsigned long = 0;
+        while (h + n < MEM_SIZE && MEM[h + n] != 0) n += 1;
+        return n;
+    }
+    cpu_fault(p, false);
+    return 0;
+}
+
+fn crt_wcslen(p: unsigned long): unsigned long {
+    let n: unsigned long = 0;
+    while (rd16(p + n * 2) != 0 && CPU_STOP == STOP_NONE) n += 1;
+    return n;
+}
+
+fn cmp_bytes(a: unsigned long, b: unsigned long, n: unsigned long, ci: bool, stop_nul: bool): long {
+    let i: unsigned long = 0;
+    while (i < n) {
+        let x = (long)rd8(a + i);
+        let y = (long)rd8(b + i);
+        if (ci) {
+            if (x >= 65 && x <= 90) x += 32;
+            if (y >= 65 && y <= 90) y += 32;
+        }
+        if (x != y) return x < y ? -1 : 1;
+        if (stop_nul && x == 0) return 0;
+        i += 1;
+    }
+    return 0;
+}
+
+fn cmp_wide(a: unsigned long, b: unsigned long, n: unsigned long, ci: bool): long {
+    let i: unsigned long = 0;
+    while (i < n) {
+        let x = (long)rd16(a + i * 2);
+        let y = (long)rd16(b + i * 2);
+        if (ci) {
+            if (x >= 65 && x <= 90) x += 32;
+            if (y >= 65 && y <= 90) y += 32;
+        }
+        if (x != y) return x < y ? -1 : 1;
+        if (x == 0) return 0;
+        i += 1;
+    }
+    return 0;
+}
+
+fn ret_int(v: long): unsigned long {
+    return (unsigned long)v;
+}
+
+fn parse_int_prefix(s: string, base0: int, used: *int, neg_out: *bool): unsigned long {
+    let i = 0;
+    let n = len(s);
+    while (i < n && is_space_c(s[i])) i += 1;
+    let neg = false;
+    if (i < n && (s[i] == '-' || s[i] == '+')) {
+        neg = s[i] == '-';
+        i += 1;
+    }
+    let base = base0;
+    if ((base == 0 || base == 16) && i + 1 < n && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
+        i += 2;
+        base = 16;
+    } else if (base == 0 && i < n && s[i] == '0') {
+        base = 8;
+    } else if (base == 0) {
+        base = 10;
+    }
+    let v: unsigned long = 0;
+    let start = i;
+    while (i < n && digit_val(s[i]) < base) {
+        v = v * (unsigned long)base + (unsigned long)digit_val(s[i]);
+        i += 1;
+    }
+    *used = i == start ? 0 : i;
+    *neg_out = neg;
+    return v;
+}
+
+// strtol family; kind 0 long32 1 ulong32 2 int64 3 uint64
+fn crt_strtol(p: unsigned long, endp: unsigned long, base: int, kind: int, wide: bool): unsigned long {
+    let s = wide ? read_wstr(p, 4096) : read_cstr(p, 4096);
+    let used = 0;
+    let neg = false;
+    let v = parse_int_prefix(s, base, &used, &neg);
+    if (endp != 0) wrptr(endp, p + (unsigned long)(used * (wide ? 2 : 1)));
+    if (kind == 0) {
+        let sv = neg ? 0 - (long)v : (long)v;
+        if (sv > 2147483647) {
+            set_errno(34);
+            return 0x7fffffff;
+        }
+        if (sv < -2147483648) {
+            set_errno(34);
+            return 0x80000000;
+        }
+        return (unsigned long)sv & 0xffffffff;
+    }
+    if (kind == 1) {
+        let r = neg ? (unsigned long)0 - v : v;
+        return r & 0xffffffff;
+    }
+    if (neg) return (unsigned long)0 - v;
+    return v;
+}
+
+fn crt_strtod(p: unsigned long, endp: unsigned long, wide: bool): float {
+    let s = wide ? read_wstr(p, 4096) : read_cstr(p, 4096);
+    let used = 0;
+    let v: float = nx_strtod(s, &used);
+    if (endp != 0) wrptr(endp, p + (unsigned long)(used * (wide ? 2 : 1)));
+    return v;
+}
+
+fn itoa_str(v: unsigned long, radix: int, signed: bool): string {
+    if (radix < 2 || radix > 36) return "";
+    let neg = false;
+    let x = v;
+    if (signed && (long)v < 0) {
+        neg = true;
+        x = (unsigned long)0 - v;
+    }
+    if (x == 0) return "0";
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz";
+    let s: string = "";
+    while (x != 0) {
+        s = digits.substring((int)(x % (unsigned long)radix), 1) + s;
+        x = x / (unsigned long)radix;
+    }
+    if (neg) s = "-" + s;
+    return s;
+}
+
+// ------------------------------------------------------------ time
+
+fn unix_now(): long {
+    return time.unix();
+}
+
+// struct tm (9 ints) from a unix time, UTC
+fn write_tm(dst: unsigned long, t: long) {
+    let days = t / 86400;
+    let rem = t % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        days -= 1;
+    }
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let wday = (days + 4) % 7;
+    if (wday < 0) wday += 7;
+    // civil from days (Howard Hinnant)
+    let z = days + 719468;
+    let era = (z >= 0 ? z : z - 146096) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp < 10 ? mp + 3 : mp - 9;
+    if (m <= 2) y += 1;
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let cum: []int = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let yday = (long)cum[(int)m - 1] + d - 1;
+    if (leap && m > 2) yday += 1;
+    wr32(dst, (unsigned long)sec);
+    wr32(dst + 4, (unsigned long)min);
+    wr32(dst + 8, (unsigned long)hour);
+    wr32(dst + 12, (unsigned long)d);
+    wr32(dst + 16, (unsigned long)(m - 1));
+    wr32(dst + 20, (unsigned long)(y - 1900));
+    wr32(dst + 24, (unsigned long)wday);
+    wr32(dst + 28, (unsigned long)yday);
+    wr32(dst + 32, 0);
+}
+
+fn days_from_civil(y0: long, m: long, d: long): long {
+    let y = m <= 2 ? y0 - 1 : y0;
+    let era = (y >= 0 ? y : y - 399) / 400;
+    let yoe = y - era * 400;
+    let mm = m > 2 ? m - 3 : m + 9;
+    let doy = (153 * mm + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+fn read_tm_time(p: unsigned long): long {
+    let sec = (long)sx32(rd32(p));
+    let min = (long)sx32(rd32(p + 4));
+    let hour = (long)sx32(rd32(p + 8));
+    let mday = (long)sx32(rd32(p + 12));
+    let mon = (long)sx32(rd32(p + 16));
+    let year = (long)sx32(rd32(p + 20)) + 1900;
+    year += mon / 12;
+    mon = mon % 12;
+    if (mon < 0) {
+        mon += 12;
+        year -= 1;
+    }
+    let days = days_from_civil(year, mon + 1, 1) + mday - 1;
+    return days * 86400 + hour * 3600 + min * 60 + sec;
+}
+
+fn crt_strftime(fstr: string, tm: unsigned long): string {
+    let names_d: []string = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    let names_m: []string = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let sec = (int)rd32(tm);
+    let min = (int)rd32(tm + 4);
+    let hour = (int)rd32(tm + 8);
+    let mday = (int)rd32(tm + 12);
+    let mon = (int)rd32(tm + 16) % 12;
+    let year = (int)sx32(rd32(tm + 20)) + 1900;
+    let wday = (int)rd32(tm + 24) % 7;
+    let yday = (int)rd32(tm + 28);
+    let out: string = "";
+    let i = 0;
+    let n = len(fstr);
+    while (i < n) {
+        if (fstr[i] != '%' || i + 1 >= n) {
+            out += fstr[i];
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (fstr[i] == '#' && i + 1 < n) i += 1;
+        let c = fstr[i];
+        i += 1;
+        if (c == 'Y') out += (string)year;
+        else if (c == 'y') out += f"{year % 100:02}";
+        else if (c == 'm') out += f"{mon + 1:02}";
+        else if (c == 'd') out += f"{mday:02}";
+        else if (c == 'e') out += f"{mday:2}";
+        else if (c == 'H') out += f"{hour:02}";
+        else if (c == 'I') out += f"{(hour % 12 == 0 ? 12 : hour % 12):02}";
+        else if (c == 'M') out += f"{min:02}";
+        else if (c == 'S') out += f"{sec:02}";
+        else if (c == 'p') out += hour < 12 ? "AM" : "PM";
+        else if (c == 'A') out += names_d[wday];
+        else if (c == 'a') out += names_d[wday].substring(0, 3);
+        else if (c == 'B') out += names_m[mon];
+        else if (c == 'b' || c == 'h') out += names_m[mon].substring(0, 3);
+        else if (c == 'j') out += f"{yday + 1:03}";
+        else if (c == 'w') out += (string)wday;
+        else if (c == 'c') out += f"{mon + 1:02}/{mday:02}/{year % 100:02} {hour:02}:{min:02}:{sec:02}";
+        else if (c == 'x' || c == 'D') out += f"{mon + 1:02}/{mday:02}/{year % 100:02}";
+        else if (c == 'X' || c == 'T') out += f"{hour:02}:{min:02}:{sec:02}";
+        else if (c == 'F') out += f"{year}-{mon + 1:02}-{mday:02}";
+        else if (c == 'R') out += f"{hour:02}:{min:02}";
+        else if (c == 'Z' || c == 'z') out += c == 'Z' ? "UTC" : "+0000";
+        else if (c == 'n') out += "\n";
+        else if (c == 't') out += "\t";
+        else if (c == '%') out += "%";
+    }
+    return out;
+}
+
+// ------------------------------------------------------------ setjmp
+
+// jmp_buf (ours): +0 rbx +8 rbp +16 rsi +24 rdi +32 rsp +40 rip +48 r12..r15 (+48..+72) +80 xmm6..15
+fn crt_setjmp(buf: unsigned long): unsigned long {
+    let ret = rdptr(R[4]);
+    let sp_after = R[4] + ptr_size();
+    if (PE64) {
+        wr64(buf, R[3]);
+        wr64(buf + 8, R[5]);
+        wr64(buf + 16, R[6]);
+        wr64(buf + 24, R[7]);
+        wr64(buf + 32, sp_after);
+        wr64(buf + 40, ret);
+        for (i, 4) wr64(buf + 48 + (unsigned long)(i * 8), R[12 + i]);
+        for (i, 10) vmem_store(buf + 80 + (unsigned long)(i * 16), xreg(6 + i), 16);
+    } else {
+        wr32(buf, R[5]);
+        wr32(buf + 4, R[3]);
+        wr32(buf + 8, R[7]);
+        wr32(buf + 12, R[6]);
+        wr32(buf + 16, sp_after);
+        wr32(buf + 20, ret);
+        wr32(buf + 24, (unsigned long)rd32(FS_BASE));
+    }
+    return 0;
+}
+
+fn crt_longjmp(buf: unsigned long, val0: unsigned long): unsigned long {
+    let val = (val0 & 0xffffffff) == 0 ? (unsigned long)1 : val0 & 0xffffffff;
+    if (PE64) {
+        R[3] = rd64(buf);
+        R[5] = rd64(buf + 8);
+        R[6] = rd64(buf + 16);
+        R[7] = rd64(buf + 24);
+        R[4] = rd64(buf + 32);
+        RIP = rd64(buf + 40);
+        for (i, 4) R[12 + i] = rd64(buf + 48 + (unsigned long)(i * 8));
+        for (i, 10) vmem_load(buf + 80 + (unsigned long)(i * 16), xreg(6 + i), 16);
+    } else {
+        R[5] = (unsigned long)rd32(buf);
+        R[3] = (unsigned long)rd32(buf + 4);
+        R[7] = (unsigned long)rd32(buf + 8);
+        R[6] = (unsigned long)rd32(buf + 12);
+        R[4] = (unsigned long)rd32(buf + 16);
+        RIP = (unsigned long)rd32(buf + 20);
+        wr32(FS_BASE, (unsigned long)rd32(buf + 24));
+    }
+    R[0] = val;
+    API_ACTION = ACT_JUMP;
+    return val;
+}
+
+// ------------------------------------------------------------ process exit
+
+fn crt_run_atexit() {
+    let i = len(CRT_ATEXIT) - 1;
+    while (i >= 0) {
+        let f = CRT_ATEXIT[i];
+        CRT_ATEXIT.remove(i);
+        if (f != 0) call_guest0(f);
+        if (CPU_STOP != STOP_NONE) return;
+        i = len(CRT_ATEXIT) - 1;
+    }
+}
+
+fn process_exit(code: unsigned long, label: string, run_atexit: bool) {
+    if (run_atexit) crt_run_atexit();
+    EXIT_CODE = code & 0xffffffff;
+    con_write("\n[" + label + "=" + (string)(long)sx32(EXIT_CODE) + "]\n");
+    CPU_STOP = STOP_EXIT;
+    CPU_MSG = "";
+    EXITING = true;
+    API_ACTION = ACT_STOP;
+}
+
+// ------------------------------------------------------------ data setup
+
+fn crt_build_cmdline(): string {
+    let s: string = "\"" + PROGRAM_PATH + "\"";
+    for (a in PROGRAM_ARGS) {
+        if (a.index_of(" ") >= 0 || len(a) == 0) s += " \"" + a + "\"";
+        else s += " " + a;
+    }
+    return s;
+}
+
+fn crt_init_data() {
+    let ps = ptr_size();
+    CRT_ERRNO = heap_alloc(16, true);
+    CRT_ERRBUF = heap_alloc(256, true);
+    CRT_TIMEBUF = heap_alloc(256, true);
+    CRT_DOUBLE_TMP = heap_alloc(64, true);
+    CRT_COMMODE = heap_alloc(8, true);
+    CRT_FMODE = heap_alloc(8, true);
+    wr32(CRT_FMODE, 0x4000);
+    CRT_MBCUR = heap_alloc(8, true);
+    wr32(CRT_MBCUR, 1);
+    // argv
+    let args: []string;
+    args.push(PROGRAM_PATH);
+    for (a in PROGRAM_ARGS) args.push(a);
+    let n = len(args);
+    CRT_ARGC = heap_alloc(8, true);
+    wr32(CRT_ARGC, (unsigned long)n);
+    let argv = heap_alloc((unsigned long)(n + 1) * ps, true);
+    let wargv = heap_alloc((unsigned long)(n + 1) * ps, true);
+    for (i, a in args) {
+        let s = heap_alloc((unsigned long)len(a) + 1, true);
+        write_cstr(s, a);
+        wrptr(argv + (unsigned long)i * ps, s);
+        let w = heap_alloc((unsigned long)(wlen(a) + 1) * 2, true);
+        write_wstr(w, a);
+        wrptr(wargv + (unsigned long)i * ps, w);
+    }
+    CRT_ARGV = heap_alloc(ps, true);
+    wrptr(CRT_ARGV, argv);
+    CRT_WARGV = heap_alloc(ps, true);
+    wrptr(CRT_WARGV, wargv);
+    // environment
+    let env = env_list();
+    let envp = heap_alloc((unsigned long)(len(env) + 1) * ps, true);
+    let wenvp = heap_alloc((unsigned long)(len(env) + 1) * ps, true);
+    for (i, e in env) {
+        let s = heap_alloc((unsigned long)len(e) + 1, true);
+        write_cstr(s, e);
+        wrptr(envp + (unsigned long)i * ps, s);
+        let w = heap_alloc((unsigned long)(wlen(e) + 1) * 2, true);
+        write_wstr(w, e);
+        wrptr(wenvp + (unsigned long)i * ps, w);
+    }
+    CRT_ENVP = heap_alloc(ps, true);
+    wrptr(CRT_ENVP, envp);
+    CRT_WENVP = heap_alloc(ps, true);
+    wrptr(CRT_WENVP, wenvp);
+    // command line
+    let cl = crt_build_cmdline();
+    CRT_CMDLINE = heap_alloc((unsigned long)len(cl) + 1, true);
+    write_cstr(CRT_CMDLINE, cl);
+    CRT_WCMDLINE = heap_alloc((unsigned long)(wlen(cl) + 1) * 2, true);
+    write_wstr(CRT_WCMDLINE, cl);
+    CRT_ACMDLN = heap_alloc(ps, true);
+    wrptr(CRT_ACMDLN, CRT_CMDLINE);
+    CRT_WCMDLN = heap_alloc(ps, true);
+    wrptr(CRT_WCMDLN, CRT_WCMDLINE);
+    // FILE objects for stdin/stdout/stderr (msvcrt _iob layout)
+    IOB_STRIDE = PE64 ? 48 : 32;
+    IOB_BASE = heap_alloc(IOB_STRIDE * 20, true);
+    CFILES.clear();
+    cfile_add(IOB_BASE, CF_IN, 0, "stdin");
+    cfile_add(IOB_BASE + IOB_STRIDE, CF_OUT, 0, "stdout");
+    cfile_add(IOB_BASE + IOB_STRIDE * 2, CF_ERR, 0, "stderr");
+    wr32(IOB_BASE + (PE64 ? 24 : 16), 0);
+    wr32(IOB_BASE + IOB_STRIDE + (PE64 ? 24 : 16), 1);
+    wr32(IOB_BASE + IOB_STRIDE * 2 + (PE64 ? 24 : 16), 2);
+    // ctype table: 257 shorts, pointer points at entry for 0
+    CRT_CTYPE = heap_alloc(2 * 384, true);
+    for (c, 256) {
+        let f: unsigned long = 0;
+        if (c >= 65 && c <= 90) f |= 0x1 | 0x100 | (c <= 70 ? (unsigned long)0x80 : (unsigned long)0);
+        if (c >= 97 && c <= 122) f |= 0x2 | 0x100 | (c <= 102 ? (unsigned long)0x80 : (unsigned long)0);
+        if (c >= 48 && c <= 57) f |= 0x4 | 0x80;
+        if (c == 32 || (c >= 9 && c <= 13)) f |= 0x8;
+        if (c == 32 || c == 9) f |= 0x40;
+        if ((c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)) f |= 0x10;
+        if (c < 32 || c == 127) f |= 0x20;
+        wr16(CRT_CTYPE + 2 + (unsigned long)(c * 2), f);
+    }
+    CRT_CTYPE_PTR = heap_alloc(ps, true);
+    wrptr(CRT_CTYPE_PTR, CRT_CTYPE + 2);
+    CRT_WCTYPE = CRT_CTYPE + 2;
+    CRT_LCONV = heap_alloc(0x100, true);
+    let dot = heap_alloc(4, true);
+    write_cstr(dot, ".");
+    let empty = heap_alloc(4, true);
+    wrptr(CRT_LCONV, dot);
+    for (i, 9) wrptr(CRT_LCONV + ps * (unsigned long)(i + 1), empty);
+    CRT_ATEXIT.clear();
+    STDIN_BUF = "";
+    STDIN_EOF = false;
+    api_data("crt", "_iob", IOB_BASE);
+    api_data("crt", "__argc", CRT_ARGC);
+    api_data("crt", "__argv", CRT_ARGV);
+    api_data("crt", "__wargv", CRT_WARGV);
+    api_data("crt", "_environ", CRT_ENVP);
+    api_data("crt", "_wenviron", CRT_WENVP);
+    api_data("crt", "_acmdln", CRT_ACMDLN);
+    api_data("crt", "_wcmdln", CRT_WCMDLN);
+    api_data("crt", "_commode", CRT_COMMODE);
+    api_data("crt", "_fmode", CRT_FMODE);
+    api_data("crt", "__mb_cur_max", CRT_MBCUR);
+    api_data("crt", "_pctype", CRT_CTYPE_PTR);
+    api_data("crt", "_pwctype", CRT_CTYPE_PTR);
+    api_data("crt", "__badioinfo", heap_alloc(64, true));
+    api_data("crt", "_adjust_fdiv", heap_alloc(8, true));
+}
+
+fn iob(i: int): unsigned long {
+    return IOB_BASE + IOB_STRIDE * (unsigned long)i;
+}
+
+// ------------------------------------------------------------ printf glue
+
+// write formatted text to a FILE*; returns chars or -1 (blocks never)
+fn printf_to(fp: unsigned long, text: string): unsigned long {
+    let r = cfile_write(fp, text);
+    if (r < 0) return 0xffffffffffffffff;
+    return (unsigned long)len(text);
+}
+
+// sprintf-like store into a buffer. cap = buffer size in chars (0 = unlimited)
+// mode: 0 sprintf (no limit), 1 C99 snprintf, 2 legacy _snprintf (-1 on overflow, no NUL when full)
+fn sprintf_store(buf: unsigned long, cap: unsigned long, text: string, wide: bool, mode: int): unsigned long {
+    let n = wide ? (unsigned long)wlen(text) : (unsigned long)len(text);
+    if (mode == 0) {
+        if (wide) write_wstr(buf, text); else write_cstr(buf, text);
+        return n;
+    }
+    if (buf == 0 || cap == 0) return mode == 1 ? n : (n == 0 ? (unsigned long)0 : 0xffffffffffffffff);
+    if (n < cap) {
+        if (wide) write_wstr(buf, text); else write_cstr(buf, text);
+        return n;
+    }
+    // truncate
+    if (wide) {
+        let codes = utf8_codes(text);
+        let k: unsigned long = 0;
+        let lim = mode == 1 ? cap - 1 : cap;
+        while (k < lim && k < (unsigned long)len(codes)) {
+            wr16(buf + k * 2, (unsigned long)codes[(int)k] & 0xffff);
+            k += 1;
+        }
+        if (mode == 1) wr16(buf + k * 2, 0);
+    } else {
+        let lim = mode == 1 ? cap - 1 : cap;
+        mem_write_str(buf, text.substring(0, (int)lim));
+        if (mode == 1) wr8(buf + lim, 0);
+    }
+    if (mode == 1) return n;
+    if (n == cap) return n;
+    return 0xffffffffffffffff;
+}
+
+fn ret_i32(v: long): unsigned long {
+    return (unsigned long)v & (PE64 ? 0xffffffffffffffff : 0xffffffff);
+}
+
+fn reg_crt() {
+    let c = "crt";
+    // ---- startup
+    api(c, "__p___argc", 0, fn (): unsigned long { return CRT_ARGC; });
+    api(c, "__p___argv", 0, fn (): unsigned long { return CRT_ARGV; });
+    api(c, "__p___wargv", 0, fn (): unsigned long { return CRT_WARGV; });
+    api(c, "__p__environ", 0, fn (): unsigned long { return CRT_ENVP; });
+    api(c, "__p__wenviron", 0, fn (): unsigned long { return CRT_WENVP; });
+    api(c, "__p__acmdln", 0, fn (): unsigned long { return CRT_ACMDLN; });
+    api(c, "__p__wcmdln", 0, fn (): unsigned long { return CRT_WCMDLN; });
+    api(c, "__p__commode", 0, fn (): unsigned long { return CRT_COMMODE; });
+    api(c, "__p__fmode", 0, fn (): unsigned long { return CRT_FMODE; });
+    api(c, "__p___mb_cur_max", 0, fn (): unsigned long { return CRT_MBCUR; });
+    api(c, "___mb_cur_max_func", 0, fn (): unsigned long { return 1; });
+    api(c, "__pctype_func", 0, fn (): unsigned long { return CRT_CTYPE + 2; });
+    api(c, "__pwctype_func", 0, fn (): unsigned long { return CRT_CTYPE + 2; });
+    api(c, "__p__pctype", 0, fn (): unsigned long { return CRT_CTYPE_PTR; });
+    api(c, "_errno", 0, fn (): unsigned long { return CRT_ERRNO; });
+    api(c, "__doserrno", 0, fn (): unsigned long { return CRT_ERRNO + 4; });
+    api(c, "__sys_nerr", 0, fn (): unsigned long { return CRT_ERRNO + 8; });
+    api(c, "_get_errno", 0, fn (): unsigned long {
+        wr32(arg(0), (unsigned long)rd32(CRT_ERRNO));
+        return 0;
+    });
+    api(c, "_set_errno", 0, fn (): unsigned long {
+        wr32(CRT_ERRNO, arg32(0));
+        return 0;
+    });
+    api(c, "_configure_narrow_argv", 0, fn (): unsigned long { return 0; });
+    api(c, "_configure_wide_argv", 0, fn (): unsigned long { return 0; });
+    api(c, "_initialize_narrow_environment", 0, fn (): unsigned long { return 0; });
+    api(c, "_initialize_wide_environment", 0, fn (): unsigned long { return 0; });
+    api(c, "_get_initial_narrow_environment", 0, fn (): unsigned long { return rdptr(CRT_ENVP); });
+    api(c, "_get_initial_wide_environment", 0, fn (): unsigned long { return rdptr(CRT_WENVP); });
+    api(c, "__getmainargs", 0, fn (): unsigned long {
+        wr32(arg(0), (unsigned long)rd32(CRT_ARGC));
+        wrptr(arg(1), rdptr(CRT_ARGV));
+        wrptr(arg(2), rdptr(CRT_ENVP));
+        return 0;
+    });
+    api(c, "__wgetmainargs", 0, fn (): unsigned long {
+        wr32(arg(0), (unsigned long)rd32(CRT_ARGC));
+        wrptr(arg(1), rdptr(CRT_WARGV));
+        wrptr(arg(2), rdptr(CRT_WENVP));
+        return 0;
+    });
+    api(c, "_set_app_type", 0, fn (): unsigned long { return 0; });
+    api(c, "__set_app_type", 0, fn (): unsigned long { return 0; });
+    api(c, "__setusermatherr", 0, fn (): unsigned long { return 0; });
+    api(c, "_set_new_mode", 0, fn (): unsigned long { return 0; });
+    api(c, "_configthreadlocale", 0, fn (): unsigned long { return 0; });
+    api(c, "_set_invalid_parameter_handler", 0, fn (): unsigned long { return 0; });
+    api(c, "_set_thread_local_invalid_parameter_handler", 0, fn (): unsigned long { return 0; });
+    api(c, "_get_invalid_parameter_handler", 0, fn (): unsigned long { return 0; });
+    api(c, "_invalid_parameter_noinfo", 0, fn (): unsigned long { return 0; });
+    api(c, "_invalid_parameter_noinfo_noreturn", 0, fn (): unsigned long {
+        process_exit(0xc0000417, "invalid parameter, exit code", false);
+        return 0;
+    });
+    api(c, "_set_abort_behavior", 0, fn (): unsigned long { return 0; });
+    api(c, "_set_fmode", 0, fn (): unsigned long { wr32(CRT_FMODE, arg32(0)); return 0; });
+    api(c, "_get_fmode", 0, fn (): unsigned long { wr32(arg(0), (unsigned long)rd32(CRT_FMODE)); return 0; });
+    api(c, "_setmode", 0, fn (): unsigned long { return 0x4000; });
+    api(c, "_isatty", 0, fn (): unsigned long { return arg32(0) < 3 ? (unsigned long)1 : (unsigned long)0; });
+    api(c, "_fileno", 0, fn (): unsigned long {
+        let fp = arg(0);
+        if (fp == iob(0)) return 0;
+        if (fp == iob(1)) return 1;
+        if (fp == iob(2)) return 2;
+        return 3;
+    });
+    api(c, "_controlfp", 0, fn (): unsigned long { return 0x9001f; });
+    api(c, "_controlfp_s", 0, fn (): unsigned long {
+        if (arg(0) != 0) wr32(arg(0), 0x9001f);
+        return 0;
+    });
+    api(c, "_control87", 0, fn (): unsigned long { return 0x9001f; });
+    api(c, "__control87_2", 0, fn (): unsigned long {
+        if (arg(2) != 0) wr32(arg(2), 0x9001f);
+        if (arg(3) != 0) wr32(arg(3), 0x9001f);
+        return 1;
+    });
+    api(c, "_clearfp", 0, fn (): unsigned long { return 0; });
+    api(c, "_statusfp", 0, fn (): unsigned long { return 0; });
+    api(c, "_fpreset", 0, fn (): unsigned long { return 0; });
+    api(c, "_seh_filter_exe", 0, fn (): unsigned long { return 0; });
+    api(c, "_seh_filter_dll", 0, fn (): unsigned long { return 0; });
+    api(c, "__C_specific_handler", 0, fn (): unsigned long { return 1; });
+    api(c, "_except_handler3", 0, fn (): unsigned long { return 1; });
+    api(c, "_except_handler4_common", 0, fn (): unsigned long { return 1; });
+    api(c, "__CxxFrameHandler3", 0, fn (): unsigned long { return 1; });
+    api(c, "__CxxFrameHandler4", 0, fn (): unsigned long { return 1; });
+    api(c, "__std_terminate", 0, fn (): unsigned long {
+        process_exit(3, "terminate, exit code", false);
+        return 0;
+    });
+    api(c, "terminate", 0, fn (): unsigned long {
+        process_exit(3, "terminate, exit code", false);
+        return 0;
+    });
+    api(c, "_CxxThrowException", 2, fn (): unsigned long {
+        let params = heap_alloc(32, true);
+        let ps = ptr_size();
+        wrptr(params, 0x19930520);
+        wrptr(params + ps, arg(0));
+        wrptr(params + ps * 2, arg(1));
+        if (PE64) wrptr(params + ps * 3, MODS[ENTRY_MOD].base);
+        raise_from_api(0xe06d7363, 1, PE64 ? 4 : 3, params, 2);
+        return 0;
+    });
+    api(c, "__std_exception_copy", 0, fn (): unsigned long {
+        let src = arg(0);
+        let dst = arg(1);
+        let ps = ptr_size();
+        let msg = rdptr(src);
+        if (msg != 0 && rd8(src + ps) != 0) {
+            let s = read_cstr(msg, 100000);
+            let p = heap_alloc((unsigned long)len(s) + 1, true);
+            write_cstr(p, s);
+            wrptr(dst, p);
+            wr8(dst + ps, 1);
+        } else {
+            wrptr(dst, msg);
+            wr8(dst + ps, 0);
+        }
+        return 0;
+    });
+    api(c, "__std_exception_destroy", 0, fn (): unsigned long {
+        let d = arg(0);
+        let ps = ptr_size();
+        if (rd8(d + ps) != 0) heap_free(rdptr(d));
+        wrptr(d, 0);
+        wr8(d + ps, 0);
+        return 0;
+    });
+    api(c, "__current_exception", 0, fn (): unsigned long { return CRT_ERRBUF + 128; });
+    api(c, "__current_exception_context", 0, fn (): unsigned long { return CRT_ERRBUF + 144; });
+    api(c, "__processing_throw", 0, fn (): unsigned long { return CRT_ERRBUF + 160; });
+    api(c, "__uncaught_exception", 0, fn (): unsigned long { return 0; });
+    api(c, "__uncaught_exceptions", 0, fn (): unsigned long { return 0; });
+    api(c, "_initterm", 0, fn (): unsigned long {
+        let p = arg(0);
+        let e = arg(1);
+        let ps = ptr_size();
+        while (p < e && CPU_STOP == STOP_NONE) {
+            let f = rdptr(p);
+            if (f != 0) call_guest0(f);
+            p += ps;
+        }
+        return 0;
+    });
+    api(c, "_initterm_e", 0, fn (): unsigned long {
+        let p = arg(0);
+        let e = arg(1);
+        let ps = ptr_size();
+        while (p < e && CPU_STOP == STOP_NONE) {
+            let f = rdptr(p);
+            if (f != 0) {
+                let r = call_guest0(f) & 0xffffffff;
+                if (r != 0) return r;
+            }
+            p += ps;
+        }
+        return 0;
+    });
+    api(c, "_initialize_onexit_table", 0, fn (): unsigned long {
+        let t = arg(0);
+        let ps = ptr_size();
+        wrptr(t, 0);
+        wrptr(t + ps, 0);
+        wrptr(t + ps * 2, 0);
+        return 0;
+    });
+    api(c, "_register_onexit_function", 0, fn (): unsigned long {
+        CRT_ATEXIT.push(arg(1));
+        return 0;
+    });
+    api(c, "_execute_onexit_table", 0, fn (): unsigned long {
+        crt_run_atexit();
+        return 0;
+    });
+    api(c, "_crt_atexit", 0, fn (): unsigned long {
+        CRT_ATEXIT.push(arg(0));
+        return 0;
+    });
+    api(c, "atexit", 0, fn (): unsigned long {
+        CRT_ATEXIT.push(arg(0));
+        return 0;
+    });
+    api(c, "_onexit", 0, fn (): unsigned long {
+        CRT_ATEXIT.push(arg(0));
+        return arg(0);
+    });
+    api(c, "__dllonexit", 0, fn (): unsigned long {
+        CRT_ATEXIT.push(arg(0));
+        return arg(0);
+    });
+    api(c, "_crt_at_quick_exit", 0, fn (): unsigned long { return 0; });
+    api(c, "at_quick_exit", 0, fn (): unsigned long { return 0; });
+    api(c, "_cexit", 0, fn (): unsigned long {
+        crt_run_atexit();
+        return 0;
+    });
+    api(c, "_c_exit", 0, fn (): unsigned long { return 0; });
+    api(c, "exit", 0, fn (): unsigned long {
+        process_exit(arg32(0), "exit code", true);
+        return 0;
+    });
+    api(c, "quick_exit", 0, fn (): unsigned long {
+        process_exit(arg32(0), "exit code", false);
+        return 0;
+    });
+    api(c, "_exit", 0, fn (): unsigned long {
+        process_exit(arg32(0), "exit code", false);
+        return 0;
+    });
+    api(c, "_Exit", 0, fn (): unsigned long {
+        process_exit(arg32(0), "exit code", false);
+        return 0;
+    });
+    api(c, "abort", 0, fn (): unsigned long {
+        con_write("\nabnormal program termination\n");
+        process_exit(3, "exit code", false);
+        return 0;
+    });
+    api(c, "_amsg_exit", 0, fn (): unsigned long {
+        process_exit(255, "exit code", false);
+        return 0;
+    });
+    api(c, "signal", 0, fn (): unsigned long { return 0; });
+    api(c, "raise", 0, fn (): unsigned long { return 0; });
+    api(c, "_beginthreadex", 0, fn (): unsigned long {
+        let t = spawn_thread(arg(2), arg(3), arg(1), (arg32(4) & 4) != 0);
+        if (t < 0) return 0;
+        if (arg(5) != 0) wr32(arg(5), THREADS[t].tid);
+        return THREADS[t].handle;
+    });
+    api(c, "_beginthread", 0, fn (): unsigned long {
+        let t = spawn_thread(arg(0), arg(2), arg(1), false);
+        if (t < 0) return 0xffffffffffffffff;
+        return THREADS[t].handle;
+    });
+    api(c, "_endthreadex", 0, fn (): unsigned long {
+        thread_finish(CUR_THREAD, arg32(0));
+        API_ACTION = ACT_STOP;
+        SWITCH_REQ = true;
+        return 0;
+    });
+    api(c, "_endthread", 0, fn (): unsigned long {
+        thread_finish(CUR_THREAD, 0);
+        API_ACTION = ACT_STOP;
+        SWITCH_REQ = true;
+        return 0;
+    });
+    api(c, "_lock", 0, fn (): unsigned long { return 0; });
+    api(c, "_unlock", 0, fn (): unsigned long { return 0; });
+    api(c, "_lock_file", 0, fn (): unsigned long { return 0; });
+    api(c, "_unlock_file", 0, fn (): unsigned long { return 0; });
+    api(c, "__iob_func", 0, fn (): unsigned long { return IOB_BASE; });
+    api(c, "__acrt_iob_func", 0, fn (): unsigned long { return iob((int)arg32(0)); });
+    api(c, "_getpid", 0, fn (): unsigned long { return 0x1000; });
+    api(c, "getenv", 0, fn (): unsigned long {
+        let v = env_get(arg_str(0));
+        if (len(v) == 0 && !env_has(arg_str(0))) return 0;
+        let p = heap_alloc((unsigned long)len(v) + 1, true);
+        write_cstr(p, v);
+        return p;
+    });
+    api(c, "_wgetenv", 0, fn (): unsigned long {
+        let v = env_get(arg_wstr(0));
+        if (len(v) == 0 && !env_has(arg_wstr(0))) return 0;
+        let p = heap_alloc((unsigned long)(wlen(v) + 1) * 2, true);
+        write_wstr(p, v);
+        return p;
+    });
+    api(c, "getenv_s", 0, fn (): unsigned long {
+        let name = arg_str(3);
+        let v = env_get(name);
+        let found = env_has(name);
+        if (arg(0) != 0) wrptr(arg(0), found ? (unsigned long)len(v) + 1 : (unsigned long)0);
+        if (found && arg(1) != 0 && arg(2) > (unsigned long)len(v)) write_cstr(arg(1), v);
+        else if (arg(1) != 0 && arg(2) > 0) wr8(arg(1), 0);
+        return 0;
+    });
+    api(c, "_dupenv_s", 0, fn (): unsigned long {
+        let name = arg_str(2);
+        if (!env_has(name)) {
+            wrptr(arg(0), 0);
+            if (arg(1) != 0) wrptr(arg(1), 0);
+            return 0;
+        }
+        let v = env_get(name);
+        let p = heap_alloc((unsigned long)len(v) + 1, true);
+        write_cstr(p, v);
+        wrptr(arg(0), p);
+        if (arg(1) != 0) wrptr(arg(1), (unsigned long)len(v) + 1);
+        return 0;
+    });
+    api(c, "_putenv", 0, fn (): unsigned long {
+        let s = arg_str(0);
+        let eq = s.index_of("=");
+        if (eq > 0) env_set(s.substring(0, eq), s.substring(eq + 1, -1));
+        return 0;
+    });
+    api(c, "_putenv_s", 0, fn (): unsigned long {
+        env_set(arg_str(0), arg_str(1));
+        return 0;
+    });
+    api(c, "system", 0, fn (): unsigned long { return 0xffffffff; });
+    api(c, "_getcwd", 0, fn (): unsigned long {
+        let s = CWD;
+        let buf = arg(0);
+        if (buf == 0) {
+            buf = heap_alloc((unsigned long)len(s) + 1, true);
+        }
+        write_cstr(buf, s);
+        return buf;
+    });
+    api(c, "_wgetcwd", 0, fn (): unsigned long {
+        let s = CWD;
+        let buf = arg(0);
+        if (buf == 0) buf = heap_alloc((unsigned long)(wlen(s) + 1) * 2, true);
+        write_wstr(buf, s);
+        return buf;
+    });
+    api(c, "_chdir", 0, fn (): unsigned long {
+        CWD = arg_str(0);
+        return 0;
+    });
+    api(c, "_mkdir", 0, fn (): unsigned long { return fs_create_dir(full_path(arg_str(0))) ? (unsigned long)0 : 0xffffffff; });
+    api(c, "_wmkdir", 0, fn (): unsigned long { return fs_create_dir(full_path(arg_wstr(0))) ? (unsigned long)0 : 0xffffffff; });
+    api(c, "_access", 0, fn (): unsigned long { return fs_exists(full_path(arg_str(0))) ? (unsigned long)0 : 0xffffffff; });
+    api(c, "_waccess", 0, fn (): unsigned long { return fs_exists(full_path(arg_wstr(0))) ? (unsigned long)0 : 0xffffffff; });
+    api(c, "remove", 0, fn (): unsigned long { return fs_delete(full_path(arg_str(0))) ? (unsigned long)0 : 0xffffffff; });
+    api(c, "_unlink", 0, fn (): unsigned long { return fs_delete(full_path(arg_str(0))) ? (unsigned long)0 : 0xffffffff; });
+    api(c, "_wremove", 0, fn (): unsigned long { return fs_delete(full_path(arg_wstr(0))) ? (unsigned long)0 : 0xffffffff; });
+    api(c, "rename", 0, fn (): unsigned long { return fs_rename(full_path(arg_str(0)), full_path(arg_str(1))) ? (unsigned long)0 : 0xffffffff; });
+
+    // ---- heap
+    api(c, "malloc", 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    api(c, "_malloc_base", 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    api(c, "_malloc_crt", 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    api(c, "calloc", 0, fn (): unsigned long { return heap_alloc(arg(0) * arg(1), true); });
+    api(c, "_calloc_base", 0, fn (): unsigned long { return heap_alloc(arg(0) * arg(1), true); });
+    api(c, "_calloc_crt", 0, fn (): unsigned long { return heap_alloc(arg(0) * arg(1), true); });
+    api(c, "realloc", 0, fn (): unsigned long { return heap_realloc(arg(0), arg(1)); });
+    api(c, "_realloc_base", 0, fn (): unsigned long { return heap_realloc(arg(0), arg(1)); });
+    api(c, "_realloc_crt", 0, fn (): unsigned long { return heap_realloc(arg(0), arg(1)); });
+    api(c, "_encode_pointer", 0, fn (): unsigned long { return arg(0); });
+    api(c, "_decode_pointer", 0, fn (): unsigned long { return arg(0); });
+    api(c, "_encoded_null", 0, fn (): unsigned long { return 0; });
+    api(c, "_recalloc", 0, fn (): unsigned long {
+        let n = arg(1) * arg(2);
+        let old = heap_size(arg(0));
+        let p = heap_realloc(arg(0), n);
+        if (p != 0 && n > old) mem_fill(p + old, 0, n - old);
+        return p;
+    });
+    api(c, "free", 0, fn (): unsigned long {
+        heap_free(arg(0));
+        return 0;
+    });
+    api(c, "_free_base", 0, fn (): unsigned long {
+        heap_free(arg(0));
+        return 0;
+    });
+    api(c, "_msize", 0, fn (): unsigned long { return heap_size(arg(0)); });
+    api(c, "_expand", 0, fn (): unsigned long { return heap_size(arg(0)) >= arg(1) ? arg(0) : (unsigned long)0; });
+    api(c, "_aligned_malloc", 0, fn (): unsigned long { return heap_alloc_aligned(arg(0), arg(1)); });
+    api(c, "_aligned_free", 0, fn (): unsigned long {
+        heap_free(arg(0));
+        return 0;
+    });
+    api(c, "_aligned_realloc", 0, fn (): unsigned long {
+        let p = heap_alloc_aligned(arg(1), arg(2));
+        if (arg(0) != 0) {
+            let old = heap_size(arg(0));
+            mem_copy(p, arg(0), old < arg(1) ? old : arg(1));
+            heap_free(arg(0));
+        }
+        return p;
+    });
+    api(c, "_callnewh", 0, fn (): unsigned long { return 0; });
+    api(c, "_query_new_handler", 0, fn (): unsigned long { return 0; });
+    api(c, "_set_new_handler", 0, fn (): unsigned long { return 0; });
+    api(c, "_heapchk", 0, fn (): unsigned long { return 0xfffffffe; });
+    api(c, "_heapmin", 0, fn (): unsigned long { return 0; });
+    api(c, "_get_heap_handle", 0, fn (): unsigned long { return 0x50000; });
+    for (nm in ["??2@YAPAXI@Z", "??_U@YAPAXI@Z", "??2@YAPEAX_K@Z", "??_U@YAPEAX_K@Z", "??2@YAPAXIHPBDH@Z", "??_U@YAPAXIHPBDH@Z", "??2@YAPEAX_KHPEBDH@Z", "??_U@YAPEAX_KHPEBDH@Z"]) {
+        api(c, nm, 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    }
+    for (nm in ["??2@YAPAXIABUnothrow_t@std@@@Z", "??_U@YAPAXIABUnothrow_t@std@@@Z", "??2@YAPEAX_KAEBUnothrow_t@std@@@Z", "??_U@YAPEAX_KAEBUnothrow_t@std@@@Z"]) {
+        api(c, nm, 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    }
+    for (nm in ["??3@YAXPAX@Z", "??_V@YAXPAX@Z", "??3@YAXPEAX@Z", "??_V@YAXPEAX@Z", "??3@YAXPAXI@Z", "??_V@YAXPAXI@Z", "??3@YAXPEAX_K@Z", "??_V@YAXPEAX_K@Z", "??3@YAXPAXABUnothrow_t@std@@@Z", "??3@YAXPEAXAEBUnothrow_t@std@@@Z"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            heap_free(arg(0));
+            return 0;
+        });
+    }
+
+    // ---- memory / strings
+    api(c, "memcpy", 0, fn (): unsigned long {
+        mem_copy(arg(0), arg(1), arg(2));
+        return arg(0);
+    });
+    api(c, "memmove", 0, fn (): unsigned long {
+        mem_copy(arg(0), arg(1), arg(2));
+        return arg(0);
+    });
+    api(c, "memcpy_s", 0, fn (): unsigned long {
+        if (arg(3) > arg(1)) return 34;
+        mem_copy(arg(0), arg(2), arg(3));
+        return 0;
+    });
+    api(c, "memmove_s", 0, fn (): unsigned long {
+        if (arg(3) > arg(1)) return 34;
+        mem_copy(arg(0), arg(2), arg(3));
+        return 0;
+    });
+    api(c, "memset", 0, fn (): unsigned long {
+        mem_fill(arg(0), (int)(arg(1) & 0xff), arg(2));
+        return arg(0);
+    });
+    api(c, "memcmp", 0, fn (): unsigned long { return ret_i32(cmp_bytes(arg(0), arg(1), arg(2), false, false)); });
+    api(c, "_memicmp", 0, fn (): unsigned long { return ret_i32(cmp_bytes(arg(0), arg(1), arg(2), true, false)); });
+    api(c, "memchr", 0, fn (): unsigned long {
+        let p = arg(0);
+        let ch = arg(1) & 0xff;
+        let n = arg(2);
+        let i: unsigned long = 0;
+        while (i < n) {
+            if ((unsigned long)rd8(p + i) == ch) return p + i;
+            i += 1;
+        }
+        return 0;
+    });
+    api(c, "strlen", 0, fn (): unsigned long { return crt_strlen(arg(0)); });
+    api(c, "strnlen", 0, fn (): unsigned long {
+        let n = crt_strlen(arg(0));
+        return n < arg(1) ? n : arg(1);
+    });
+    api(c, "wcslen", 0, fn (): unsigned long { return crt_wcslen(arg(0)); });
+    api(c, "wcsnlen", 0, fn (): unsigned long {
+        let n = crt_wcslen(arg(0));
+        return n < arg(1) ? n : arg(1);
+    });
+    api(c, "strcmp", 0, fn (): unsigned long { return ret_i32(cmp_bytes(arg(0), arg(1), 0xffffffffffff, false, true)); });
+    api(c, "strncmp", 0, fn (): unsigned long { return ret_i32(cmp_bytes(arg(0), arg(1), arg(2), false, true)); });
+    for (nm in ["_stricmp", "_strcmpi", "stricmp", "strcmpi", "_mbsicmp"]) {
+        api(c, nm, 0, fn (): unsigned long { return ret_i32(cmp_bytes(arg(0), arg(1), 0xffffffffffff, true, true)); });
+    }
+    for (nm in ["_strnicmp", "strnicmp", "_mbsnicmp"]) {
+        api(c, nm, 0, fn (): unsigned long { return ret_i32(cmp_bytes(arg(0), arg(1), arg(2), true, true)); });
+    }
+    api(c, "strcoll", 0, fn (): unsigned long { return ret_i32(cmp_bytes(arg(0), arg(1), 0xffffffffffff, false, true)); });
+    api(c, "_stricoll", 0, fn (): unsigned long { return ret_i32(cmp_bytes(arg(0), arg(1), 0xffffffffffff, true, true)); });
+    api(c, "wcscmp", 0, fn (): unsigned long { return ret_i32(cmp_wide(arg(0), arg(1), 0xffffffffffff, false)); });
+    api(c, "wcsncmp", 0, fn (): unsigned long { return ret_i32(cmp_wide(arg(0), arg(1), arg(2), false)); });
+    api(c, "_wcsicmp", 0, fn (): unsigned long { return ret_i32(cmp_wide(arg(0), arg(1), 0xffffffffffff, true)); });
+    api(c, "_wcsnicmp", 0, fn (): unsigned long { return ret_i32(cmp_wide(arg(0), arg(1), arg(2), true)); });
+    api(c, "wcscoll", 0, fn (): unsigned long { return ret_i32(cmp_wide(arg(0), arg(1), 0xffffffffffff, false)); });
+    api(c, "strcpy", 0, fn (): unsigned long {
+        mem_copy(arg(0), arg(1), crt_strlen(arg(1)) + 1);
+        return arg(0);
+    });
+    api(c, "strcpy_s", 0, fn (): unsigned long {
+        let n = crt_strlen(arg(2));
+        if (n + 1 > arg(1)) {
+            if (arg(1) > 0) wr8(arg(0), 0);
+            return 34;
+        }
+        mem_copy(arg(0), arg(2), n + 1);
+        return 0;
+    });
+    api(c, "strncpy", 0, fn (): unsigned long {
+        let n = crt_strlen(arg(1));
+        let m = arg(2);
+        if (n >= m) mem_copy(arg(0), arg(1), m);
+        else {
+            mem_copy(arg(0), arg(1), n);
+            mem_fill(arg(0) + n, 0, m - n);
+        }
+        return arg(0);
+    });
+    api(c, "strncpy_s", 0, fn (): unsigned long {
+        let n = crt_strlen(arg(2));
+        let cnt = arg(3);
+        if (cnt != 0xffffffffffffffff && (cnt & 0xffffffff) != 0xffffffff && n > cnt) n = cnt;
+        if (n + 1 > arg(1)) {
+            if (arg(1) > 0) {
+                mem_copy(arg(0), arg(2), arg(1) - 1);
+                wr8(arg(0) + arg(1) - 1, 0);
+            }
+            return 80;
+        }
+        mem_copy(arg(0), arg(2), n);
+        wr8(arg(0) + n, 0);
+        return 0;
+    });
+    api(c, "strcat", 0, fn (): unsigned long {
+        let d = arg(0) + crt_strlen(arg(0));
+        mem_copy(d, arg(1), crt_strlen(arg(1)) + 1);
+        return arg(0);
+    });
+    api(c, "strcat_s", 0, fn (): unsigned long {
+        let d = arg(0) + crt_strlen(arg(0));
+        mem_copy(d, arg(2), crt_strlen(arg(2)) + 1);
+        return 0;
+    });
+    api(c, "strncat", 0, fn (): unsigned long {
+        let d = arg(0) + crt_strlen(arg(0));
+        let n = crt_strlen(arg(1));
+        if (n > arg(2)) n = arg(2);
+        mem_copy(d, arg(1), n);
+        wr8(d + n, 0);
+        return arg(0);
+    });
+    api(c, "strncat_s", 0, fn (): unsigned long {
+        let d = arg(0) + crt_strlen(arg(0));
+        let n = crt_strlen(arg(2));
+        if (n > arg(3)) n = arg(3);
+        mem_copy(d, arg(2), n);
+        wr8(d + n, 0);
+        return 0;
+    });
+    api(c, "wcscpy", 0, fn (): unsigned long {
+        mem_copy(arg(0), arg(1), (crt_wcslen(arg(1)) + 1) * 2);
+        return arg(0);
+    });
+    api(c, "wcscpy_s", 0, fn (): unsigned long {
+        let n = crt_wcslen(arg(2));
+        if (n + 1 > arg(1)) {
+            if (arg(1) > 0) wr16(arg(0), 0);
+            return 34;
+        }
+        mem_copy(arg(0), arg(2), (n + 1) * 2);
+        return 0;
+    });
+    api(c, "wcsncpy", 0, fn (): unsigned long {
+        let n = crt_wcslen(arg(1));
+        let m = arg(2);
+        if (n >= m) mem_copy(arg(0), arg(1), m * 2);
+        else {
+            mem_copy(arg(0), arg(1), n * 2);
+            mem_fill(arg(0) + n * 2, 0, (m - n) * 2);
+        }
+        return arg(0);
+    });
+    api(c, "wcsncpy_s", 0, fn (): unsigned long {
+        let n = crt_wcslen(arg(2));
+        if (n > arg(3)) n = arg(3);
+        if (n + 1 > arg(1)) n = arg(1) - 1;
+        mem_copy(arg(0), arg(2), n * 2);
+        wr16(arg(0) + n * 2, 0);
+        return 0;
+    });
+    api(c, "wcscat", 0, fn (): unsigned long {
+        let d = arg(0) + crt_wcslen(arg(0)) * 2;
+        mem_copy(d, arg(1), (crt_wcslen(arg(1)) + 1) * 2);
+        return arg(0);
+    });
+    api(c, "wcscat_s", 0, fn (): unsigned long {
+        let d = arg(0) + crt_wcslen(arg(0)) * 2;
+        mem_copy(d, arg(2), (crt_wcslen(arg(2)) + 1) * 2);
+        return 0;
+    });
+    api(c, "strchr", 0, fn (): unsigned long {
+        let p = arg(0);
+        let ch = arg(1) & 0xff;
+        while (true) {
+            let v = (unsigned long)rd8(p);
+            if (v == ch) return p;
+            if (v == 0 || CPU_STOP != STOP_NONE) return 0;
+            p += 1;
+        }
+        return 0;
+    });
+    api(c, "strrchr", 0, fn (): unsigned long {
+        let p = arg(0);
+        let ch = arg(1) & 0xff;
+        let last: unsigned long = 0;
+        while (true) {
+            let v = (unsigned long)rd8(p);
+            if (v == ch) last = p;
+            if (v == 0 || CPU_STOP != STOP_NONE) return last;
+            p += 1;
+        }
+        return 0;
+    });
+    api(c, "wcschr", 0, fn (): unsigned long {
+        let p = arg(0);
+        let ch = arg(1) & 0xffff;
+        while (true) {
+            let v = (unsigned long)rd16(p);
+            if (v == ch) return p;
+            if (v == 0 || CPU_STOP != STOP_NONE) return 0;
+            p += 2;
+        }
+        return 0;
+    });
+    api(c, "wcsrchr", 0, fn (): unsigned long {
+        let p = arg(0);
+        let ch = arg(1) & 0xffff;
+        let last: unsigned long = 0;
+        while (true) {
+            let v = (unsigned long)rd16(p);
+            if (v == ch) last = p;
+            if (v == 0 || CPU_STOP != STOP_NONE) return last;
+            p += 2;
+        }
+        return 0;
+    });
+    api(c, "strstr", 0, fn (): unsigned long {
+        let s = arg_str(0);
+        let at = s.index_of(arg_str(1));
+        return at < 0 ? (unsigned long)0 : arg(0) + (unsigned long)at;
+    });
+    api(c, "wcsstr", 0, fn (): unsigned long {
+        let n = crt_wcslen(arg(0));
+        let m = crt_wcslen(arg(1));
+        if (m == 0) return arg(0);
+        let i: unsigned long = 0;
+        while (i + m <= n) {
+            if (cmp_wide(arg(0) + i * 2, arg(1), m, false) == 0) return arg(0) + i * 2;
+            i += 1;
+        }
+        return 0;
+    });
+    api(c, "strpbrk", 0, fn (): unsigned long {
+        let s = arg_str(0);
+        let set = arg_str(1);
+        for (i, ch in s) {
+            if (set.index_of(s.substring(i, 1)) >= 0) return arg(0) + (unsigned long)i;
+        }
+        return 0;
+    });
+    api(c, "strspn", 0, fn (): unsigned long {
+        let s = arg_str(0);
+        let set = arg_str(1);
+        let i = 0;
+        while (i < len(s) && set.index_of(s.substring(i, 1)) >= 0) i += 1;
+        return (unsigned long)i;
+    });
+    api(c, "strcspn", 0, fn (): unsigned long {
+        let s = arg_str(0);
+        let set = arg_str(1);
+        let i = 0;
+        while (i < len(s) && set.index_of(s.substring(i, 1)) < 0) i += 1;
+        return (unsigned long)i;
+    });
+    api(c, "strtok", 0, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) p = CRT_STRTOK;
+        if (p == 0) return 0;
+        let delim = arg_str(1);
+        while (rd8(p) != 0 && delim.index_of(mem_read_str(p, 1)) >= 0) p += 1;
+        if (rd8(p) == 0) {
+            CRT_STRTOK = 0;
+            return 0;
+        }
+        let start = p;
+        while (rd8(p) != 0 && delim.index_of(mem_read_str(p, 1)) < 0) p += 1;
+        if (rd8(p) != 0) {
+            wr8(p, 0);
+            CRT_STRTOK = p + 1;
+        } else {
+            CRT_STRTOK = 0;
+        }
+        return start;
+    });
+    api(c, "strtok_s", 0, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) p = rdptr(arg(2));
+        if (p == 0) return 0;
+        let delim = arg_str(1);
+        while (rd8(p) != 0 && delim.index_of(mem_read_str(p, 1)) >= 0) p += 1;
+        if (rd8(p) == 0) {
+            wrptr(arg(2), p);
+            return 0;
+        }
+        let start = p;
+        while (rd8(p) != 0 && delim.index_of(mem_read_str(p, 1)) < 0) p += 1;
+        if (rd8(p) != 0) {
+            wr8(p, 0);
+            p += 1;
+        }
+        wrptr(arg(2), p);
+        return start;
+    });
+    for (nm in ["_strdup", "strdup", "_mbsdup"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            if (arg(0) == 0) return 0;
+            let n = crt_strlen(arg(0));
+            let p = heap_alloc(n + 1, false);
+            mem_copy(p, arg(0), n + 1);
+            return p;
+        });
+    }
+    api(c, "_wcsdup", 0, fn (): unsigned long {
+        if (arg(0) == 0) return 0;
+        let n = (crt_wcslen(arg(0)) + 1) * 2;
+        let p = heap_alloc(n, false);
+        mem_copy(p, arg(0), n);
+        return p;
+    });
+    for (nm in ["_strlwr", "strlwr", "_strupr", "strupr"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let up = API_FN.index_of("upr") >= 0;
+            let s = arg_str(0);
+            write_cstr(arg(0), up ? upper(s) : lower(s));
+            return arg(0);
+        });
+    }
+    api(c, "_strlwr_s", 0, fn (): unsigned long {
+        write_cstr(arg(0), lower(arg_str(0)));
+        return 0;
+    });
+    api(c, "_strupr_s", 0, fn (): unsigned long {
+        write_cstr(arg(0), upper(arg_str(0)));
+        return 0;
+    });
+    api(c, "_wcslwr", 0, fn (): unsigned long {
+        write_wstr(arg(0), lower(arg_wstr(0)));
+        return arg(0);
+    });
+    api(c, "_wcsupr", 0, fn (): unsigned long {
+        write_wstr(arg(0), upper(arg_wstr(0)));
+        return arg(0);
+    });
+    api(c, "_strrev", 0, fn (): unsigned long {
+        let s = arg_str(0);
+        let r: string = "";
+        let i = len(s) - 1;
+        while (i >= 0) {
+            r += s[i];
+            i -= 1;
+        }
+        write_cstr(arg(0), r);
+        return arg(0);
+    });
+    api(c, "strerror", 0, fn (): unsigned long {
+        let e = arg32(0);
+        let msg = "Unknown error";
+        if (e == 0) msg = "No error";
+        else if (e == 2) msg = "No such file or directory";
+        else if (e == 12) msg = "Not enough space";
+        else if (e == 13) msg = "Permission denied";
+        else if (e == 17) msg = "File exists";
+        else if (e == 22) msg = "Invalid argument";
+        else if (e == 34) msg = "Result too large";
+        write_cstr(CRT_ERRBUF, msg);
+        return CRT_ERRBUF;
+    });
+    api(c, "strerror_s", 0, fn (): unsigned long {
+        put_cstr_buf(arg(0), arg(1), "Unknown error");
+        return 0;
+    });
+    api(c, "_strerror", 0, fn (): unsigned long {
+        write_cstr(CRT_ERRBUF, "error");
+        return CRT_ERRBUF;
+    });
+
+    // ---- conversions
+    api(c, "atoi", 0, fn (): unsigned long { return crt_strtol(arg(0), 0, 10, 0, false); });
+    api(c, "atol", 0, fn (): unsigned long { return crt_strtol(arg(0), 0, 10, 0, false); });
+    api(c, "_wtoi", 0, fn (): unsigned long { return crt_strtol(arg(0), 0, 10, 0, true); });
+    api(c, "_wtol", 0, fn (): unsigned long { return crt_strtol(arg(0), 0, 10, 0, true); });
+    api(c, "atoll", 0, fn (): unsigned long {
+        let v = crt_strtol(arg(0), 0, 10, 2, false);
+        API_HI = v >> 32;
+        API_SET_HI = true;
+        return v;
+    });
+    api(c, "_atoi64", 0, fn (): unsigned long {
+        let v = crt_strtol(arg(0), 0, 10, 2, false);
+        API_HI = v >> 32;
+        API_SET_HI = true;
+        return v;
+    });
+    api(c, "_wtoi64", 0, fn (): unsigned long {
+        let v = crt_strtol(arg(0), 0, 10, 2, true);
+        API_HI = v >> 32;
+        API_SET_HI = true;
+        return v;
+    });
+    api(c, "strtol", 0, fn (): unsigned long { return crt_strtol(arg(0), arg(1), (int)arg32(2), 0, false); });
+    api(c, "strtoul", 0, fn (): unsigned long { return crt_strtol(arg(0), arg(1), (int)arg32(2), 1, false); });
+    api(c, "wcstol", 0, fn (): unsigned long { return crt_strtol(arg(0), arg(1), (int)arg32(2), 0, true); });
+    api(c, "wcstoul", 0, fn (): unsigned long { return crt_strtol(arg(0), arg(1), (int)arg32(2), 1, true); });
+    for (nm in ["strtoll", "_strtoi64", "strtoull", "_strtoui64", "wcstoll", "_wcstoi64", "wcstoull", "_wcstoui64"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let wide = API_FN.index_of("wcs") >= 0;
+            let uns = API_FN.index_of("ull") >= 0 || API_FN.index_of("ui64") >= 0;
+            let v = crt_strtol(arg(0), arg(1), (int)arg32(2), uns ? 3 : 2, wide);
+            API_HI = v >> 32;
+            API_SET_HI = true;
+            return v;
+        });
+    }
+    api(c, "atof", 0, fn (): unsigned long { return ret_double(crt_strtod(arg(0), 0, false)); });
+    api(c, "_wtof", 0, fn (): unsigned long { return ret_double(crt_strtod(arg(0), 0, true)); });
+    api(c, "strtod", 0, fn (): unsigned long { return ret_double(crt_strtod(arg(0), arg(1), false)); });
+    api(c, "wcstod", 0, fn (): unsigned long { return ret_double(crt_strtod(arg(0), arg(1), true)); });
+    api(c, "strtof", 0, fn (): unsigned long { return ret_float(crt_strtod(arg(0), arg(1), false)); });
+    api(c, "_atof_l", 0, fn (): unsigned long { return ret_double(crt_strtod(arg(0), 0, false)); });
+    for (nm in ["_itoa", "itoa", "_ltoa", "ltoa", "_ultoa"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let signed = API_FN != "_ultoa";
+            let v = signed ? sx32(arg(0)) : arg32(0);
+            write_cstr(arg(1), itoa_str(v, (int)arg32(2), signed));
+            return arg(1);
+        });
+    }
+    for (nm in ["_itoa_s", "_ltoa_s", "_ultoa_s"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let signed = API_FN != "_ultoa_s";
+            let v = signed ? sx32(arg(0)) : arg32(0);
+            put_cstr_buf(arg(1), arg(2), itoa_str(v, (int)arg32(3), signed));
+            return 0;
+        });
+    }
+    for (nm in ["_i64toa", "_ui64toa"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let signed = API_FN == "_i64toa";
+            let v: unsigned long = 0;
+            let k = 1;
+            if (PE64) v = arg(0);
+            else {
+                v = arg32(0) | (arg32(1) << 32);
+                k = 2;
+            }
+            write_cstr(arg(k), itoa_str(v, (int)arg32(k + 1), signed));
+            return arg(k);
+        });
+    }
+    api(c, "_itow", 0, fn (): unsigned long {
+        write_wstr(arg(1), itoa_str(sx32(arg(0)), (int)arg32(2), true));
+        return arg(1);
+    });
+    api(c, "_itow_s", 0, fn (): unsigned long {
+        put_wstr_buf(arg(1), arg(2), itoa_str(sx32(arg(0)), (int)arg32(3), true));
+        return 0;
+    });
+    api(c, "_ecvt", 0, fn (): unsigned long {
+        let t: string = nx_fmt_dbl("%.17e", argf(0));
+        write_cstr(CRT_ERRBUF, t);
+        return CRT_ERRBUF;
+    });
+    api(c, "_gcvt", 0, fn (): unsigned long {
+        let k = dslot(1);
+        let digits = (int)arg32(k);
+        let t: string = nx_fmt_dbl("%." + (string)digits + "g", argf(0));
+        write_cstr(arg(k + 1), t);
+        return arg(k + 1);
+    });
+
+    // ---- ctype
+    for (nm in ["isalpha", "isdigit", "isalnum", "isspace", "isupper", "islower", "isxdigit", "ispunct", "isprint", "isgraph", "iscntrl", "isblank", "iswalpha", "iswdigit", "iswalnum", "iswspace", "iswupper", "iswlower", "iswxdigit", "iswpunct", "iswprint", "iswgraph", "iswcntrl", "iswblank", "__isascii", "isascii", "_isctype", "iswctype", "_ismbblead", "_ismbbtrail", "isleadbyte"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let ch = (long)sx32(arg(0));
+            let k = API_FN;
+            if (k.starts_with("isw")) k = "is" + k.substring(3, -1);
+            if (k == "_ismbblead" || k == "_ismbbtrail" || k == "isleadbyte") return 0;
+            if (k == "__isascii" || k == "isascii") return ch >= 0 && ch < 128 ? (unsigned long)1 : (unsigned long)0;
+            if (ch < 0 || ch > 0xffff) return 0;
+            let up = ch >= 65 && ch <= 90;
+            let lo = ch >= 97 && ch <= 122;
+            let dg = ch >= 48 && ch <= 57;
+            let sp = ch == 32 || (ch >= 9 && ch <= 13);
+            let ctl = ch < 32 || ch == 127;
+            let ext = ch >= 0xc0 && ch != 0xd7 && ch != 0xf7 && ch <= 0x24f;
+            let r = false;
+            if (k == "isalpha") r = up || lo || ext;
+            else if (k == "isdigit") r = dg;
+            else if (k == "isalnum") r = up || lo || dg || ext;
+            else if (k == "isspace") r = sp;
+            else if (k == "isupper") r = up;
+            else if (k == "islower") r = lo;
+            else if (k == "isxdigit") r = dg || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102);
+            else if (k == "ispunct") r = ch > 32 && ch < 127 && !up && !lo && !dg;
+            else if (k == "isprint") r = ch >= 32 && ch != 127;
+            else if (k == "isgraph") r = ch > 32 && ch != 127;
+            else if (k == "iscntrl") r = ctl;
+            else if (k == "isblank") r = ch == 32 || ch == 9;
+            else {
+                // _isctype(c, mask) / iswctype(c, mask)
+                let mask = arg32(1);
+                let f: unsigned long = 0;
+                if (up) f |= 1;
+                if (lo) f |= 2;
+                if (dg) f |= 4;
+                if (sp) f |= 8;
+                if (ch > 32 && ch < 127 && !up && !lo && !dg) f |= 0x10;
+                if (ctl) f |= 0x20;
+                if (ch == 32 || ch == 9) f |= 0x40;
+                if (dg || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)) f |= 0x80;
+                if (up || lo) f |= 0x100;
+                return f & mask;
+            }
+            return r ? (unsigned long)1 : (unsigned long)0;
+        });
+    }
+    for (nm in ["toupper", "towupper", "_toupper", "tolower", "towlower", "_tolower"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let up = API_FN.index_of("upper") >= 0;
+            let ch = arg32(0);
+            if (up && ((ch >= 97 && ch <= 122) || (ch >= 0xe0 && ch <= 0xfe && ch != 0xf7))) return ch - 32;
+            if (!up && ((ch >= 65 && ch <= 90) || (ch >= 0xc0 && ch <= 0xde && ch != 0xd7))) return ch + 32;
+            return ch;
+        });
+    }
+
+    // ---- stdio
+    api(c, "puts", 0, fn (): unsigned long {
+        con_write(arg_str(0) + "\n");
+        return 0;
+    });
+    api(c, "_putws", 0, fn (): unsigned long {
+        con_write(arg_wstr(0) + "\n");
+        return 0;
+    });
+    api(c, "putchar", 0, fn (): unsigned long {
+        let s: string = "";
+        s += (char)(arg32(0) & 0xff);
+        con_write(s);
+        return arg32(0) & 0xff;
+    });
+    api(c, "_putch", 0, fn (): unsigned long {
+        let s: string = "";
+        s += (char)(arg32(0) & 0xff);
+        con_write(s);
+        return arg32(0) & 0xff;
+    });
+    api(c, "putwchar", 0, fn (): unsigned long {
+        con_write(utf8_of_code((unsigned int)arg32(0) & 0xffff));
+        return arg32(0) & 0xffff;
+    });
+    for (nm in ["fputc", "putc", "_fputc_nolock", "_putc_nolock"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let s: string = "";
+            s += (char)(arg32(0) & 0xff);
+            cfile_write(arg(1), s);
+            return arg32(0) & 0xff;
+        });
+    }
+    api(c, "fputwc", 0, fn (): unsigned long {
+        cfile_write(arg(1), utf8_of_code((unsigned int)arg32(0) & 0xffff));
+        return arg32(0) & 0xffff;
+    });
+    api(c, "_flsbuf", 0, fn (): unsigned long {
+        let s: string = "";
+        s += (char)(arg32(0) & 0xff);
+        cfile_write(arg(1), s);
+        return arg32(0) & 0xff;
+    });
+    api(c, "fputs", 0, fn (): unsigned long {
+        cfile_write(arg(1), arg_str(0));
+        return 0;
+    });
+    api(c, "fputws", 0, fn (): unsigned long {
+        cfile_write(arg(1), arg_wstr(0));
+        return 0;
+    });
+    api(c, "fwrite", 0, fn (): unsigned long {
+        let n = arg(1) * arg(2);
+        if (n == 0) return 0;
+        let r = cfile_write(arg(3), mem_read_str(arg(0), n));
+        if (r < 0) return 0;
+        return arg(2);
+    });
+    api(c, "_fwrite_nolock", 0, fn (): unsigned long {
+        let n = arg(1) * arg(2);
+        if (n == 0) return 0;
+        cfile_write(arg(3), mem_read_str(arg(0), n));
+        return arg(2);
+    });
+    api(c, "fread", 0, fn (): unsigned long {
+        let fp = arg(3);
+        if (!stdin_ready_for(fp, false)) return api_block();
+        let size = arg(1);
+        let n = size * arg(2);
+        if (n == 0) return 0;
+        let d = cfile_read(fp, (long)n);
+        mem_write_str(arg(0), d);
+        return (unsigned long)len(d) / size;
+    });
+    api(c, "_fread_nolock", 0, fn (): unsigned long {
+        let fp = arg(3);
+        if (!stdin_ready_for(fp, false)) return api_block();
+        let size = arg(1);
+        let n = size * arg(2);
+        if (n == 0) return 0;
+        let d = cfile_read(fp, (long)n);
+        mem_write_str(arg(0), d);
+        return (unsigned long)len(d) / size;
+    });
+    for (nm in ["fgetc", "getc", "_fgetc_nolock", "_getc_nolock", "_filbuf"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            if (!stdin_ready_for(arg(0), false)) return api_block();
+            return ret_i32((long)cfile_getc(arg(0)));
+        });
+    }
+    api(c, "fgetwc", 0, fn (): unsigned long {
+        if (!stdin_ready_for(arg(0), false)) return api_block();
+        let ch = cfile_getc(arg(0));
+        return ch < 0 ? (unsigned long)0xffff : (unsigned long)ch;
+    });
+    api(c, "getchar", 0, fn (): unsigned long {
+        if (!stdin_need_any()) return api_block();
+        return ret_i32((long)cfile_getc(iob(0)));
+    });
+    for (nm in ["_getch", "_getche", "_getwch"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let echo = API_FN == "_getche";
+            if (!stdin_need_any()) return api_block();
+            let ch = cfile_getc(iob(0));
+            if (ch == 10) ch = 13;
+            if (echo && ch > 0) {
+                let s: string = "";
+                s += (char)ch;
+                con_write(s);
+            }
+            return ch < 0 ? (unsigned long)0xffffffff : (unsigned long)ch;
+        });
+    }
+    api(c, "_kbhit", 0, fn (): unsigned long {
+        host_stdin_poll();
+        return len(STDIN_BUF) > 0 ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(c, "ungetc", 0, fn (): unsigned long {
+        let fp = arg(1);
+        if (!CFILES.has(fp) || (long)sx32(arg(0)) < 0) return 0xffffffff;
+        CFILES[fp].unget = (int)(arg32(0) & 0xff);
+        CFILES[fp].eof = false;
+        return arg32(0) & 0xff;
+    });
+    api(c, "fgets", 0, fn (): unsigned long {
+        let buf = arg(0);
+        let n = (long)sx32(arg(1));
+        let fp = arg(2);
+        if (n <= 0) return 0;
+        if (!stdin_ready_for(fp, true)) return api_block();
+        let out: string = "";
+        while ((long)len(out) < n - 1) {
+            let ch = cfile_getc(fp);
+            if (ch < 0) break;
+            out += (char)ch;
+            if (ch == 10) break;
+        }
+        if (len(out) == 0) return 0;
+        write_cstr(buf, out);
+        return buf;
+    });
+    api(c, "fgetws", 0, fn (): unsigned long {
+        let buf = arg(0);
+        let n = (long)sx32(arg(1));
+        let fp = arg(2);
+        if (n <= 0) return 0;
+        if (!stdin_ready_for(fp, true)) return api_block();
+        let out: string = "";
+        while ((long)len(out) < n - 1) {
+            let ch = cfile_getc(fp);
+            if (ch < 0) break;
+            out += (char)ch;
+            if (ch == 10) break;
+        }
+        if (len(out) == 0) return 0;
+        write_wstr(buf, out);
+        return buf;
+    });
+    api(c, "gets", 0, fn (): unsigned long {
+        if (!stdin_need_line()) return api_block();
+        let nl = STDIN_BUF.index_of("\n");
+        if (nl < 0) {
+            if (len(STDIN_BUF) == 0) return 0;
+            nl = len(STDIN_BUF);
+        }
+        let line = STDIN_BUF.substring(0, nl);
+        STDIN_BUF = nl < len(STDIN_BUF) ? STDIN_BUF.substring(nl + 1, -1) : "";
+        if (line.ends_with("\r")) line = line.substring(0, len(line) - 1);
+        write_cstr(arg(0), line);
+        return arg(0);
+    });
+    api(c, "gets_s", 0, fn (): unsigned long {
+        if (!stdin_need_line()) return api_block();
+        let nl = STDIN_BUF.index_of("\n");
+        if (nl < 0) {
+            if (len(STDIN_BUF) == 0) return 0;
+            nl = len(STDIN_BUF);
+        }
+        let line = STDIN_BUF.substring(0, nl);
+        STDIN_BUF = nl < len(STDIN_BUF) ? STDIN_BUF.substring(nl + 1, -1) : "";
+        put_cstr_buf(arg(0), arg(1), line);
+        return arg(0);
+    });
+    api(c, "fopen", 0, fn (): unsigned long { return crt_fopen(full_path(arg_str(0)), arg_str(1)); });
+    api(c, "_wfopen", 0, fn (): unsigned long { return crt_fopen(full_path(arg_wstr(0)), arg_wstr(1)); });
+    api(c, "_fsopen", 0, fn (): unsigned long { return crt_fopen(full_path(arg_str(0)), arg_str(1)); });
+    api(c, "_wfsopen", 0, fn (): unsigned long { return crt_fopen(full_path(arg_wstr(0)), arg_wstr(1)); });
+    api(c, "fopen_s", 0, fn (): unsigned long {
+        let f = crt_fopen(full_path(arg_str(1)), arg_str(2));
+        wrptr(arg(0), f);
+        return f == 0 ? (unsigned long)2 : (unsigned long)0;
+    });
+    api(c, "_wfopen_s", 0, fn (): unsigned long {
+        let f = crt_fopen(full_path(arg_wstr(1)), arg_wstr(2));
+        wrptr(arg(0), f);
+        return f == 0 ? (unsigned long)2 : (unsigned long)0;
+    });
+    api(c, "freopen", 0, fn (): unsigned long { return arg(2); });
+    api(c, "freopen_s", 0, fn (): unsigned long {
+        wrptr(arg(0), arg(3));
+        return 0;
+    });
+    api(c, "fclose", 0, fn (): unsigned long { return crt_fclose(arg(0)); });
+    api(c, "_fcloseall", 0, fn (): unsigned long { return 0; });
+    api(c, "fflush", 0, fn (): unsigned long { return 0; });
+    api(c, "_fflush_nolock", 0, fn (): unsigned long { return 0; });
+    api(c, "_flushall", 0, fn (): unsigned long { return 0; });
+    api(c, "setvbuf", 0, fn (): unsigned long { return 0; });
+    api(c, "setbuf", 0, fn (): unsigned long { return 0; });
+    api(c, "feof", 0, fn (): unsigned long {
+        if (!CFILES.has(arg(0))) return 0;
+        return CFILES[arg(0)].eof ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(c, "ferror", 0, fn (): unsigned long {
+        if (!CFILES.has(arg(0))) return 0;
+        return CFILES[arg(0)].err ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(c, "clearerr", 0, fn (): unsigned long {
+        if (CFILES.has(arg(0))) {
+            CFILES[arg(0)].eof = false;
+            CFILES[arg(0)].err = false;
+        }
+        return 0;
+    });
+    for (nm in ["fseek", "_fseeki64", "_fseek_nolock", "_fseeki64_nolock"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let is64 = API_FN.index_of("i64") >= 0;
+            let fp = arg(0);
+            let off: long = 0;
+            let whence = 0;
+            if (is64 && !PE64) {
+                off = (long)(arg32(1) | (arg32(2) << 32));
+                whence = (int)arg32(3);
+            } else {
+                off = is64 ? (long)arg(1) : (long)sx32(arg(1));
+                whence = (int)arg32(2);
+            }
+            if (!CFILES.has(fp) || CFILES[fp].kind != CF_FILE) return 0xffffffff;
+            CFILES[fp].eof = false;
+            CFILES[fp].unget = -1;
+            let r = fs_seek((int)CFILES[fp].handle, off, whence);
+            return r < 0 ? (unsigned long)0xffffffff : (unsigned long)0;
+        });
+    }
+    for (nm in ["ftell", "_ftelli64", "_ftell_nolock", "_ftelli64_nolock"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let is64 = API_FN.index_of("i64") >= 0;
+            let fp = arg(0);
+            if (!CFILES.has(fp) || CFILES[fp].kind != CF_FILE) return 0xffffffff;
+            let p = fs_tell((int)CFILES[fp].handle);
+            if (CFILES[fp].unget >= 0) p -= 1;
+            if (is64) {
+                API_HI = (unsigned long)p >> 32;
+                API_SET_HI = true;
+            }
+            return (unsigned long)p;
+        });
+    }
+    api(c, "rewind", 0, fn (): unsigned long {
+        let fp = arg(0);
+        if (CFILES.has(fp) && CFILES[fp].kind == CF_FILE) {
+            fs_seek((int)CFILES[fp].handle, 0, 0);
+            CFILES[fp].eof = false;
+            CFILES[fp].unget = -1;
+        }
+        return 0;
+    });
+    api(c, "fgetpos", 0, fn (): unsigned long {
+        let fp = arg(0);
+        if (!CFILES.has(fp) || CFILES[fp].kind != CF_FILE) return 0xffffffff;
+        wr64(arg(1), (unsigned long)fs_tell((int)CFILES[fp].handle));
+        return 0;
+    });
+    api(c, "fsetpos", 0, fn (): unsigned long {
+        let fp = arg(0);
+        if (!CFILES.has(fp) || CFILES[fp].kind != CF_FILE) return 0xffffffff;
+        fs_seek((int)CFILES[fp].handle, (long)rd64(arg(1)), 0);
+        CFILES[fp].eof = false;
+        return 0;
+    });
+    api(c, "_filelength", 0, fn (): unsigned long { return 0; });
+    api(c, "tmpfile", 0, fn (): unsigned long { return crt_fopen("C:/Users/Nexa/AppData/Local/Temp/tmp" + (string)(rng_next() % 100000), "w+b"); });
+
+    // printf family
+    api(c, "printf", 0, fn (): unsigned long {
+        va_from_args(1);
+        return printf_to(iob(1), format_guest(arg_str(0), false));
+    });
+    api(c, "wprintf", 0, fn (): unsigned long {
+        va_from_args(1);
+        return printf_to(iob(1), format_guest(arg_wstr(0), true));
+    });
+    api(c, "vprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(1));
+        return printf_to(iob(1), format_guest(arg_str(0), false));
+    });
+    api(c, "vwprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(1));
+        return printf_to(iob(1), format_guest(arg_wstr(0), true));
+    });
+    api(c, "fprintf", 0, fn (): unsigned long {
+        va_from_args(2);
+        return printf_to(arg(0), format_guest(arg_str(1), false));
+    });
+    api(c, "fwprintf", 0, fn (): unsigned long {
+        va_from_args(2);
+        return printf_to(arg(0), format_guest(arg_wstr(1), true));
+    });
+    api(c, "vfprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(2));
+        return printf_to(arg(0), format_guest(arg_str(1), false));
+    });
+    api(c, "vfwprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(2));
+        return printf_to(arg(0), format_guest(arg_wstr(1), true));
+    });
+    api(c, "sprintf", 0, fn (): unsigned long {
+        va_from_args(2);
+        return sprintf_store(arg(0), 0, format_guest(arg_str(1), false), false, 0);
+    });
+    api(c, "swprintf", 0, fn (): unsigned long {
+        // MSVC legacy swprintf(buf, fstr, ...) vs ISO swprintf(buf, n, fstr, ...): guess by arg 1
+        if (arg(1) < 0x10000) {
+            va_from_args(3);
+            return sprintf_store(arg(0), arg(1), format_guest(read_wstr(arg(2), 100000), true), true, 1);
+        }
+        va_from_args(2);
+        return sprintf_store(arg(0), 0, format_guest(arg_wstr(1), true), true, 0);
+    });
+    api(c, "_swprintf", 0, fn (): unsigned long {
+        va_from_args(2);
+        return sprintf_store(arg(0), 0, format_guest(arg_wstr(1), true), true, 0);
+    });
+    api(c, "vsprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(2));
+        return sprintf_store(arg(0), 0, format_guest(arg_str(1), false), false, 0);
+    });
+    api(c, "vswprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(3));
+        return sprintf_store(arg(0), arg(1), format_guest(read_wstr(arg(2), 100000), true), true, 1);
+    });
+    for (nm in ["snprintf", "_snprintf"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let mode = API_FN == "snprintf" ? 1 : 2;
+            va_from_args(3);
+            return sprintf_store(arg(0), arg(1), format_guest(arg_str(2), false), false, mode);
+        });
+    }
+    for (nm in ["vsnprintf", "_vsnprintf"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let mode = API_FN == "vsnprintf" ? 1 : 2;
+            va_from_ptr(arg(3));
+            return sprintf_store(arg(0), arg(1), format_guest(arg_str(2), false), false, mode);
+        });
+    }
+    api(c, "_snwprintf", 0, fn (): unsigned long {
+        va_from_args(3);
+        return sprintf_store(arg(0), arg(1), format_guest(arg_wstr(2), true), true, 2);
+    });
+    api(c, "_vsnwprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(3));
+        return sprintf_store(arg(0), arg(1), format_guest(arg_wstr(2), true), true, 2);
+    });
+    api(c, "sprintf_s", 0, fn (): unsigned long {
+        va_from_args(3);
+        return sprintf_store(arg(0), arg(1), format_guest(arg_str(2), false), false, 1);
+    });
+    api(c, "vsprintf_s", 0, fn (): unsigned long {
+        va_from_ptr(arg(3));
+        return sprintf_store(arg(0), arg(1), format_guest(arg_str(2), false), false, 1);
+    });
+    api(c, "_snprintf_s", 0, fn (): unsigned long {
+        va_from_args(4);
+        let cap = arg(1);
+        if (arg(2) < cap) cap = arg(2) + 1;
+        return sprintf_store(arg(0), cap, format_guest(arg_str(3), false), false, 1);
+    });
+    api(c, "_vsnprintf_s", 0, fn (): unsigned long {
+        va_from_ptr(arg(4));
+        let cap = arg(1);
+        if (arg(2) < cap) cap = arg(2) + 1;
+        return sprintf_store(arg(0), cap, format_guest(arg_str(3), false), false, 1);
+    });
+    api(c, "swprintf_s", 0, fn (): unsigned long {
+        va_from_args(3);
+        return sprintf_store(arg(0), arg(1), format_guest(arg_wstr(2), true), true, 1);
+    });
+    api(c, "vswprintf_s", 0, fn (): unsigned long {
+        va_from_ptr(arg(3));
+        return sprintf_store(arg(0), arg(1), format_guest(arg_wstr(2), true), true, 1);
+    });
+    api(c, "_scprintf", 0, fn (): unsigned long {
+        va_from_args(1);
+        return (unsigned long)len(format_guest(arg_str(0), false));
+    });
+    api(c, "_vscprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(1));
+        return (unsigned long)len(format_guest(arg_str(0), false));
+    });
+    api(c, "_vscwprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(1));
+        return (unsigned long)wlen(format_guest(arg_wstr(0), true));
+    });
+    // ucrt entry points: (options, FILE*/buf, ..., format, locale, va_list)
+    api(c, "__stdio_common_vfprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(4));
+        return printf_to(arg(1), format_guest(arg_str(2), false));
+    });
+    api(c, "__stdio_common_vfprintf_s", 0, fn (): unsigned long {
+        va_from_ptr(arg(4));
+        return printf_to(arg(1), format_guest(arg_str(2), false));
+    });
+    api(c, "__stdio_common_vfwprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(4));
+        return printf_to(arg(1), format_guest(arg_wstr(2), (arg(0) & 4) != 0 || true));
+    });
+    api(c, "__stdio_common_vfwprintf_s", 0, fn (): unsigned long {
+        va_from_ptr(arg(4));
+        return printf_to(arg(1), format_guest(arg_wstr(2), true));
+    });
+    api(c, "__stdio_common_vsprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(5));
+        let mode = (arg(0) & 2) != 0 ? 1 : 2;
+        let text = format_guest(arg_str(3), false);
+        if (arg(1) == 0 && arg(2) == 0) return (unsigned long)len(text);
+        return sprintf_store(arg(1), arg(2), text, false, mode);
+    });
+    api(c, "__stdio_common_vsprintf_s", 0, fn (): unsigned long {
+        va_from_ptr(arg(5));
+        return sprintf_store(arg(1), arg(2), format_guest(arg_str(3), false), false, 1);
+    });
+    api(c, "__stdio_common_vsnprintf_s", 0, fn (): unsigned long {
+        va_from_ptr(arg(6));
+        let cap = arg(2);
+        if (arg(3) < cap) cap = arg(3) + 1;
+        return sprintf_store(arg(1), cap, format_guest(arg_str(4), false), false, 1);
+    });
+    api(c, "__stdio_common_vswprintf", 0, fn (): unsigned long {
+        va_from_ptr(arg(5));
+        let mode = (arg(0) & 2) != 0 ? 1 : 2;
+        let text = format_guest(arg_wstr(3), true);
+        if (arg(1) == 0 && arg(2) == 0) return (unsigned long)wlen(text);
+        return sprintf_store(arg(1), arg(2), text, true, mode);
+    });
+    api(c, "__stdio_common_vswprintf_s", 0, fn (): unsigned long {
+        va_from_ptr(arg(5));
+        return sprintf_store(arg(1), arg(2), format_guest(arg_wstr(3), true), true, 1);
+    });
+    api(c, "__stdio_common_vsnwprintf_s", 0, fn (): unsigned long {
+        va_from_ptr(arg(6));
+        let cap = arg(2);
+        if (arg(3) < cap) cap = arg(3) + 1;
+        return sprintf_store(arg(1), cap, format_guest(arg_wstr(4), true), true, 1);
+    });
+
+    // scanf family
+    api(c, "sscanf", 0, fn (): unsigned long {
+        va_from_args(2);
+        let used = 0;
+        return ret_i32((long)scan_guest(arg_str(0), arg_str(1), false, &used, true));
+    });
+    api(c, "swscanf", 0, fn (): unsigned long {
+        va_from_args(2);
+        let used = 0;
+        return ret_i32((long)scan_guest(arg_wstr(0), arg_wstr(1), true, &used, true));
+    });
+    api(c, "sscanf_s", 0, fn (): unsigned long {
+        va_from_args(2);
+        let used = 0;
+        return ret_i32((long)scan_guest(arg_str(0), arg_str(1), false, &used, true));
+    });
+    api(c, "vsscanf", 0, fn (): unsigned long {
+        va_from_ptr(arg(2));
+        let used = 0;
+        return ret_i32((long)scan_guest(arg_str(0), arg_str(1), false, &used, true));
+    });
+    api(c, "__stdio_common_vsscanf", 0, fn (): unsigned long {
+        va_from_ptr(arg(5));
+        let used = 0;
+        let s = read_cstr(arg(1), (int)(arg(2) > 100000000 ? (unsigned long)100000000 : arg(2)));
+        return ret_i32((long)scan_guest(s, arg_str(3), false, &used, true));
+    });
+    api(c, "__stdio_common_vswscanf", 0, fn (): unsigned long {
+        va_from_ptr(arg(5));
+        let used = 0;
+        let s = read_wstr(arg(1), (int)(arg(2) > 100000000 ? (unsigned long)100000000 : arg(2)));
+        return ret_i32((long)scan_guest(s, arg_wstr(3), true, &used, true));
+    });
+    for (nm in ["scanf", "scanf_s", "wscanf"]) {
+        api(c, nm, 0, fn (): unsigned long { return crt_scan_stream(iob(0), API_FN == "wscanf" ? arg_wstr(0) : arg_str(0), 1, false, API_FN == "wscanf"); });
+    }
+    for (nm in ["fscanf", "fscanf_s", "fwscanf"]) {
+        api(c, nm, 0, fn (): unsigned long { return crt_scan_stream(arg(0), API_FN == "fwscanf" ? arg_wstr(1) : arg_str(1), 2, false, API_FN == "fwscanf"); });
+    }
+    api(c, "__stdio_common_vfscanf", 0, fn (): unsigned long {
+        va_from_ptr(arg(4));
+        return crt_scan_stream(arg(1), arg_str(2), -1, true, false);
+    });
+    api(c, "__stdio_common_vfwscanf", 0, fn (): unsigned long {
+        va_from_ptr(arg(4));
+        return crt_scan_stream(arg(1), arg_wstr(2), -1, true, true);
+    });
+
+    // ---- random / time
+    api(c, "rand", 0, fn (): unsigned long {
+        CRT_RAND = (CRT_RAND * 214013 + 2531011) & 0xffffffff;
+        return (CRT_RAND >> 16) & 0x7fff;
+    });
+    api(c, "srand", 0, fn (): unsigned long {
+        CRT_RAND = arg32(0);
+        return 0;
+    });
+    api(c, "rand_s", 0, fn (): unsigned long {
+        wr32(arg(0), rng_next() & 0xffffffff);
+        return 0;
+    });
+    for (nm in ["time", "_time64", "_time32"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let is64 = API_FN != "_time32";
+            let t = (unsigned long)unix_now();
+            if (arg(0) != 0) {
+                if (is64) wr64(arg(0), t); else wr32(arg(0), t);
+            }
+            if (is64) {
+                API_HI = t >> 32;
+                API_SET_HI = true;
+            }
+            return t;
+        });
+    }
+    api(c, "_ftime64", 0, fn (): unsigned long {
+        let ms = time.unix_ms();
+        wr64(arg(0), (unsigned long)(ms / 1000));
+        wr16(arg(0) + 8, (unsigned long)(ms % 1000));
+        wr16(arg(0) + 10, 0);
+        wr16(arg(0) + 12, 0);
+        return 0;
+    });
+    api(c, "_ftime", 0, fn (): unsigned long {
+        let ms = time.unix_ms();
+        wr32(arg(0), (unsigned long)(ms / 1000));
+        wr16(arg(0) + 4, (unsigned long)(ms % 1000));
+        return 0;
+    });
+    api(c, "clock", 0, fn (): unsigned long { return (unsigned long)(long)(now_ms() - CLOCK_START); });
+    for (nm in ["localtime", "_localtime64", "_localtime32", "gmtime", "_gmtime64", "_gmtime32"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let is32 = API_FN.index_of("32") >= 0 || ((API_FN == "localtime" || API_FN == "gmtime") && !PE64);
+            let t = is32 ? (long)sx32(rd32(arg(0))) : (long)rd64(arg(0));
+            write_tm(CRT_TIMEBUF, t);
+            return CRT_TIMEBUF;
+        });
+    }
+    for (nm in ["localtime_s", "_localtime64_s", "_localtime32_s", "gmtime_s", "_gmtime64_s", "_gmtime32_s"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let is32 = API_FN.index_of("32") >= 0;
+            let t = is32 ? (long)sx32(rd32(arg(1))) : (long)rd64(arg(1));
+            write_tm(arg(0), t);
+            return 0;
+        });
+    }
+    for (nm in ["mktime", "_mktime64", "_mktime32", "_mkgmtime", "_mkgmtime64", "_mkgmtime32"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let t = read_tm_time(arg(0));
+            write_tm(arg(0), t);
+            API_HI = (unsigned long)t >> 32;
+            API_SET_HI = true;
+            return (unsigned long)t;
+        });
+    }
+    api(c, "difftime", 0, fn (): unsigned long {
+        if (PE64) return ret_double((float)((long)arg(0) - (long)arg(1)));
+        let a = (long)(arg32(0) | (arg32(1) << 32));
+        let b = (long)(arg32(2) | (arg32(3) << 32));
+        return ret_double((float)(a - b));
+    });
+    api(c, "_difftime64", 0, fn (): unsigned long {
+        if (PE64) return ret_double((float)((long)arg(0) - (long)arg(1)));
+        let a = (long)(arg32(0) | (arg32(1) << 32));
+        let b = (long)(arg32(2) | (arg32(3) << 32));
+        return ret_double((float)(a - b));
+    });
+    api(c, "strftime", 0, fn (): unsigned long {
+        let s = crt_strftime(arg_str(2), arg(3));
+        if ((unsigned long)len(s) + 1 > arg(1)) return 0;
+        write_cstr(arg(0), s);
+        return (unsigned long)len(s);
+    });
+    api(c, "wcsftime", 0, fn (): unsigned long {
+        let s = crt_strftime(arg_wstr(2), arg(3));
+        if ((unsigned long)len(s) + 1 > arg(1)) return 0;
+        write_wstr(arg(0), s);
+        return (unsigned long)len(s);
+    });
+    api(c, "_strdate", 0, fn (): unsigned long {
+        write_tm(CRT_TIMEBUF, unix_now());
+        write_cstr(arg(0), crt_strftime("%m/%d/%y", CRT_TIMEBUF));
+        return arg(0);
+    });
+    api(c, "_strtime", 0, fn (): unsigned long {
+        write_tm(CRT_TIMEBUF, unix_now());
+        write_cstr(arg(0), crt_strftime("%H:%M:%S", CRT_TIMEBUF));
+        return arg(0);
+    });
+    api(c, "asctime", 0, fn (): unsigned long {
+        write_cstr(CRT_ERRBUF, crt_strftime("%a %b %d %H:%M:%S %Y", arg(0)) + "\n");
+        return CRT_ERRBUF;
+    });
+    api(c, "ctime", 0, fn (): unsigned long {
+        write_tm(CRT_TIMEBUF, PE64 ? (long)rd64(arg(0)) : (long)sx32(rd32(arg(0))));
+        write_cstr(CRT_ERRBUF, crt_strftime("%a %b %d %H:%M:%S %Y", CRT_TIMEBUF) + "\n");
+        return CRT_ERRBUF;
+    });
+    api(c, "_tzset", 0, fn (): unsigned long { return 0; });
+    api(c, "_get_timezone", 0, fn (): unsigned long {
+        wr32(arg(0), 0);
+        return 0;
+    });
+    api(c, "_get_daylight", 0, fn (): unsigned long {
+        wr32(arg(0), 0);
+        return 0;
+    });
+
+    // ---- sort / search
+    api(c, "qsort", 0, fn (): unsigned long {
+        crt_qsort(arg(0), arg(1), arg(2), arg(3), false, 0);
+        return 0;
+    });
+    api(c, "qsort_s", 0, fn (): unsigned long {
+        crt_qsort(arg(0), arg(1), arg(2), arg(3), true, arg(4));
+        return 0;
+    });
+    api(c, "bsearch", 0, fn (): unsigned long {
+        let key = arg(0);
+        let base = arg(1);
+        let n = arg(2);
+        let size = arg(3);
+        let cmpf = arg(4);
+        let lo: long = 0;
+        let hi = (long)n - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let p = base + (unsigned long)mid * size;
+            let r = (long)sx32(call_guest2(cmpf, key, p));
+            if (r == 0) return p;
+            if (r < 0) hi = mid - 1; else lo = mid + 1;
+        }
+        return 0;
+    });
+
+    // ---- setjmp
+    for (nm in ["_setjmp", "_setjmp3", "setjmp", "_setjmpex"]) {
+        api(c, nm, 0, fn (): unsigned long { return crt_setjmp(arg(0)); });
+    }
+    api(c, "longjmp", 0, fn (): unsigned long { return crt_longjmp(arg(0), arg(1)); });
+
+    // ---- misc
+    api(c, "abs", 0, fn (): unsigned long {
+        let v = (long)sx32(arg(0));
+        return (unsigned long)(v < 0 ? 0 - v : v) & 0xffffffff;
+    });
+    api(c, "labs", 0, fn (): unsigned long {
+        let v = (long)sx32(arg(0));
+        return (unsigned long)(v < 0 ? 0 - v : v) & 0xffffffff;
+    });
+    api(c, "llabs", 0, fn (): unsigned long {
+        let v: long = PE64 ? (long)arg(0) : (long)(arg32(0) | (arg32(1) << 32));
+        let r = (unsigned long)(v < 0 ? 0 - v : v);
+        API_HI = r >> 32;
+        API_SET_HI = true;
+        return r;
+    });
+    api(c, "_abs64", 0, fn (): unsigned long {
+        let v: long = PE64 ? (long)arg(0) : (long)(arg32(0) | (arg32(1) << 32));
+        let r = (unsigned long)(v < 0 ? 0 - v : v);
+        API_HI = r >> 32;
+        API_SET_HI = true;
+        return r;
+    });
+    api(c, "div", 0, fn (): unsigned long {
+        if (PE64) {
+            let a = (long)sx32(arg(0));
+            let b = (long)sx32(arg(1));
+            if (b == 0) return 0;
+            return ((unsigned long)(a / b) & 0xffffffff) | (((unsigned long)(a % b) & 0xffffffff) << 32);
+        }
+        let a = (long)sx32(arg(0));
+        let b = (long)sx32(arg(1));
+        if (b == 0) return 0;
+        API_HI = (unsigned long)(a % b) & 0xffffffff;
+        API_SET_HI = true;
+        return (unsigned long)(a / b) & 0xffffffff;
+    });
+    api(c, "_rotl", 0, fn (): unsigned long {
+        let v = arg32(0);
+        let s = arg32(1) & 31;
+        return ((v << s) | (v >> ((32 - s) & 31))) & 0xffffffff;
+    });
+    api(c, "_rotr", 0, fn (): unsigned long {
+        let v = arg32(0);
+        let s = arg32(1) & 31;
+        return ((v >> s) | (v << ((32 - s) & 31))) & 0xffffffff;
+    });
+    api(c, "_byteswap_ulong", 0, fn (): unsigned long { return bswap(arg32(0), 4); });
+    api(c, "_byteswap_ushort", 0, fn (): unsigned long { return bswap(arg32(0) & 0xffff, 2); });
+    api(c, "localeconv", 0, fn (): unsigned long { return CRT_LCONV; });
+    api(c, "setlocale", 0, fn (): unsigned long {
+        write_cstr(CRT_ERRBUF + 200, "C");
+        return CRT_ERRBUF + 200;
+    });
+    api(c, "_wsetlocale", 0, fn (): unsigned long {
+        write_wstr(CRT_ERRBUF + 200, "C");
+        return CRT_ERRBUF + 200;
+    });
+    api(c, "_create_locale", 0, fn (): unsigned long { return heap_alloc(64, true); });
+    api(c, "_wcreate_locale", 0, fn (): unsigned long { return heap_alloc(64, true); });
+    api(c, "_free_locale", 0, fn (): unsigned long { return 0; });
+    api(c, "_get_current_locale", 0, fn (): unsigned long { return heap_alloc(64, true); });
+    api(c, "___lc_codepage_func", 0, fn (): unsigned long { return 1252; });
+    api(c, "___lc_locale_name_func", 0, fn (): unsigned long { return heap_alloc(64, true); });
+    api(c, "__lc_codepage", 0, fn (): unsigned long { return 1252; });
+    api(c, "_getmbcp", 0, fn (): unsigned long { return 0; });
+    api(c, "_setmbcp", 0, fn (): unsigned long { return 0; });
+    api(c, "mbstowcs", 0, fn (): unsigned long {
+        let s = arg_str(1);
+        if (arg(0) == 0) return (unsigned long)len(s);
+        let n = (unsigned long)len(s);
+        if (n > arg(2)) n = arg(2);
+        for (i, (int)n) wr16(arg(0) + (unsigned long)(i * 2), (unsigned long)b8(s, i));
+        if (n < arg(2)) wr16(arg(0) + n * 2, 0);
+        return n;
+    });
+    api(c, "mbstowcs_s", 0, fn (): unsigned long {
+        let s = arg_str(3);
+        let n = (unsigned long)len(s);
+        if (n > arg(4)) n = arg(4);
+        if (arg(1) != 0 && n + 1 > arg(2)) n = arg(2) - 1;
+        if (arg(1) != 0) {
+            for (i, (int)n) wr16(arg(1) + (unsigned long)(i * 2), (unsigned long)b8(s, i));
+            wr16(arg(1) + n * 2, 0);
+        }
+        if (arg(0) != 0) wrptr(arg(0), n + 1);
+        return 0;
+    });
+    api(c, "wcstombs", 0, fn (): unsigned long {
+        let n = crt_wcslen(arg(1));
+        if (arg(0) == 0) return n;
+        let m = n;
+        if (m > arg(2)) m = arg(2);
+        for (i, (int)m) {
+            let ch = rd16(arg(1) + (unsigned long)(i * 2));
+            wr8(arg(0) + (unsigned long)i, ch < 256 ? (unsigned long)ch : (unsigned long)63);
+        }
+        if (m < arg(2)) wr8(arg(0) + m, 0);
+        return m;
+    });
+    api(c, "wcstombs_s", 0, fn (): unsigned long {
+        let n = crt_wcslen(arg(3));
+        if (n > arg(4)) n = arg(4);
+        if (arg(1) != 0 && n + 1 > arg(2)) n = arg(2) - 1;
+        if (arg(1) != 0) {
+            for (i, (int)n) {
+                let ch = rd16(arg(3) + (unsigned long)(i * 2));
+                wr8(arg(1) + (unsigned long)i, ch < 256 ? (unsigned long)ch : (unsigned long)63);
+            }
+            wr8(arg(1) + n, 0);
+        }
+        if (arg(0) != 0) wrptr(arg(0), n + 1);
+        return 0;
+    });
+    api(c, "mbtowc", 0, fn (): unsigned long {
+        if (arg(1) == 0) return 0;
+        let ch = rd8(arg(1));
+        if (arg(0) != 0) wr16(arg(0), (unsigned long)ch);
+        return ch == 0 ? (unsigned long)0 : (unsigned long)1;
+    });
+    api(c, "wctomb", 0, fn (): unsigned long {
+        if (arg(0) == 0) return 0;
+        wr8(arg(0), arg32(1) & 0xff);
+        return 1;
+    });
+    api(c, "btowc", 0, fn (): unsigned long { return arg32(0) & 0xff; });
+    api(c, "wctob", 0, fn (): unsigned long { return arg32(0) < 256 ? arg32(0) : (unsigned long)0xffffffff; });
+    api(c, "mblen", 0, fn (): unsigned long {
+        if (arg(0) == 0) return 0;
+        return rd8(arg(0)) == 0 ? (unsigned long)0 : (unsigned long)1;
+    });
+    api(c, "_mbclen", 0, fn (): unsigned long { return 1; });
+    api(c, "_mbsinc", 0, fn (): unsigned long { return arg(0) + 1; });
+
+    // ---- 32-bit compiler helpers
+    api(c, "_ftol", 0, fn (): unsigned long { return crt_ftol(true); });
+    api(c, "_ftol2", 0, fn (): unsigned long { return crt_ftol(true); });
+    api(c, "_ftol2_sse", 0, fn (): unsigned long { return crt_ftol(true); });
+    api(c, "_ftoul3", 0, fn (): unsigned long { return crt_ftol(true); });
+    api(c, "_dtoul3", 0, fn (): unsigned long {
+        let x = vg(xreg(0));
+        let v = x >= 9223372036854775808.0 ? (unsigned long)(long)(x - 9223372036854775808.0) + 0x8000000000000000 : (unsigned long)(long)x;
+        API_HI = v >> 32;
+        API_SET_HI = true;
+        return v;
+    });
+    api(c, "_ultod3", 0, fn (): unsigned long {
+        let v = (R[2] << 32) | (R[1] & 0xffffffff);
+        vsg(xreg(0), (float)v);
+        return 0;
+    });
+    api(c, "_ltod3", 0, fn (): unsigned long {
+        let v = (long)((R[2] << 32) | (R[1] & 0xffffffff));
+        vsg(xreg(0), (float)v);
+        return 0;
+    });
+    api(c, "_allmul", 4, fn (): unsigned long {
+        let a = arg32(0) | (arg32(1) << 32);
+        let b = arg32(2) | (arg32(3) << 32);
+        let r = a * b;
+        API_HI = r >> 32;
+        API_SET_HI = true;
+        return r;
+    });
+    for (nm in ["_alldiv", "_aulldiv", "_allrem", "_aullrem"]) {
+        api(c, nm, 4, fn (): unsigned long {
+            let signed = API_FN == "_alldiv" || API_FN == "_allrem";
+            let rem = API_FN.index_of("rem") >= 0;
+            let a = arg32(0) | (arg32(1) << 32);
+            let b = arg32(2) | (arg32(3) << 32);
+            if (b == 0) {
+                cpu_raise(0xc0000094, rdptr(R[4]));
+                API_ACTION = ACT_JUMP;
+                return 0;
+            }
+            let r: unsigned long = 0;
+            if (signed) {
+                if (rem) r = (unsigned long)((long)a % (long)b); else r = (unsigned long)((long)a / (long)b);
+            } else {
+                if (rem) r = a % b; else r = a / b;
+            }
+            API_HI = r >> 32;
+            API_SET_HI = true;
+            return r;
+        });
+    }
+    for (nm in ["_alldvrm", "_aulldvrm"]) {
+        api(c, nm, 4, fn (): unsigned long {
+            let signed = API_FN == "_alldvrm";
+            let a = arg32(0) | (arg32(1) << 32);
+            let b = arg32(2) | (arg32(3) << 32);
+            if (b == 0) return 0;
+            let q: unsigned long = 0;
+            let r: unsigned long = 0;
+            if (signed) {
+                q = (unsigned long)((long)a / (long)b);
+                r = (unsigned long)((long)a % (long)b);
+            } else {
+                q = a / b;
+                r = a % b;
+            }
+            R[1] = r & 0xffffffff;
+            R[3] = r >> 32;
+            API_HI = q >> 32;
+            API_SET_HI = true;
+            return q;
+        });
+    }
+    for (nm in ["_allshl", "_allshr", "_aullshr"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let kind = API_FN == "_allshl" ? 0 : (API_FN == "_allshr" ? 1 : 2);
+            let v = (R[0] & 0xffffffff) | ((R[2] & 0xffffffff) << 32);
+            let s = R[1] & 0xff;
+            let r: unsigned long = 0;
+            if (s >= 64) {
+                r = kind == 1 && (long)v < 0 ? 0xffffffffffffffff : (unsigned long)0;
+            } else if (kind == 0) r = v << s;
+            else if (kind == 1) r = (unsigned long)((long)v >> s);
+            else r = v >> s;
+            API_HI = r >> 32;
+            API_SET_HI = true;
+            return r;
+        });
+    }
+    api(c, "_chkstk", 0, fn (): unsigned long { return crt_chkstk(); });
+    api(c, "__chkstk", 0, fn (): unsigned long { return crt_chkstk(); });
+    api(c, "_alloca_probe", 0, fn (): unsigned long { return crt_chkstk(); });
+    api(c, "___chkstk_ms", 0, fn (): unsigned long { return 0; });
+    api(c, "__security_check_cookie", 0, fn (): unsigned long { return 0; });
+    api(c, "__report_gsfailure", 0, fn (): unsigned long {
+        process_exit(0xc0000409, "stack buffer overrun, exit code", false);
+        return 0;
+    });
+    api(c, "_purecall", 0, fn (): unsigned long {
+        con_log("[crt] pure virtual function call");
+        process_exit(3, "exit code", false);
+        return 0;
+    });
+    api(c, "__crtUnhandledException", 0, fn (): unsigned long { return 0; });
+    api(c, "__crtTerminateProcess", 0, fn (): unsigned long {
+        process_exit(arg32(0), "exit code", false);
+        return 0;
+    });
+    api(c, "_crt_debugger_hook", 0, fn (): unsigned long { return 0; });
+    api(c, "__telemetry_main_invoke_trigger", 0, fn (): unsigned long { return 0; });
+    api(c, "__telemetry_main_return_trigger", 0, fn (): unsigned long { return 0; });
+    api(c, "__vcrt_InitializeCriticalSectionEx", 0, fn (): unsigned long { return 1; });
+    api(c, "_errno_func", 0, fn (): unsigned long { return CRT_ERRNO; });
+
+    reg_crt_math();
+}
+
+// _chkstk: eax = bytes; 32-bit: allocates on the stack (sp -= eax) keeping the return address
+fn crt_chkstk(): unsigned long {
+    if (PE64) return R[0];
+    let n = R[0] & 0xffffffff;
+    let ret = (unsigned long)rd32(R[4]);
+    let newsp = (R[4] + 4 - n) & 0xffffffff;
+    R[4] = newsp;
+    RIP = ret;
+    API_ACTION = ACT_JUMP;
+    return 0;
+}
+
+fn crt_ftol(pop_it: bool): unsigned long {
+    let x = fpu_st(0);
+    if (pop_it) fpu_pop();
+    let v = fpu_to_int(x, 8, true);
+    API_HI = v >> 32;
+    API_SET_HI = true;
+    return v;
+}
+
+// scanf on a stream: stdin needs a complete line (and more when the format wants it)
+// first_slot >= 0: varargs from that slot; else the cursor was set already.
+fn crt_scan_stream(fp: unsigned long, fstr: string, first_slot: int, preset: bool, wide: bool): unsigned long {
+    if (!preset) va_from_args(first_slot);
+    if (!CFILES.has(fp)) return 0xffffffff;
+    let f = CFILES[fp];
+    if (f.kind == CF_IN) {
+        if (!stdin_need_line()) return api_block();
+        let input = STDIN_BUF;
+        if (f.unget >= 0) {
+            let s: string = "";
+            s += (char)f.unget;
+            input = s + input;
+        }
+        let saved_mode = VA_MODE;
+        let saved_pos = VA_POS;
+        let used = 0;
+        let r = scan_guest(input, fstr, wide, &used, STDIN_EOF);
+        if (SCAN_NEED_MORE && !STDIN_EOF) {
+            VA_MODE = saved_mode;
+            VA_POS = saved_pos;
+            host_stdin_fill();
+            if (STDIN_BUF.index_of("\n") >= 0 && len(STDIN_BUF) > len(input) - (f.unget >= 0 ? 1 : 0)) {
+                return crt_scan_stream(fp, fstr, first_slot, true, wide);
+            }
+            // wait for another line
+            THREADS[CUR_THREAD].wait_started = false;
+            STDIN_WANT_MORE = len(STDIN_BUF);
+            return api_block();
+        }
+        if (f.unget >= 0) {
+            CFILES[fp].unget = -1;
+            used -= 1;
+        }
+        if (used > 0) STDIN_BUF = STDIN_BUF.substring(used, -1);
+        return ret_i32((long)r);
+    }
+    if (f.kind == CF_FILE) {
+        let h = (int)f.handle;
+        let pos = fs_tell(h);
+        let rest = fs_read(h, 1 << 20);
+        let used = 0;
+        let r = scan_guest(rest, fstr, wide, &used, true);
+        fs_seek(h, pos + (long)used, 0);
+        if (r < 0) CFILES[fp].eof = true;
+        return ret_i32((long)r);
+    }
+    return 0xffffffff;
+}
+
+let STDIN_WANT_MORE: int = -1;
+let CLOCK_START: float = 0.0;
+
+fn crt_qsort(base: unsigned long, n: unsigned long, size: unsigned long, cmpf: unsigned long, with_ctx: bool, ctx: unsigned long) {
+    if (n < 2 || size == 0) return;
+    // insertion sort on indices using a temp copy (stable, simple)
+    let tmp = heap_alloc(size, false);
+    let i: unsigned long = 1;
+    while (i < n && CPU_STOP == STOP_NONE) {
+        mem_copy(tmp, base + i * size, size);
+        let j = i;
+        // binary search for insertion point
+        let lo: unsigned long = 0;
+        let hi = i;
+        while (lo < hi) {
+            let mid = (lo + hi) / 2;
+            let r = with_ctx ? call_guest3(cmpf, ctx, tmp, base + mid * size) : call_guest2(cmpf, tmp, base + mid * size);
+            if ((long)sx32(r) < 0) hi = mid; else lo = mid + 1;
+        }
+        j = lo;
+        if (j < i) {
+            mem_copy(base + (j + 1) * size, base + j * size, (i - j) * size);
+            mem_copy(base + j * size, tmp, size);
+        }
+        i += 1;
+    }
+    heap_free(tmp);
+}
+
+fn reg_crt_math() {
+    let c = "crt";
+    let names1: []string = ["sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "log", "log10", "log2", "sqrt", "fabs", "floor", "ceil", "round", "trunc", "cbrt", "exp2", "expm1", "log1p", "asinh", "acosh", "atanh", "rint", "nearbyint", "erf", "erfc", "tgamma", "lgamma", "logb"];
+    for (nm in names1) {
+        api_p(c, nm, 0, 0, fn (): unsigned long { return ret_double(math1(API_FN, argf(0))); });
+        api_p(c, nm + "f", 0, 1, fn (): unsigned long { return ret_float(math1(API_FN.substring(0, len(API_FN) - 1), argf32(0))); });
+    }
+    let names2: []string = ["pow", "atan2", "fmod", "hypot", "_hypot", "fmin", "fmax", "copysign", "_copysign", "remainder", "fdim", "nextafter", "_nextafter"];
+    for (nm in names2) {
+        api(c, nm, 0, fn (): unsigned long { return ret_double(math2(API_FN, argf(0), argf(dslot(1)))); });
+        api(c, nm + "f", 0, fn (): unsigned long { return ret_float(math2(API_FN.substring(0, len(API_FN) - 1), argf32(0), argf32(1))); });
+    }
+    api(c, "ldexp", 0, fn (): unsigned long { return ret_double(ldexp(argf(0), (int)arg32(dslot(1)))); });
+    api(c, "ldexpf", 0, fn (): unsigned long { return ret_float(ldexp(argf32(0), (int)arg32(1))); });
+    api(c, "frexp", 0, fn (): unsigned long {
+        let e: int = 0;
+        let r: float = frexp(argf(0), &e);
+        wr32(arg(dslot(1)), (unsigned long)e);
+        return ret_double(r);
+    });
+    api(c, "modf", 0, fn (): unsigned long {
+        let x = argf(0);
+        let ip: float = trunc(x);
+        wr64(arg(dslot(1)), bits(ip));
+        return ret_double(x - ip);
+    });
+    api(c, "modff", 0, fn (): unsigned long {
+        let x = argf32(0);
+        let ip: float = trunc(x);
+        wr32(arg(1), (unsigned long)bits((float32)ip));
+        return ret_float(x - ip);
+    });
+    for (nm in ["lround", "lrint", "llround", "llrint"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let ll = API_FN.starts_with("ll");
+            let rnd = API_FN.index_of("round") >= 0;
+            let x = argf(0);
+            let r: float = rnd ? round(x) : nearbyint(x);
+            let v = (unsigned long)(long)r;
+            if (ll) {
+                API_HI = v >> 32;
+                API_SET_HI = true;
+            }
+            return ll ? v : v & 0xffffffff;
+        });
+        api(c, nm + "f", 0, fn (): unsigned long {
+            let ll = API_FN.starts_with("ll");
+            let rnd = API_FN.index_of("round") >= 0;
+            let x = argf32(0);
+            let r: float = rnd ? round(x) : nearbyint(x);
+            let v = (unsigned long)(long)r;
+            return ll ? v : v & 0xffffffff;
+        });
+    }
+    api(c, "_isnan", 0, fn (): unsigned long { return isnan(argf(0)) ? (unsigned long)1 : (unsigned long)0; });
+    api(c, "_finite", 0, fn (): unsigned long { return isfinite(argf(0)) ? (unsigned long)1 : (unsigned long)0; });
+    api(c, "_fdclass", 0, fn (): unsigned long { return 0; });
+    api(c, "_dclass", 0, fn (): unsigned long {
+        let x = argf(0);
+        if (isnan(x)) return 2;
+        if (isinf(x)) return 1;
+        if (x == 0.0) return 0;
+        return 0xffffffff;
+    });
+    api(c, "_dsign", 0, fn (): unsigned long { return signbit(argf(0)) != 0 ? (unsigned long)0x8000 : (unsigned long)0; });
+    api(c, "_dtest", 0, fn (): unsigned long {
+        let x = from_bits64(rd64(arg(0)));
+        if (isnan(x)) return 2;
+        if (isinf(x)) return 1;
+        if (x == 0.0) return 0;
+        return 0xffffffff;
+    });
+    api(c, "_fdtest", 0, fn (): unsigned long {
+        let x = (float)from_bits32(rd32(arg(0)));
+        if (isnan(x)) return 2;
+        if (isinf(x)) return 1;
+        if (x == 0.0) return 0;
+        return 0xffffffff;
+    });
+    api(c, "_dpcomp", 0, fn (): unsigned long {
+        let a = argf(0);
+        let b = argf(dslot(1));
+        if (isnan(a) || isnan(b)) return 0;
+        if (a < b) return 1;
+        if (a == b) return 2;
+        return 4;
+    });
+    // x87 intrinsic forms: operands on the FPU stack
+    for (nm in ["_CIsin", "_CIcos", "_CItan", "_CIasin", "_CIacos", "_CIatan", "_CIsinh", "_CIcosh", "_CItanh", "_CIexp", "_CIlog", "_CIlog10", "_CIsqrt"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let x = fpu_pop();
+            fpu_push(math1(API_FN.substring(3, -1), x));
+            return 0;
+        });
+    }
+    for (nm in ["_CIpow", "_CIatan2", "_CIfmod"]) {
+        api(c, nm, 0, fn (): unsigned long {
+            let y = fpu_pop();
+            let x = fpu_pop();
+            fpu_push(math2(API_FN.substring(3, -1), x, y));
+            return 0;
+        });
+    }
+    api(c, "_set_SSE2_enable", 0, fn (): unsigned long { return 1; });
+    api(c, "_get_output_format", 0, fn (): unsigned long { return 0; });
+    api(c, "_set_output_format", 0, fn (): unsigned long { return 0; });
+}
+
+fn math1(name: string, x: float): float {
+    switch (name) {
+        case "sin": return sin(x);
+        case "cos": return cos(x);
+        case "tan": return tan(x);
+        case "asin": return asin(x);
+        case "acos": return acos(x);
+        case "atan": return atan(x);
+        case "sinh": return sinh(x);
+        case "cosh": return cosh(x);
+        case "tanh": return tanh(x);
+        case "exp": return exp(x);
+        case "log": return log(x);
+        case "log10": return log10(x);
+        case "log2": return log2(x);
+        case "sqrt": return sqrt(x);
+        case "fabs": return fabs(x);
+        case "floor": return floor(x);
+        case "ceil": return ceil(x);
+        case "round": return round(x);
+        case "trunc": return trunc(x);
+        case "cbrt": return cbrt(x);
+        case "exp2": return exp2(x);
+        case "expm1": return expm1(x);
+        case "log1p": return log1p(x);
+        case "asinh": return asinh(x);
+        case "acosh": return acosh(x);
+        case "atanh": return atanh(x);
+        case "rint": return nearbyint(x);
+        case "nearbyint": return nearbyint(x);
+        case "erf": return erf(x);
+        case "erfc": return erfc(x);
+        case "tgamma": return tgamma(x);
+        case "lgamma": return lgamma(x);
+        case "logb": return logb(x);
+        default: return x;
+    }
+    return x;
+}
+
+fn math2(name: string, x: float, y: float): float {
+    switch (name) {
+        case "pow": return pow(x, y);
+        case "atan2": return atan2(x, y);
+        case "fmod": return fmod(x, y);
+        case "hypot": return hypot(x, y);
+        case "_hypot": return hypot(x, y);
+        case "fmin": return fmin(x, y);
+        case "fmax": return fmax(x, y);
+        case "copysign": return copysign(x, y);
+        case "_copysign": return copysign(x, y);
+        case "remainder": return remainder(x, y);
+        case "fdim": return fdim(x, y);
+        case "nextafter": return nextafter(x, y);
+        case "_nextafter": return nextafter(x, y);
+        default: return x;
+    }
+    return x;
+}

@@ -1,0 +1,284 @@
+// Shared decoder for hot loops. The Windows compiler is jitwin.nxa;
+// the browser compiler lives in webui.nxa.
+#include <std/inline>
+
+inline_cpp! {
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+struct Dec {
+    const uint8_t* mem;
+    uint64_t base;
+    uint64_t size;
+    uint64_t ip;
+    int is64;
+    int rex;
+    bool ok;
+    uint8_t fetch() {
+        if (!ok || ip < base || ip - base >= size) { ok = false; return 0; }
+        return mem[ip++ - base];
+    }
+    bool imm32(int32_t& o) {
+        uint8_t b0 = fetch(), b1 = fetch(), b2 = fetch(), b3 = fetch();
+        if (!ok) return false;
+        o = (int32_t)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+        return true;
+    }
+};
+
+struct EA {
+    int base;
+    int index;
+    int scale;
+    int32_t disp;
+    int rip;
+    uint64_t abs;
+};
+
+struct Ins {
+    int kind;
+    int alu;
+    int sz;
+    int cc;
+    int rd;
+    int rs;
+    int memdst;
+    int memsrc;
+    int imm;
+    EA ea;
+    uint64_t val;
+    uint64_t ip;
+    uint64_t next;
+    uint64_t target;
+};
+
+enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP };
+
+static bool read_ea(Dec& d, EA& ea, int& regf, int& rmreg, int& ismem) {
+    uint8_t modrm = d.fetch();
+    if (!d.ok) return false;
+    int mod = modrm >> 6;
+    regf = ((modrm >> 3) & 7) | ((d.rex & 4) ? 8 : 0);
+    int rm = (modrm & 7) | ((d.rex & 1) ? 8 : 0);
+    ea.base = -1; ea.index = -1; ea.scale = 1; ea.disp = 0; ea.rip = 0; ea.abs = 0;
+    if (mod == 3) { ismem = 0; rmreg = rm; return true; }
+    ismem = 1; rmreg = -1;
+    int need_disp = mod;
+    int sib = ((rm & 7) == 4);
+    if (sib) {
+        uint8_t s = d.fetch();
+        if (!d.ok) return false;
+        ea.scale = 1 << (s >> 6);
+        int index = ((s >> 3) & 7) | ((d.rex & 2) ? 8 : 0);
+        int base = (s & 7) | ((d.rex & 1) ? 8 : 0);
+        if (index != 4) ea.index = index;
+        if (mod == 0 && (base & 7) == 5) need_disp = 2;
+        else ea.base = base;
+    } else if (mod == 0 && (rm & 7) == 5) {
+        int32_t disp;
+        if (!d.imm32(disp)) return false;
+        if (d.is64) { ea.rip = 1; ea.abs = d.ip + (int64_t)disp; }
+        else { ea.abs = (uint32_t)disp; ea.rip = 2; }
+        return true;
+    } else ea.base = rm;
+    if (need_disp == 1) {
+        uint8_t b = d.fetch();
+        if (!d.ok) return false;
+        ea.disp = (int8_t)b;
+    } else if (need_disp == 2) {
+        int32_t disp;
+        if (!d.imm32(disp)) return false;
+        ea.disp = disp;
+    }
+    return d.ok;
+}
+
+static bool decode_one(Dec d0, Ins& ins) {
+    Dec d = d0;
+    d.rex = 0;
+    d.ok = true;
+    uint8_t op = 0;
+    for (;;) {
+        op = d.fetch();
+        if (!d.ok) return false;
+        if (op == 0x2e || op == 0x3e || op == 0x26 || op == 0x36) continue;
+        if (op == 0x66 || op == 0x67 || op == 0xf0 || op == 0xf2 || op == 0xf3 || op == 0x64 || op == 0x65) return false;
+        if (d.is64 && op >= 0x40 && op <= 0x4f) { d.rex = op; continue; }
+        break;
+    }
+    int sz = (d.rex & 8) ? 8 : 4;
+    ins = Ins{};
+    ins.ip = d0.ip;
+    ins.sz = sz;
+    ins.rd = -1; ins.rs = -1;
+    auto finish = [&]() { ins.next = d.ip; return d.ok; };
+    if (op == 0x90 && d.rex == 0) { ins.kind = K_NOP; return finish(); }
+    if (!d.is64 && op >= 0x40 && op <= 0x4f) {
+        ins.kind = (op >= 0x48) ? K_DEC : K_INC;
+        ins.rd = op & 7;
+        ins.sz = 4;
+        return finish();
+    }
+    if (op >= 0x50 && op <= 0x57) { ins.kind = K_PUSH; ins.rd = (op & 7) | ((d.rex & 1) ? 8 : 0); ins.sz = d.is64 ? 8 : 4; return finish(); }
+    if (op >= 0x58 && op <= 0x5f) { ins.kind = K_POP; ins.rd = (op & 7) | ((d.rex & 1) ? 8 : 0); ins.sz = d.is64 ? 8 : 4; return finish(); }
+    if (op >= 0xb8 && op <= 0xbf) {
+        ins.kind = K_MOVI; ins.rd = (op & 7) | ((d.rex & 1) ? 8 : 0);
+        if (sz == 8) {
+            uint64_t v = 0;
+            for (int i = 0; i < 8; i++) v |= (uint64_t)d.fetch() << (8 * i);
+            ins.val = v;
+        } else {
+            int32_t v;
+            if (!d.imm32(v)) return false;
+            ins.val = (uint32_t)v;
+            ins.sz = 4;
+        }
+        return finish();
+    }
+    if (op == 0xe9 || op == 0xeb) {
+        int32_t rel = 0;
+        if (op == 0xeb) { uint8_t b = d.fetch(); rel = (int8_t)b; }
+        else if (!d.imm32(rel)) return false;
+        if (!d.ok) return false;
+        ins.kind = K_JMP;
+        ins.target = d.ip + rel;
+        return finish();
+    }
+    if (op >= 0x70 && op <= 0x7f) {
+        uint8_t b = d.fetch();
+        if (!d.ok) return false;
+        ins.kind = K_JCC; ins.cc = op & 0xf; ins.target = d.ip + (int8_t)b;
+        return finish();
+    }
+    if (op == 0x0f) {
+        uint8_t s = d.fetch();
+        if (!d.ok) return false;
+        if (s >= 0x80 && s <= 0x8f) {
+            int32_t rel;
+            if (!d.imm32(rel)) return false;
+            ins.kind = K_JCC; ins.cc = s & 0xf; ins.target = d.ip + rel;
+            return finish();
+        }
+        return false;
+    }
+    int alu = -1;
+    if (op == 0x01 || op == 0x03) alu = 0;
+    else if (op == 0x09 || op == 0x0b) alu = 1;
+    else if (op == 0x21 || op == 0x23) alu = 4;
+    else if (op == 0x29 || op == 0x2b) alu = 5;
+    else if (op == 0x31 || op == 0x33) alu = 6;
+    else if (op == 0x39 || op == 0x3b) alu = 7;
+    if (alu >= 0) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        ins.kind = K_ALU; ins.alu = alu; ins.ea = ea;
+        int to_rm = (op & 2) == 0;
+        if (to_rm) {
+            ins.rs = regf;
+            if (ismem) { ins.memdst = 1; }
+            else ins.rd = rmreg;
+        } else {
+            ins.rd = regf;
+            if (ismem) { ins.memsrc = 1; }
+            else ins.rs = rmreg;
+        }
+        return finish();
+    }
+    if (op == 0x85 || op == 0x89 || op == 0x8b || op == 0x8d) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        if (op == 0x8d) {
+            if (!ismem) return false;
+            ins.kind = K_LEA; ins.rd = regf; ins.ea = ea;
+            return finish();
+        }
+        if (op == 0x85) {
+            ins.kind = K_TEST; ins.ea = ea; ins.rs = regf;
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            return finish();
+        }
+        ins.kind = K_ALU; ins.alu = 8;
+        ins.ea = ea;
+        if (op == 0x89) {
+            ins.rs = regf;
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+        } else {
+            ins.rd = regf;
+            if (ismem) ins.memsrc = 1; else ins.rs = rmreg;
+        }
+        return finish();
+    }
+    if (op == 0x81 || op == 0x83 || op == 0xc7) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        if (op != 0xc7 && (regf == 2 || regf == 3)) return false;
+        int32_t imm = 0;
+        if (op == 0x83) { uint8_t b = d.fetch(); if (!d.ok) return false; imm = (int8_t)b; }
+        else if (!d.imm32(imm)) return false;
+        if (op == 0xc7) {
+            ins.kind = K_MOVI; ins.ea = ea;
+            if (sz == 8) ins.val = (uint64_t)(int64_t)imm;
+            else { ins.val = (uint32_t)imm; ins.sz = 4; }
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            return finish();
+        }
+        ins.kind = K_ALU; ins.alu = regf; ins.imm = 1; ins.val = (uint64_t)(int64_t)imm; ins.ea = ea;
+        if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+        return finish();
+    }
+    if (op == 0x05 || op == 0x0d || op == 0x25 || op == 0x2d || op == 0x35 || op == 0x3d) {
+        int map[6] = { 0, 1, 4, 5, 6, 7 };
+        int which = (op == 0x05) ? 0 : (op == 0x0d) ? 1 : (op == 0x25) ? 2 : (op == 0x2d) ? 3 : (op == 0x35) ? 4 : 5;
+        int32_t imm;
+        if (!d.imm32(imm)) return false;
+        ins.kind = K_ALU; ins.alu = map[which]; ins.imm = 1; ins.rd = 0;
+        ins.val = (uint64_t)(int64_t)imm;
+        return finish();
+    }
+    if (op == 0xff) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        if (regf > 1) return false;
+        ins.kind = regf == 0 ? K_INC : K_DEC;
+        ins.ea = ea;
+        if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+        return finish();
+    }
+    if (op == 0xc1 || op == 0xd1 || op == 0xd3) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        if (ismem || (regf != 4 && regf != 5 && regf != 7)) return false;
+        ins.kind = K_SHIFT; ins.alu = regf; ins.rd = rmreg;
+        if (op == 0xd1) ins.val = 1;
+        else if (op == 0xd3) ins.val = 0x100;
+        else { uint8_t b = d.fetch(); if (!d.ok) return false; ins.val = b & (sz == 8 ? 63 : 31); }
+        return finish();
+    }
+    return false;
+}
+
+extern "C" int nx_jit_exec(uint64_t* R, uint64_t* io, uint8_t* mem, uint64_t mem_base, uint64_t mem_size, int is64);
+extern "C" void nx_jit_reset();
+}
+
+let JIT_IO: unsigned long[4];
+
+fn jit_reset() {
+    nx_jit_reset();
+}
+
+fn jit_exec(limit: long): int {
+    if (RIP == 0 || MEM == null) return 0;
+    if (!X64) return 0;
+    JIT_IO[0] = RIP;
+    JIT_IO[1] = (unsigned long)FL;
+    JIT_IO[2] = (unsigned long)STEPS;
+    JIT_IO[3] = (unsigned long)limit;
+    let n = nx_jit_exec(&R[0], &JIT_IO[0], MEM, MEM_BASE, MEM_SIZE, X64 ? 1 : 0);
+    if (n == 0) return 0;
+    RIP = JIT_IO[0] & AMASK;
+    FL = (unsigned int)JIT_IO[1];
+    STEPS = (long)JIT_IO[2];
+    return 1;
+}

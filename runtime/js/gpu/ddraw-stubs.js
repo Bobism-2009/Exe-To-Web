@@ -1,5 +1,5 @@
 /**
- * Software DirectDraw stubs for PopCap / SexyApp (Plants vs. Zombies).
+ * Software DirectDraw stubs.
  * COM methods are stdcall with `this` as the first stack arg (not thiscall).
  */
 
@@ -45,7 +45,7 @@ const IID_IDirectDraw7 = [
   0xc0, 0x65, 0xe6, 0x15, 0x9c, 0x3b, 0xd2, 0x11, 0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b,
 ];
 const DD_IIDS = [IID_IUnknown, IID_IDirectDraw, IID_IDirectDraw2, IID_IDirectDraw4, IID_IDirectDraw7];
-// IID_IDirect3D7 — PopCap QIs this off DD7; we return a stub that refuses devices (2D fallback).
+// IID_IDirect3D7 — apps QI this off DD7; we return a stub that refuses devices (2D fallback).
 const IID_IDirect3D7 = [
   0x77, 0x9e, 0x04, 0xf5, 0x61, 0x48, 0xd2, 0x11, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8,
 ];
@@ -199,7 +199,7 @@ export function createDDrawStubs(runner, ctx) {
     }
 
     // IDirect3D7 — create dummy light/material/viewport objects; CreateDevice fails
-    // so SexyApp continues on the software DirectDraw path.
+    // so apps fall back to the software DirectDraw path.
     const d3dMethods = new Array(20).fill(d3dFail);
     d3dMethods[0] = d3dQueryInterface;
     d3dMethods[1] = d3dAddRef;
@@ -237,7 +237,7 @@ export function createDDrawStubs(runner, ctx) {
             : kind === "dummy"
               ? vtableDummy
               : vtableDD;
-    // Real IDirectDrawSurface is larger than a vtable ptr; PopCap also writes
+    // Real IDirectDrawSurface is larger than a vtable ptr; apps may also write
     // cached desc/lock state past the first 64 bytes. Undersized COM objects
     // corrupted adjacent pixel buffers → permanent black Blts. Keep a 4KiB
     // pad so lock-desc writes cannot clobber the next heap block.
@@ -372,7 +372,7 @@ export function createDDrawStubs(runner, ctx) {
     const iid = Number(arg(cpu, 1));
     const out = Number(arg(cpu, 2));
     if (!self || !out) return comRet(2, DDERR_INVALIDPARAMS);
-    // Return the DD object for IDirect3D7 as well. SexyApp still runs its 2D
+    // Return the DD object for IDirect3D7 as well. Apps still run their 2D
     // DirectDraw path when CreateDevice isn't available; a separate D3D object
     // desyncs wrapper fields (+0x14/+0x18) and null-calls.
     if (guidEqual(cpu, iid, IID_IDirect3D7) || DD_IIDS.some((g) => guidEqual(cpu, iid, g))) {
@@ -444,7 +444,7 @@ export function createDDrawStubs(runner, ctx) {
 
   function ddCreateClipper(cpu) {
     // CreateClipper(this, flags, out, outer).
-    // PopCap also hits this slot as a QI-like call for IID_IDirect3DLight:
+    // Some apps also hit this slot as a QI-like call for IID_IDirect3DLight:
     //   (this, iid, outStorage, &wrapperField)
     // and later uses `outStorage` ITSELF as the COM this-pointer (not *outStorage).
     // So for GUID-ish calls we materialize the object in-place at outStorage.
@@ -783,11 +783,6 @@ export function createDDrawStubs(runner, ctx) {
             `pix=0x${(self.pixels >>> 0).toString(16)} mem=${runner.memory?.length}\n`
         );
       }
-      // If PopCap locked & wrote nothing (broken ImageLib→surface path), fill
-      // from the host-decoded GIF that matches this surface size when available.
-      if (nz === 0 && self.pixels && typeof runner.fillSurfaceFromHostGif === "function") {
-        runner.fillSurfaceFromHostGif(self);
-      }
       if (self.isPrimary || (primarySurf && self === primarySurf.back)) presentPrimary(self);
     }
     return comRet(1, DD_OK);
@@ -835,7 +830,7 @@ export function createDDrawStubs(runner, ctx) {
     return comRet(2, DD_OK);
   }
 
-  // ---- IDirect3D7 (refuse — force SexyApp 2D DD path) ----
+  // ---- IDirect3D7 (refuse — force the 2D DirectDraw path) ----
   function d3dQueryInterface(cpu) {
     const self = getThis(cpu);
     const iid = Number(arg(cpu, 1));
@@ -866,7 +861,7 @@ export function createDDrawStubs(runner, ctx) {
     return comRet(2, DD_OK);
   }
   function d3dCreateLight(cpu) {
-    // CreateLight(this, out, outer). PopCap sometimes passes (this, iid, out, extra);
+    // CreateLight(this, out, outer). Some callers pass (this, iid, out, extra);
     // detect GUID-ish arg1 (points at image GUIDs) and use arg2 as out.
     let out = Number(arg(cpu, 1));
     const a1 = out >>> 0;

@@ -1,0 +1,216 @@
+// Raw DEFLATE decoder (RFC 1951), in the style of zlib's puff.
+
+let inf_src: string = "";
+let inf_pos: int = 0;
+let inf_bitbuf: unsigned int = 0;
+let inf_bitcnt: int = 0;
+let inf_err: int = 0;
+let inf_out: string = "";
+
+// Huffman tables: counts[0..15] and symbols, stored flat.
+let inf_lcount: int[16];
+let inf_lsym: int[288];
+let inf_dcount: int[16];
+let inf_dsym: int[30];
+
+let INF_LBASE: []int = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+let INF_LEXT: []int = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+let INF_DBASE: []int = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+let INF_DEXT: []int = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+let INF_ORDER: []int = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+fn inf_bits(need: int): int {
+    let val: unsigned int = inf_bitbuf;
+    while (inf_bitcnt < need) {
+        if (inf_pos >= len(inf_src)) {
+            inf_err = 1;
+            return 0;
+        }
+        val = val | ((unsigned int)(unsigned char)inf_src[inf_pos] << inf_bitcnt);
+        inf_pos += 1;
+        inf_bitcnt += 8;
+    }
+    inf_bitbuf = val >> need;
+    inf_bitcnt -= need;
+    return (int)(val & (((unsigned int)1 << need) - 1));
+}
+
+// Decode one symbol using canonical code counts/symbols.
+fn inf_decode(lit: bool): int {
+    let code = 0;
+    let first = 0;
+    let index = 0;
+    let l = 1;
+    while (l < 16) {
+        code = code | inf_bits(1);
+        if (inf_err != 0) return -1;
+        let count = lit ? inf_lcount[l] : inf_dcount[l];
+        if (code - count < first) {
+            return lit ? inf_lsym[index + (code - first)] : inf_dsym[index + (code - first)];
+        }
+        index += count;
+        first += count;
+        first = first << 1;
+        code = code << 1;
+        l += 1;
+    }
+    inf_err = 2;
+    return -1;
+}
+
+// Build a table from code lengths. Returns 0 when complete or incomplete-but-usable.
+fn inf_build(lit: bool, lengths: *int, n: int): int {
+    let offs: int[16];
+    let l = 0;
+    while (l < 16) {
+        if (lit) inf_lcount[l] = 0; else inf_dcount[l] = 0;
+        l += 1;
+    }
+    let s = 0;
+    while (s < n) {
+        if (lit) inf_lcount[lengths[s]] += 1; else inf_dcount[lengths[s]] += 1;
+        s += 1;
+    }
+    offs[1] = 0;
+    l = 1;
+    while (l < 15) {
+        offs[l + 1] = offs[l] + (lit ? inf_lcount[l] : inf_dcount[l]);
+        l += 1;
+    }
+    s = 0;
+    while (s < n) {
+        if (lengths[s] != 0) {
+            if (lit) inf_lsym[offs[lengths[s]]] = s; else inf_dsym[offs[lengths[s]]] = s;
+            offs[lengths[s]] += 1;
+        }
+        s += 1;
+    }
+    return 0;
+}
+
+fn inf_codes(): int {
+    while (true) {
+        let sym = inf_decode(true);
+        if (sym < 0) return -1;
+        if (sym < 256) {
+            inf_out += (char)sym;
+        } else if (sym == 256) {
+            return 0;
+        } else {
+            sym -= 257;
+            if (sym >= 29) return -1;
+            let length = INF_LBASE[sym] + inf_bits(INF_LEXT[sym]);
+            let ds = inf_decode(false);
+            if (ds < 0 || ds >= 30) return -1;
+            let dist = INF_DBASE[ds] + inf_bits(INF_DEXT[ds]);
+            if (inf_err != 0) return -1;
+            let start = len(inf_out) - dist;
+            if (start < 0) return -1;
+            let k = 0;
+            while (k < length) {
+                inf_out += inf_out[start + k];
+                k += 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn inf_fixed(): int {
+    let lengths: int[320];
+    let s = 0;
+    while (s < 144) { lengths[s] = 8; s += 1; }
+    while (s < 256) { lengths[s] = 9; s += 1; }
+    while (s < 280) { lengths[s] = 7; s += 1; }
+    while (s < 288) { lengths[s] = 8; s += 1; }
+    inf_build(true, &lengths[0], 288);
+    s = 0;
+    while (s < 30) { lengths[s] = 5; s += 1; }
+    inf_build(false, &lengths[0], 30);
+    return inf_codes();
+}
+
+fn inf_dynamic(): int {
+    let lengths: int[320];
+    let nlen = inf_bits(5) + 257;
+    let ndist = inf_bits(5) + 1;
+    let ncode = inf_bits(4) + 4;
+    if (inf_err != 0 || nlen > 286 || ndist > 30) return -1;
+    let i = 0;
+    while (i < 19) { lengths[i] = 0; i += 1; }
+    i = 0;
+    while (i < ncode) {
+        lengths[INF_ORDER[i]] = inf_bits(3);
+        i += 1;
+    }
+    inf_build(true, &lengths[0], 19);
+    i = 0;
+    while (i < nlen + ndist) {
+        let sym = inf_decode(true);
+        if (sym < 0) return -1;
+        if (sym < 16) {
+            lengths[i] = sym;
+            i += 1;
+        } else {
+            let rep = 0;
+            let val = 0;
+            if (sym == 16) {
+                if (i == 0) return -1;
+                val = lengths[i - 1];
+                rep = 3 + inf_bits(2);
+            } else if (sym == 17) {
+                rep = 3 + inf_bits(3);
+            } else {
+                rep = 11 + inf_bits(7);
+            }
+            if (i + rep > nlen + ndist) return -1;
+            while (rep > 0) {
+                lengths[i] = val;
+                i += 1;
+                rep -= 1;
+            }
+        }
+    }
+    inf_build(true, &lengths[0], nlen);
+    inf_build(false, &lengths[nlen], ndist);
+    return inf_codes();
+}
+
+// Inflate raw deflate data. ok is set to false on corrupt input.
+fn inflate_raw(data: string, ok: *bool): string {
+    inf_src = data;
+    inf_pos = 0;
+    inf_bitbuf = 0;
+    inf_bitcnt = 0;
+    inf_err = 0;
+    inf_out = "";
+    let last = 0;
+    while (last == 0) {
+        last = inf_bits(1);
+        let kind = inf_bits(2);
+        if (inf_err != 0) break;
+        let r = 0;
+        if (kind == 0) {
+            inf_bitbuf = 0;
+            inf_bitcnt = 0;
+            if (inf_pos + 4 > len(inf_src)) { inf_err = 3; break; }
+            let n = (int)b16(inf_src, inf_pos);
+            inf_pos += 4;
+            if (inf_pos + n > len(inf_src)) { inf_err = 3; break; }
+            inf_out += inf_src.substring(inf_pos, n);
+            inf_pos += n;
+        } else if (kind == 1) {
+            r = inf_fixed();
+        } else if (kind == 2) {
+            r = inf_dynamic();
+        } else {
+            r = -1;
+        }
+        if (r != 0) { inf_err = 4; break; }
+    }
+    *ok = inf_err == 0;
+    inf_src = "";
+    let out: string = inf_out;
+    inf_out = "";
+    return out;
+}

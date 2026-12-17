@@ -12,7 +12,7 @@ All multi-byte integers are **little-endian**.
 |--------|------|-------|
 | 0 | 4 | Magic `NXW\x01` |
 | 4 | 2 | Version (1) |
-| 6 | 2 | Flags (bit 0 = 64-bit PE, bit 1 = DLL) |
+| 6 | 2 | Flags (bit 0 = 64-bit PE, bit 1 = DLL, bit 2 = payload is raw deflate) |
 | 8 | 2 | Machine (PE IMAGE_FILE_MACHINE_*) |
 | 10 | 2 | Subsystem (PE IMAGE_SUBSYSTEM_*) |
 | 12 | 4 | Entry point RVA |
@@ -27,7 +27,10 @@ All multi-byte integers are **little-endian**.
 | 48 | 4 | Payload CRC32 |
 | 52 | ... | UTF-8 manifest JSON |
 | ... | ... | Section directory |
-| ... | ... | Raw section data |
+| ... | ... | Raw section data (raw deflate of this region when flags bit 2 is set) |
+
+Section file offsets still refer to the uncompressed file. Loaders inflate the payload,
+clear bit 2, then read sections as usual. The CRC32 is of the uncompressed payload.
 
 ### Section Directory Entry (32 bytes each)
 

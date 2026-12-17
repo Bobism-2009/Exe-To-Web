@@ -1,0 +1,1557 @@
+// DirectX-era libraries in software: DirectDraw (surfaces, blits, flips,
+// palettes, clippers), DirectSound (buffers keep time; static buffers play
+// through the host's mixer) and BASS (WAV samples and streams play).
+// Direct3D 9 is in w32d3d9.nxa.
+
+struct DxObj {
+    kind: int;
+    ref: int;
+    w: int;
+    h: int;
+    bpp: int;
+    pitch: int;
+    pixels: unsigned long;
+    // D3D9: backbuffer or texture pixels as 0xAARRGGBB, top-down.
+    // unsigned so a texel with alpha 255 keeps its bits.
+    px: []unsigned int;
+    fvf: unsigned long;
+    tex: unsigned long;
+    // D3D9 device: row-major world, view, and projection. Buffers use bytes/pixels.
+    mworld: []float;
+    mview: []float;
+    mproj: []float;
+    stream: unsigned long;
+    stream_off: int;
+    stream_stride: int;
+    indices: unsigned long;
+    vp_x: int;
+    vp_y: int;
+    vp_w: int;
+    vp_h: int;
+    cull: int;
+    // D3D9 depth, blend, fog, scissor, and lighting. zbuf matches px.
+    zbuf: []float;
+    zenable: int;
+    zwrite: int;
+    zfunc: int;
+    blend: int;
+    srcblend: int;
+    dstblend: int;
+    alphatest: int;
+    alphafunc: int;
+    alpharef: int;
+    lighting: int;
+    ambient: unsigned int;
+    fog: int;
+    fogcolor: unsigned int;
+    fogstart: float;
+    fogend: float;
+    scissor: int;
+    sc_x: int;
+    sc_y: int;
+    sc_r: int;
+    sc_b: int;
+    addr_u: int;
+    addr_v: int;
+    colorop: int;
+    carg1: int;
+    carg2: int;
+    aop: int;
+    aarg1: int;
+    aarg2: int;
+    tfactor: unsigned int;
+    zsurf: unsigned long;
+    mat: []float;
+    sbuf: []int;
+    stencil: int;
+    sfail: int;
+    szfail: int;
+    spass: int;
+    sfunc: int;
+    sref: int;
+    smask: int;
+    swmask: int;
+    cwrite: int;
+    decl: unsigned long;
+    bbuf: unsigned long;
+    caps: unsigned long;
+    back: unsigned long;
+    primary: bool;
+    hwnd: unsigned long;
+    coop: unsigned long;
+    ver: int;
+    ckey: long;
+    palette: unsigned long;
+    pal: []int;
+    clipper: unsigned long;
+    // sound buffers
+    bytes: int;
+    rate: int;
+    chans: int;
+    bits: int;
+    playing: bool;
+    looping: bool;
+    play_ms: float;
+    stop_pos: int;
+    gen: int;
+    voice: int;
+    volume: int;
+    // Direct3D 9: host image, container, mip levels, usage, and pool
+    img: int;
+    owner: unsigned long;
+    lv: []unsigned long;
+    usage: unsigned long;
+    pool: int;
+}
+
+let const DX_DD: int = 1;
+let const DX_SURF: int = 2;
+let const DX_CLIP: int = 3;
+let const DX_PAL: int = 4;
+let const DX_D3D: int = 5;
+let const DX_DS: int = 6;
+let const DX_DSBUF: int = 7;
+let const DX_DUMMY: int = 8;
+let const DX_VB9: int = 11;
+let const DX_IB9: int = 12;
+let const DX_DECL9: int = 13;
+let const DX_SURF9: int = 14;
+let const DX_SPRITE: int = 15;
+
+let DX: map[unsigned long]DxObj;
+// interface pointer -> the object it is a view of
+let DX_ALIAS: map[unsigned long]unsigned long;
+let DX_VT: map[string]unsigned long;
+let DX_PRIMARY: unsigned long = 0;
+let DX_MODE_W: int = 0;
+let DX_MODE_H: int = 0;
+let DX_MODE_BPP: int = 32;
+let DX_DC_SURF: map[unsigned long]unsigned long;
+let DX_LOGGED: map[string]bool;
+
+fn dx_reset() {
+    DX.clear();
+    DX_ALIAS.clear();
+    DX_VT.clear();
+    DX_PRIMARY = 0;
+    DX_MODE_W = 0;
+    DX_MODE_H = 0;
+    DX_MODE_BPP = 32;
+    DX_DC_SURF.clear();
+    DX_LOGGED.clear();
+}
+
+fn dx_log_once(key: string, msg: string) {
+    if (DX_LOGGED.has(key)) return;
+    DX_LOGGED[key] = true;
+    con_log(msg);
+}
+
+// a vtable whose methods are stubs named dll!prefix::Name, all dispatched by handler
+fn dx_vtable(key: string, dll: string, names: []string, nargs: []int, handler: fn(): unsigned long): unsigned long {
+    if (DX_VT.has(key)) return DX_VT[key];
+    let ps = ptr_size();
+    let vt = heap_alloc((unsigned long)len(names) * ps, true);
+    for (i, nm in names) {
+        api(dll, nm, nargs[i] + 1, handler);
+        wrptr(vt + (unsigned long)i * ps, new_stub(dll + ".dll", nm));
+    }
+    DX_VT[key] = vt;
+    return vt;
+}
+
+fn dx_new(kind: int, vt: unsigned long, size: unsigned long): unsigned long {
+    let p = heap_alloc(size, true);
+    wrptr(p, vt);
+    let o: DxObj;
+    o.kind = kind;
+    o.ref = 1;
+    o.bpp = 32;
+    o.ckey = -1;
+    o.volume = 255;
+    o.voice = 0;
+    DX[p] = o;
+    return p;
+}
+
+// another interface pointer onto the object at p
+fn dx_alias(p: unsigned long, vt: unsigned long): unsigned long {
+    let q = heap_alloc(0x40, true);
+    wrptr(q, vt);
+    DX_ALIAS[q] = p;
+    return q;
+}
+
+fn dx_self(): unsigned long {
+    let p = arg(0);
+    if (DX_ALIAS.has(p)) return DX_ALIAS[p];
+    return p;
+}
+
+fn dx_ok(): bool {
+    return DX.has(dx_self());
+}
+
+// method name without the interface prefix
+fn dx_method(): string {
+    let i = API_FN.index_of("::");
+    return i >= 0 ? API_FN.substring(i + 2, -1) : API_FN;
+}
+
+fn dx_iunknown(m: string): long {
+    let s = dx_self();
+    if (m == "AddRef") {
+        if (DX.has(s)) DX[s].ref += 1;
+        return DX.has(s) ? (long)DX[s].ref : 1;
+    }
+    if (m == "Release") {
+        if (!DX.has(s)) return 0;
+        DX[s].ref -= 1;
+        if (DX[s].ref < 0) DX[s].ref = 0;
+        let r = DX[s].ref;
+        if (r == 0 && DX[s].kind == DX_DSBUF && DX[s].voice != 0) gfx.stop(DX[s].voice);
+        return (long)r;
+    }
+    return -1;
+}
+
+fn guid_is(p: unsigned long, d0: unsigned long): bool {
+    return p != 0 && (unsigned long)rd32(p) == d0;
+}
+
+// ------------------------------------------------------------ pixels
+
+fn surf_bpb(o: DxObj): int {
+    return o.bpp <= 8 ? 1 : o.bpp / 8;
+}
+
+fn surf_get(o: DxObj, x: int, y: int): int {
+    let p = o.pixels + (unsigned long)(y * o.pitch);
+    if (o.bpp == 32) return (int)((unsigned long)rd32(p + (unsigned long)(x * 4)) & 0xffffff);
+    if (o.bpp == 16) {
+        let v = (int)rd16(p + (unsigned long)(x * 2));
+        let r = (v >> 11) & 31;
+        let g = (v >> 5) & 63;
+        let b = v & 31;
+        return (((r << 3) | (r >> 2)) << 16) | (((g << 2) | (g >> 4)) << 8) | ((b << 3) | (b >> 2));
+    }
+    if (o.bpp == 24) {
+        let q = p + (unsigned long)(x * 3);
+        return (int)(rd8(q) | (rd8(q + 1) << 8) | (rd8(q + 2) << 16));
+    }
+    let i = (int)rd8(p + (unsigned long)x);
+    let pal = o.pal;
+    if (len(pal) == 0 && DX.has(DX_PRIMARY)) pal = DX[DX_PRIMARY].pal;
+    return i < len(pal) ? pal[i] : (i << 16) | (i << 8) | i;
+}
+
+fn surf_raw_get(o: DxObj, x: int, y: int): unsigned long {
+    let p = o.pixels + (unsigned long)(y * o.pitch);
+    if (o.bpp == 32) return (unsigned long)rd32(p + (unsigned long)(x * 4)) & 0xffffff;
+    if (o.bpp == 16) return (unsigned long)rd16(p + (unsigned long)(x * 2));
+    if (o.bpp == 24) {
+        let q = p + (unsigned long)(x * 3);
+        return (unsigned long)(rd8(q) | (rd8(q + 1) << 8) | (rd8(q + 2) << 16));
+    }
+    return (unsigned long)rd8(p + (unsigned long)x);
+}
+
+fn surf_raw_set(o: DxObj, x: int, y: int, v: unsigned long) {
+    let p = o.pixels + (unsigned long)(y * o.pitch);
+    if (o.bpp == 32) wr32(p + (unsigned long)(x * 4), v);
+    else if (o.bpp == 16) wr16(p + (unsigned long)(x * 2), v & 0xffff);
+    else if (o.bpp == 24) {
+        let q = p + (unsigned long)(x * 3);
+        wr8(q, v & 0xff);
+        wr8(q + 1, (v >> 8) & 0xff);
+        wr8(q + 2, (v >> 16) & 0xff);
+    } else wr8(p + (unsigned long)x, v & 0xff);
+}
+
+// 0xRRGGBB to the surface's own pixel value
+fn surf_encode(o: DxObj, c: int): unsigned long {
+    if (o.bpp == 32 || o.bpp == 24) return (unsigned long)c & 0xffffff;
+    if (o.bpp == 16) return (unsigned long)((((c >> 19) & 31) << 11) | (((c >> 10) & 63) << 5) | ((c >> 3) & 31));
+    let pal = o.pal;
+    if (len(pal) == 0 && DX.has(DX_PRIMARY)) pal = DX[DX_PRIMARY].pal;
+    let best = 0;
+    let bd = 1 << 30;
+    for (i, pc in pal) {
+        let dr = ((pc >> 16) & 255) - ((c >> 16) & 255);
+        let dg = ((pc >> 8) & 255) - ((c >> 8) & 255);
+        let db = (pc & 255) - (c & 255);
+        let d = dr * dr + dg * dg + db * db;
+        if (d < bd) {
+            bd = d;
+            best = i;
+        }
+    }
+    return (unsigned long)best;
+}
+
+fn surf_alloc(p: unsigned long) {
+    let o = &DX[p];
+    o.pitch = (o.w * surf_bpb(*o) + 3) & ~3;
+    o.pixels = heap_alloc((unsigned long)(o.pitch * o.h + 16), true);
+}
+
+// show the primary surface in the window it belongs to
+fn dx_present() {
+    if (!DX.has(DX_PRIMARY)) return;
+    let o = DX[DX_PRIMARY];
+    let h = o.hwnd;
+    if (!win_alive(h)) h = MAIN_HWND;
+    if (!win_alive(h)) return;
+    let full = (o.coop & 1) != 0 || DX_MODE_W > 0;
+    if (full && (client_w(WINS[h]) != o.w || client_h(WINS[h]) != o.h)) {
+        // a full-screen mode: the window becomes the screen
+        let bw = WINS[h].w - client_w(WINS[h]);
+        let bh = WINS[h].h - client_h(WINS[h]);
+        move_window(h, WINS[h].x, WINS[h].y, o.w + bw, o.h + bh, 0);
+    }
+    ensure_surface(h);
+    let w = WINS[h].sw;
+    let hh = WINS[h].sh;
+    let sx = 0;
+    let sy = 0;
+    if (!full) screen_origin(h, &sx, &sy);
+    for (y, hh) {
+        let yy = y + sy;
+        if (yy < 0 || yy >= o.h) continue;
+        for (x, w) {
+            let xx = x + sx;
+            if (xx < 0 || xx >= o.w) continue;
+            WSURF[h][y * w + x] = surf_get(o, xx, yy);
+        }
+    }
+    DISPLAY_DIRTY = true;
+    dx_log_once("present", "[ddraw] presenting " + (string)o.w + "x" + (string)o.h + "x" + (string)o.bpp);
+}
+
+fn dx_touch(p: unsigned long) {
+    if (p == DX_PRIMARY) dx_present();
+}
+
+fn read_rect_or(p: unsigned long, l: *int, t: *int, r: *int, b: *int, w: int, h: int) {
+    if (p == 0) {
+        *l = 0;
+        *t = 0;
+        *r = w;
+        *b = h;
+        return;
+    }
+    *l = (int)sx32((unsigned long)rd32(p));
+    *t = (int)sx32((unsigned long)rd32(p + 4));
+    *r = (int)sx32((unsigned long)rd32(p + 8));
+    *b = (int)sx32((unsigned long)rd32(p + 12));
+}
+
+// blit src rect to dst rect (stretching), with an optional source color key
+fn dx_blit(dp: unsigned long, dl: int, dt: int, dr: int, db: int, sp: unsigned long, sl: int, st: int, sr: int, sb: int, key: long) {
+    let d = DX[dp];
+    let s = DX[sp];
+    let dw = dr - dl;
+    let dh = db - dt;
+    let sw = sr - sl;
+    let sh = sb - st;
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    let same = d.bpp == s.bpp && dw == sw && dh == sh && key < 0;
+    for (y, dh) {
+        let ty = dt + y;
+        if (ty < 0 || ty >= d.h) continue;
+        let yy = st + y * sh / dh;
+        if (yy < 0 || yy >= s.h) continue;
+        if (same) {
+            let x0 = dl < 0 ? 0 - dl : 0;
+            let x1 = dl + dw > d.w ? d.w - dl : dw;
+            if (sl + x0 < 0) x0 = 0 - sl;
+            if (sl + x1 > s.w) x1 = s.w - sl;
+            if (x1 <= x0) continue;
+            let bpb = surf_bpb(d);
+            let src = s.pixels + (unsigned long)(yy * s.pitch + (sl + x0) * bpb);
+            let dst = d.pixels + (unsigned long)(ty * d.pitch + (dl + x0) * bpb);
+            mem_copy(dst, src, (unsigned long)((x1 - x0) * bpb));
+            continue;
+        }
+        for (x, dw) {
+            let tx = dl + x;
+            if (tx < 0 || tx >= d.w) continue;
+            let xx = sl + x * sw / dw;
+            if (xx < 0 || xx >= s.w) continue;
+            if (key >= 0 && surf_raw_get(s, xx, yy) == (unsigned long)key) continue;
+            if (d.bpp == s.bpp) surf_raw_set(d, tx, ty, surf_raw_get(s, xx, yy));
+            else surf_raw_set(d, tx, ty, surf_encode(d, surf_get(s, xx, yy)));
+        }
+    }
+}
+
+fn dx_fill(dp: unsigned long, l: int, t: int, r: int, b: int, v: unsigned long) {
+    let d = DX[dp];
+    let x0 = l < 0 ? 0 : l;
+    let y0 = t < 0 ? 0 : t;
+    let x1 = r > d.w ? d.w : r;
+    let y1 = b > d.h ? d.h : b;
+    for (y in y0..<y1) {
+        for (x in x0..<x1) surf_raw_set(d, x, y, v);
+    }
+}
+
+fn write_pixel_format(p: unsigned long, bpp: int) {
+    mem_fill(p, 0, 32);
+    wr32(p, 32);
+    if (bpp == 8) {
+        wr32(p + 4, 0x60);
+        wr32(p + 12, 8);
+        return;
+    }
+    wr32(p + 4, 0x40);
+    wr32(p + 12, (unsigned long)bpp);
+    if (bpp == 16) {
+        wr32(p + 16, 0xf800);
+        wr32(p + 20, 0x7e0);
+        wr32(p + 24, 0x1f);
+    } else {
+        wr32(p + 16, 0xff0000);
+        wr32(p + 20, 0xff00);
+        wr32(p + 24, 0xff);
+    }
+}
+
+// DDSURFACEDESC / DDSURFACEDESC2 (pointer-size aware)
+fn write_surface_desc(p: unsigned long, w: int, h: int, pitch: int, bpp: int, caps: unsigned long, bits: unsigned long) {
+    let size = (unsigned long)rd32(p);
+    let ps = ptr_size();
+    let full: unsigned long = PE64 ? (unsigned long)136 : (unsigned long)124;
+    if (size < 108 || size > full) size = 108;
+    mem_fill(p, 0, size);
+    wr32(p, size);
+    wr32(p + 4, 0x100f | (bits != 0 ? (unsigned long)0x800 : (unsigned long)0));
+    wr32(p + 8, (unsigned long)h);
+    wr32(p + 12, (unsigned long)w);
+    wr32(p + 16, (unsigned long)pitch);
+    // lpSurface after dwBackBufferCount, dwRefreshRate, dwAlphaBitDepth, dwReserved
+    let surf_off: unsigned long = PE64 ? (unsigned long)40 : (unsigned long)36;
+    if (bits != 0) wrptr(p + surf_off, bits);
+    // ddckCKDestOverlay..ddckCKSrcBlt (4 x 8) then the pixel format, then caps
+    let pf = surf_off + ps + 32;
+    write_pixel_format(p + pf, bpp);
+    wr32(p + pf + 32, caps);
+}
+
+// ------------------------------------------------------------ DirectDraw
+
+let DD_NAMES: []string = ["QueryInterface", "AddRef", "Release", "Compact", "CreateClipper", "CreatePalette", "CreateSurface", "DuplicateSurface", "EnumDisplayModes", "EnumSurfaces", "FlipToGDISurface", "GetCaps", "GetDisplayMode", "GetFourCCCodes", "GetGDISurface", "GetMonitorFrequency", "GetScanLine", "GetVerticalBlankStatus", "Initialize", "RestoreDisplayMode", "SetCooperativeLevel", "SetDisplayMode", "WaitForVerticalBlank", "GetAvailableVidMem", "GetSurfaceFromDC", "RestoreAllSurfaces", "TestCooperativeLevel", "GetDeviceIdentifier", "StartModeTest", "EvaluateMode"];
+let DD_NARGS: []int = [2, 0, 0, 0, 3, 4, 3, 2, 4, 4, 0, 2, 1, 2, 1, 1, 1, 1, 1, 0, 2, 5, 2, 3, 2, 0, 0, 2, 3, 2];
+let SURF_NAMES: []string = ["QueryInterface", "AddRef", "Release", "AddAttachedSurface", "AddOverlayDirtyRect", "Blt", "BltBatch", "BltFast", "DeleteAttachedSurface", "EnumAttachedSurfaces", "EnumOverlayZOrders", "Flip", "GetAttachedSurface", "GetBltStatus", "GetCaps", "GetClipper", "GetColorKey", "GetDC", "GetFlipStatus", "GetOverlayPosition", "GetPalette", "GetPixelFormat", "GetSurfaceDesc", "Initialize", "IsLost", "Lock", "ReleaseDC", "Restore", "SetClipper", "SetColorKey", "SetOverlayPosition", "SetPalette", "Unlock", "UpdateOverlay", "UpdateOverlayDisplay", "UpdateOverlayZOrder", "GetDDInterface", "PageLock", "PageUnlock", "SetSurfaceDesc", "SetPrivateData", "GetPrivateData", "FreePrivateData", "GetUniquenessValue", "ChangeUniquenessValue", "SetPriority", "GetPriority", "SetLOD", "GetLOD"];
+let SURF_NARGS: []int = [2, 0, 0, 1, 1, 5, 3, 5, 2, 2, 3, 2, 2, 1, 1, 1, 2, 1, 1, 2, 1, 1, 1, 2, 0, 4, 1, 0, 1, 2, 2, 1, 1, 5, 1, 2, 1, 1, 1, 2, 4, 3, 1, 1, 0, 1, 1, 1, 1];
+
+fn dd_vtable(ver: int): unsigned long {
+    let names: []string;
+    let nargs: []int;
+    let n = ver >= 7 ? 30 : (ver >= 4 ? 28 : (ver >= 2 ? 24 : 23));
+    for (i, n) {
+        names.push((ver == 1 ? "IDirectDraw::" : "IDirectDraw" + (string)ver + "::") + DD_NAMES[i]);
+        nargs.push(i == 21 && ver == 1 ? 3 : DD_NARGS[i]);
+    }
+    return dx_vtable("dd" + (string)ver, "ddraw", names, nargs, fn (): unsigned long { return dd_method(); });
+}
+
+fn surf_vtable(): unsigned long {
+    let names: []string;
+    for (nm in SURF_NAMES) names.push("IDirectDrawSurface::" + nm);
+    return dx_vtable("surf", "ddraw", names, SURF_NARGS, fn (): unsigned long { return surf_method(); });
+}
+
+fn clip_vtable(): unsigned long {
+    let names: []string = ["IDirectDrawClipper::QueryInterface", "IDirectDrawClipper::AddRef", "IDirectDrawClipper::Release", "IDirectDrawClipper::GetClipList", "IDirectDrawClipper::GetHWnd", "IDirectDrawClipper::Initialize", "IDirectDrawClipper::IsClipListChanged", "IDirectDrawClipper::SetClipList", "IDirectDrawClipper::SetHWnd"];
+    let nargs: []int = [2, 0, 0, 3, 1, 2, 1, 2, 2];
+    return dx_vtable("clip", "ddraw", names, nargs, fn (): unsigned long { return clip_method(); });
+}
+
+fn pal_vtable(): unsigned long {
+    let names: []string = ["IDirectDrawPalette::QueryInterface", "IDirectDrawPalette::AddRef", "IDirectDrawPalette::Release", "IDirectDrawPalette::GetCaps", "IDirectDrawPalette::GetEntries", "IDirectDrawPalette::Initialize", "IDirectDrawPalette::SetEntries"];
+    let nargs: []int = [2, 0, 0, 1, 4, 3, 4];
+    return dx_vtable("pal", "ddraw", names, nargs, fn (): unsigned long { return pal_method(); });
+}
+
+fn d3d_vtable(): unsigned long {
+    let names: []string;
+    let nargs: []int;
+    for (i, 16) {
+        names.push("IDirect3D::Method" + (string)i);
+        nargs.push(i == 0 ? 2 : (i < 3 ? 0 : 3));
+    }
+    names[0] = "IDirect3D::QueryInterface";
+    names[1] = "IDirect3D::AddRef";
+    names[2] = "IDirect3D::Release";
+    names[3] = "IDirect3D::EnumDevices";
+    nargs[3] = 2;
+    return dx_vtable("d3d", "ddraw", names, nargs, fn (): unsigned long {
+        let m = dx_method();
+        if (m == "QueryInterface") {
+            if (arg(2) != 0) wrptr(arg(2), 0);
+            return 0x80004002;
+        }
+        let r = dx_iunknown(m);
+        if (r >= 0) return (unsigned long)r;
+        if (m == "EnumDevices") return 0;
+        return 0x80004005;
+    });
+}
+
+fn dd_new(ver: int): unsigned long {
+    let p = dx_new(DX_DD, dd_vtable(ver), 0x200);
+    DX[p].ver = ver;
+    DX[p].w = DX_MODE_W > 0 ? DX_MODE_W : SCREEN_W;
+    DX[p].h = DX_MODE_H > 0 ? DX_MODE_H : SCREEN_H;
+    DX[p].bpp = DX_MODE_BPP;
+    return p;
+}
+
+fn dd_ver_of_iid(iid: unsigned long): int {
+    let d = (unsigned long)rd32(iid);
+    if (d == 0x6c14db80) return 1;
+    if (d == 0xb3a6f3e0) return 2;
+    if (d == 0x9c59509a) return 4;
+    if (d == 0x15e65ec0) return 7;
+    if (d == 0) return 1;
+    return 0;
+}
+
+fn dd_method(): unsigned long {
+    let m = dx_method();
+    let r = dx_iunknown(m);
+    if (r >= 0) return (unsigned long)r;
+    let s = dx_self();
+    if (!DX.has(s)) return 0x80070057;
+    if (m == "QueryInterface") {
+        let out = arg(2);
+        if (out == 0) return 0x80070057;
+        let v = dd_ver_of_iid(arg(1));
+        if (v > 0) {
+            DX[s].ref += 1;
+            wrptr(out, dx_alias(s, dd_vtable(v)));
+            return 0;
+        }
+        let d = (unsigned long)rd32(arg(1));
+        if (d == 0xf5049e77 || d == 0xbb223240 || d == 0x6aae1ec1 || d == 0x3bba0080) {
+            // IDirect3D7/3/2/: an object whose devices never open
+            wrptr(out, dx_new(DX_D3D, d3d_vtable(), 0x40));
+            dx_log_once("d3d", "[ddraw] Direct3D is not available; programs fall back to 2D");
+            return 0;
+        }
+        wrptr(out, 0);
+        return 0x80004002;
+    }
+    if (m == "CreateSurface") return dd_create_surface(s);
+    if (m == "CreateClipper") {
+        let c = dx_new(DX_CLIP, clip_vtable(), 0x40);
+        if (arg(2) != 0) wrptr(arg(2), c);
+        return 0;
+    }
+    if (m == "CreatePalette") {
+        let p = dx_new(DX_PAL, pal_vtable(), 0x40);
+        let ents = arg(2);
+        let n = (arg32(1) & 4) != 0 ? 256 : ((arg32(1) & 2) != 0 ? 16 : ((arg32(1) & 1) != 0 ? 4 : 256));
+        for (i, n) {
+            let q = ents + (unsigned long)(i * 4);
+            DX[p].pal.push(ents == 0 ? 0 : (int)((rd8(q) << 16) | (rd8(q + 1) << 8) | rd8(q + 2)));
+        }
+        if (arg(3) != 0) wrptr(arg(3), p);
+        return 0;
+    }
+    if (m == "SetCooperativeLevel") {
+        DX[s].hwnd = arg(1);
+        DX[s].coop = arg32(2);
+        return 0;
+    }
+    if (m == "SetDisplayMode") {
+        DX_MODE_W = (int)arg32(1);
+        DX_MODE_H = (int)arg32(2);
+        DX_MODE_BPP = (int)arg32(3);
+        if (DX_MODE_BPP != 8 && DX_MODE_BPP != 16 && DX_MODE_BPP != 24) DX_MODE_BPP = 32;
+        DX[s].w = DX_MODE_W;
+        DX[s].h = DX_MODE_H;
+        DX[s].bpp = DX_MODE_BPP;
+        con_log("[ddraw] display mode " + (string)DX_MODE_W + "x" + (string)DX_MODE_H + "x" + (string)DX_MODE_BPP);
+        return 0;
+    }
+    if (m == "RestoreDisplayMode") {
+        DX_MODE_W = 0;
+        DX_MODE_H = 0;
+        return 0;
+    }
+    if (m == "GetDisplayMode") {
+        let w = DX_MODE_W > 0 ? DX_MODE_W : SCREEN_W;
+        let h = DX_MODE_H > 0 ? DX_MODE_H : SCREEN_H;
+        let bpp = DX_MODE_W > 0 ? DX_MODE_BPP : 32;
+        write_surface_desc(arg(1), w, h, w * (bpp / 8), bpp, 0x200, 0);
+        return 0;
+    }
+    if (m == "EnumDisplayModes") {
+        let cb = arg(3);
+        if (cb == 0) return 0x80070057;
+        let ver = DX[s].ver;
+        let desc = heap_alloc(160, true);
+        let ws: []int = [640, 800, 1024, 1280];
+        let hs: []int = [480, 600, 768, 720];
+        let bs: []int = [8, 16, 32];
+        for (b in bs) {
+            for (i, w in ws) {
+                wr32(desc, ver >= 4 ? (unsigned long)(PE64 ? 136 : 124) : (unsigned long)108);
+                write_surface_desc(desc, w, hs[i], w * (b / 8), b, 0, 0);
+                if ((call_guest2(cb, desc, arg(4)) & 0xffffffff) == 0) return 0;
+                if (CPU_STOP != STOP_NONE) return 0;
+            }
+        }
+        return 0;
+    }
+    if (m == "GetCaps") {
+        let caps: []unsigned long = [arg(1), arg(2)];
+        for (p in caps) {
+            if (p == 0) continue;
+            let n = (unsigned long)rd32(p);
+            if (n < 4 || n > 0x200) n = 380;
+            mem_fill(p + 4, 0, n - 4);
+            wr32(p + 4, 0x40);
+            wr32(p + 60, 256 * 1024 * 1024);
+            wr32(p + 64, 256 * 1024 * 1024);
+        }
+        return 0;
+    }
+    if (m == "GetVerticalBlankStatus") {
+        if (arg(1) != 0) wr32(arg(1), 1);
+        return 0;
+    }
+    if (m == "GetMonitorFrequency") {
+        if (arg(1) != 0) wr32(arg(1), 60);
+        return 0;
+    }
+    if (m == "GetScanLine") {
+        if (arg(1) != 0) wr32(arg(1), 0);
+        return 0;
+    }
+    if (m == "WaitForVerticalBlank") {
+        // let the frame show before the program draws the next
+        SWITCH_REQ = true;
+        return 0;
+    }
+    if (m == "GetAvailableVidMem") {
+        if (arg(2) != 0) wr32(arg(2), 256 * 1024 * 1024);
+        if (arg(3) != 0) wr32(arg(3), 256 * 1024 * 1024);
+        return 0;
+    }
+    if (m == "GetDeviceIdentifier") {
+        if (arg(1) != 0) {
+            mem_fill(arg(1), 0, 1060);
+            write_cstr(arg(1), "nxrun");
+            write_cstr(arg(1) + 512, "Nexa software DirectDraw");
+        }
+        return 0;
+    }
+    if (m == "GetGDISurface") {
+        if (arg(1) != 0) wrptr(arg(1), DX_PRIMARY);
+        return DX_PRIMARY != 0 ? (unsigned long)0 : (unsigned long)0x887601ff;
+    }
+    if (m == "GetFourCCCodes") {
+        if (arg(1) != 0) wr32(arg(1), 0);
+        return 0;
+    }
+    return 0;
+}
+
+fn dd_create_surface(s: unsigned long): unsigned long {
+    let desc = arg(1);
+    let out = arg(2);
+    if (desc == 0 || out == 0) return 0x80070057;
+    let flags = (unsigned long)rd32(desc + 4);
+    let ps = ptr_size();
+    let surf_off: unsigned long = PE64 ? (unsigned long)40 : (unsigned long)36;
+    let pf = surf_off + ps + 32;
+    let caps = (unsigned long)rd32(desc + pf + 32);
+    let primary = (caps & 0x200) != 0;
+    let w = (flags & 4) != 0 ? (int)rd32(desc + 12) : DX[s].w;
+    let h = (flags & 2) != 0 ? (int)rd32(desc + 8) : DX[s].h;
+    if (primary) {
+        w = DX_MODE_W > 0 ? DX_MODE_W : SCREEN_W;
+        h = DX_MODE_H > 0 ? DX_MODE_H : SCREEN_H;
+    }
+    let bpp = DX_MODE_W > 0 ? DX_MODE_BPP : 32;
+    if ((flags & 0x1000) != 0 && !primary) {
+        let bc = (int)rd32(desc + pf + 12);
+        if (bc == 8 || bc == 16 || bc == 24 || bc == 32) bpp = bc;
+    }
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return 0x80070057;
+    let p = dx_new(DX_SURF, surf_vtable(), 0x400);
+    DX[p].w = w;
+    DX[p].h = h;
+    DX[p].bpp = bpp;
+    DX[p].caps = caps | 0x800;
+    DX[p].primary = primary;
+    DX[p].hwnd = DX[s].hwnd;
+    DX[p].coop = DX[s].coop;
+    if ((flags & 0x10000) != 0) {
+        // DDSD_CKSRCBLT: the low value of ddckCKSrcBlt
+        DX[p].ckey = (long)rd32(desc + surf_off + ps + 24);
+    }
+    surf_alloc(p);
+    if (primary) {
+        DX_PRIMARY = p;
+        let nback = (flags & 0x20) != 0 ? (int)rd32(desc + 20) : ((caps & 0x10) != 0 ? 1 : 0);
+        if (nback > 0) {
+            let b = dx_new(DX_SURF, surf_vtable(), 0x400);
+            DX[b].w = w;
+            DX[b].h = h;
+            DX[b].bpp = bpp;
+            DX[b].caps = 0x4 | 0x10 | 0x800;
+            surf_alloc(b);
+            DX[p].back = b;
+        }
+        dx_log_once("primary", "[ddraw] primary surface " + (string)w + "x" + (string)h + "x" + (string)bpp + (nback > 0 ? " with a back buffer" : ""));
+    }
+    wrptr(out, p);
+    return 0;
+}
+
+fn surf_method(): unsigned long {
+    let m = dx_method();
+    let r = dx_iunknown(m);
+    if (r >= 0) return (unsigned long)r;
+    let s = dx_self();
+    if (!DX.has(s)) return 0x80070057;
+    if (m == "QueryInterface") {
+        if (arg(2) == 0) return 0x80070057;
+        DX[s].ref += 1;
+        wrptr(arg(2), s);
+        return 0;
+    }
+    if (m == "Blt") {
+        let src = arg(2);
+        if (DX_ALIAS.has(src)) src = DX_ALIAS[src];
+        let flags = arg32(4);
+        let fx = arg(5);
+        let dl = 0;
+        let dt = 0;
+        let dr = 0;
+        let db = 0;
+        read_rect_or(arg(1), &dl, &dt, &dr, &db, DX[s].w, DX[s].h);
+        if ((flags & 0x400) != 0 && fx != 0) {
+            dx_fill(s, dl, dt, dr, db, (unsigned long)rd32(fx + 80));
+        } else if (DX.has(src) && DX[src].kind == DX_SURF) {
+            let sl = 0;
+            let st = 0;
+            let sr = 0;
+            let sb = 0;
+            read_rect_or(arg(3), &sl, &st, &sr, &sb, DX[src].w, DX[src].h);
+            let key: long = -1;
+            if ((flags & 0x8000) != 0) key = DX[src].ckey;
+            if ((flags & 0x10000) != 0 && fx != 0) key = (long)rd32(fx + 92);
+            dx_blit(s, dl, dt, dr, db, src, sl, st, sr, sb, key);
+        }
+        dx_touch(s);
+        return 0;
+    }
+    if (m == "BltFast") {
+        let src = arg(3);
+        if (DX_ALIAS.has(src)) src = DX_ALIAS[src];
+        if (!DX.has(src)) return 0x80070057;
+        let sl = 0;
+        let st = 0;
+        let sr = 0;
+        let sb = 0;
+        read_rect_or(arg(4), &sl, &st, &sr, &sb, DX[src].w, DX[src].h);
+        let x = (int)sx32(arg(1));
+        let y = (int)sx32(arg(2));
+        let key: long = (arg32(5) & 1) != 0 ? DX[src].ckey : -1;
+        dx_blit(s, x, y, x + sr - sl, y + sb - st, src, sl, st, sr, sb, key);
+        dx_touch(s);
+        return 0;
+    }
+    if (m == "Flip") {
+        let b = DX[s].back;
+        if (DX.has(b)) {
+            let t = DX[s].pixels;
+            DX[s].pixels = DX[b].pixels;
+            DX[b].pixels = t;
+        }
+        dx_touch(s);
+        SWITCH_REQ = true;
+        return 0;
+    }
+    if (m == "GetAttachedSurface") {
+        let b = DX[s].back;
+        if (!DX.has(b)) {
+            wrptr(arg(2), 0);
+            return 0x887600ff;
+        }
+        DX[b].ref += 1;
+        wrptr(arg(2), b);
+        return 0;
+    }
+    if (m == "AddAttachedSurface") {
+        let b = arg(1);
+        if (DX.has(b)) DX[s].back = b;
+        return 0;
+    }
+    if (m == "Lock") {
+        let d = arg(2);
+        if (d != 0) write_surface_desc(d, DX[s].w, DX[s].h, DX[s].pitch, DX[s].bpp, DX[s].caps, DX[s].pixels);
+        if (arg(1) != 0 && d != 0) {
+            // a locked rectangle: point at its first pixel
+            let l = (int)sx32((unsigned long)rd32(arg(1)));
+            let t = (int)sx32((unsigned long)rd32(arg(1) + 4));
+            let surf_off: unsigned long = PE64 ? (unsigned long)40 : (unsigned long)36;
+            wrptr(d + surf_off, DX[s].pixels + (unsigned long)(t * DX[s].pitch + l * surf_bpb(DX[s])));
+        }
+        return 0;
+    }
+    if (m == "Unlock") {
+        dx_touch(s);
+        return 0;
+    }
+    if (m == "GetSurfaceDesc") {
+        write_surface_desc(arg(1), DX[s].w, DX[s].h, DX[s].pitch, DX[s].bpp, DX[s].caps, 0);
+        return 0;
+    }
+    if (m == "GetPixelFormat") {
+        write_pixel_format(arg(1), DX[s].bpp);
+        return 0;
+    }
+    if (m == "GetCaps") {
+        if (arg(1) != 0) wr32(arg(1), DX[s].caps);
+        return 0;
+    }
+    if (m == "GetDC") {
+        let b = new_bitmap(1, 1, DX[s].bpp);
+        let o = &GOBJS[b];
+        o.w = DX[s].w;
+        o.h = DX[s].h;
+        o.px.clear();
+        for (i, o.w * o.h) o.px.push(0);
+        o.bits = DX[s].pixels;
+        o.stride = DX[s].pitch;
+        o.topdown = true;
+        o.style = 565;
+        o.pal = DX[s].pal;
+        if (len(o.pal) == 0 && DX.has(DX_PRIMARY)) o.pal = DX[DX_PRIMARY].pal;
+        let hdc = new_dc(0);
+        DCS[hdc].bitmap = b;
+        DX_DC_SURF[hdc] = s;
+        wrptr(arg(1), hdc);
+        return 0;
+    }
+    if (m == "ReleaseDC") {
+        let hdc = arg(1);
+        if (DCS.has(hdc)) {
+            GOBJS.remove(DCS[hdc].bitmap);
+            DCS.remove(hdc);
+        }
+        DX_DC_SURF.remove(hdc);
+        dx_touch(s);
+        return 0;
+    }
+    if (m == "SetColorKey") {
+        if (arg(2) == 0) DX[s].ckey = -1;
+        else DX[s].ckey = (long)rd32(arg(2));
+        return 0;
+    }
+    if (m == "GetColorKey") {
+        if (DX[s].ckey < 0) return 0x88760280;
+        wr32(arg(2), (unsigned long)DX[s].ckey);
+        wr32(arg(2) + 4, (unsigned long)DX[s].ckey);
+        return 0;
+    }
+    if (m == "SetPalette") {
+        let p = arg(1);
+        if (DX_ALIAS.has(p)) p = DX_ALIAS[p];
+        DX[s].palette = p;
+        if (DX.has(p)) DX[s].pal = DX[p].pal;
+        dx_touch(s);
+        return 0;
+    }
+    if (m == "GetPalette") {
+        if (!DX.has(DX[s].palette)) return 0x887600a6;
+        wrptr(arg(1), DX[s].palette);
+        return 0;
+    }
+    if (m == "SetClipper") {
+        DX[s].clipper = arg(1);
+        if (DX.has(arg(1)) && DX[arg(1)].hwnd != 0) DX[s].hwnd = DX[arg(1)].hwnd;
+        return 0;
+    }
+    if (m == "GetClipper") {
+        if (DX[s].clipper == 0) return 0x887600cc;
+        wrptr(arg(1), DX[s].clipper);
+        return 0;
+    }
+    if (m == "GetDDInterface") {
+        wrptr(arg(1), 0);
+        return 0;
+    }
+    if (m == "GetUniquenessValue") {
+        wr32(arg(1), 1);
+        return 0;
+    }
+    if (m == "GetBltStatus" || m == "GetFlipStatus" || m == "IsLost" || m == "Restore") return 0;
+    return 0;
+}
+
+fn clip_method(): unsigned long {
+    let m = dx_method();
+    let r = dx_iunknown(m);
+    if (r >= 0) return (unsigned long)r;
+    let s = dx_self();
+    if (!DX.has(s)) return 0x80070057;
+    if (m == "QueryInterface") {
+        DX[s].ref += 1;
+        wrptr(arg(2), s);
+        return 0;
+    }
+    if (m == "SetHWnd") {
+        DX[s].hwnd = arg(2);
+        if (DX.has(DX_PRIMARY) && DX[DX_PRIMARY].clipper == s) DX[DX_PRIMARY].hwnd = arg(2);
+        return 0;
+    }
+    if (m == "GetHWnd") {
+        wrptr(arg(1), DX[s].hwnd);
+        return 0;
+    }
+    if (m == "IsClipListChanged") {
+        if (arg(1) != 0) wr32(arg(1), 0);
+        return 0;
+    }
+    if (m == "GetClipList") {
+        if (arg(3) != 0) wr32(arg(3), 0);
+        return 0;
+    }
+    return 0;
+}
+
+fn pal_method(): unsigned long {
+    let m = dx_method();
+    let r = dx_iunknown(m);
+    if (r >= 0) return (unsigned long)r;
+    let s = dx_self();
+    if (!DX.has(s)) return 0x80070057;
+    if (m == "QueryInterface") {
+        DX[s].ref += 1;
+        wrptr(arg(2), s);
+        return 0;
+    }
+    if (m == "SetEntries" || m == "GetEntries") {
+        let first = (int)arg32(2);
+        let n = (int)arg32(3);
+        let p = arg(4);
+        for (i, n) {
+            let k = first + i;
+            if (k < 0 || k >= len(DX[s].pal)) continue;
+            let q = p + (unsigned long)(i * 4);
+            if (m == "SetEntries") DX[s].pal[k] = (int)((rd8(q) << 16) | (rd8(q + 1) << 8) | rd8(q + 2));
+            else {
+                let c = DX[s].pal[k];
+                wr8(q, (unsigned long)((c >> 16) & 255));
+                wr8(q + 1, (unsigned long)((c >> 8) & 255));
+                wr8(q + 2, (unsigned long)(c & 255));
+                wr8(q + 3, 0);
+            }
+        }
+        if (m == "SetEntries") {
+            // surfaces that use it see the new colors
+            for (k, o in DX) {
+                if (o.kind == DX_SURF && o.palette == s) DX[k].pal = DX[s].pal;
+            }
+            dx_touch(DX_PRIMARY);
+        }
+        return 0;
+    }
+    if (m == "GetCaps") {
+        wr32(arg(1), 4);
+        return 0;
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------ DirectSound
+
+fn ds_vtable(): unsigned long {
+    let names: []string = ["IDirectSound::QueryInterface", "IDirectSound::AddRef", "IDirectSound::Release", "IDirectSound::CreateSoundBuffer", "IDirectSound::GetCaps", "IDirectSound::DuplicateSoundBuffer", "IDirectSound::SetCooperativeLevel", "IDirectSound::Compact", "IDirectSound::GetSpeakerConfig", "IDirectSound::SetSpeakerConfig", "IDirectSound::Initialize", "IDirectSound::VerifyCertification"];
+    let nargs: []int = [2, 0, 0, 3, 1, 2, 2, 0, 1, 1, 1, 1];
+    return dx_vtable("ds", "dsound", names, nargs, fn (): unsigned long { return ds_method(); });
+}
+
+fn dsbuf_vtable(): unsigned long {
+    let names: []string = ["IDirectSoundBuffer::QueryInterface", "IDirectSoundBuffer::AddRef", "IDirectSoundBuffer::Release", "IDirectSoundBuffer::GetCaps", "IDirectSoundBuffer::GetCurrentPosition", "IDirectSoundBuffer::GetFormat", "IDirectSoundBuffer::GetVolume", "IDirectSoundBuffer::GetPan", "IDirectSoundBuffer::GetFrequency", "IDirectSoundBuffer::GetStatus", "IDirectSoundBuffer::Initialize", "IDirectSoundBuffer::Lock", "IDirectSoundBuffer::Play", "IDirectSoundBuffer::SetCurrentPosition", "IDirectSoundBuffer::SetFormat", "IDirectSoundBuffer::SetVolume", "IDirectSoundBuffer::SetPan", "IDirectSoundBuffer::SetFrequency", "IDirectSoundBuffer::Stop", "IDirectSoundBuffer::Unlock", "IDirectSoundBuffer::Restore", "IDirectSoundBuffer::SetFX", "IDirectSoundBuffer::AcquireResources", "IDirectSoundBuffer::GetObjectInPath"];
+    let nargs: []int = [2, 0, 0, 1, 2, 3, 1, 1, 1, 1, 2, 7, 3, 1, 1, 1, 1, 1, 0, 4, 0, 3, 3, 4];
+    return dx_vtable("dsbuf", "dsound", names, nargs, fn (): unsigned long { return dsbuf_method(); });
+}
+
+fn ds_set_format(b: unsigned long, wf: unsigned long) {
+    if (wf == 0) {
+        DX[b].rate = 22050;
+        DX[b].chans = 2;
+        DX[b].bits = 16;
+        return;
+    }
+    DX[b].chans = (int)rd16(wf + 2);
+    DX[b].rate = (int)rd32(wf + 4);
+    DX[b].bits = (int)rd16(wf + 14);
+    if (DX[b].chans < 1) DX[b].chans = 1;
+    if (DX[b].bits != 8) DX[b].bits = 16;
+    if (DX[b].rate < 1000) DX[b].rate = 22050;
+}
+
+fn ds_byte_rate(o: DxObj): float {
+    return (float)(o.rate * o.chans * (o.bits / 8));
+}
+
+// play position from the time the buffer started
+fn ds_position(o: DxObj): int {
+    if (o.bytes <= 0) return 0;
+    if (!o.playing) return o.stop_pos;
+    let blk = o.chans * (o.bits / 8);
+    let pos = (long)((now_ms() - o.play_ms) / 1000.0 * ds_byte_rate(o));
+    if (!o.looping && pos >= (long)o.bytes) return o.bytes;
+    let p = (int)(pos % (long)o.bytes);
+    return p - p % (blk < 1 ? 1 : blk);
+}
+
+fn ds_wav(o: DxObj): string {
+    let data = mem_read_str(o.pixels, (unsigned long)o.bytes);
+    let out: string = "RIFF";
+    put32(&out, (unsigned int)(36 + len(data)));
+    out += "WAVEfmt ";
+    put32(&out, 16);
+    put16(&out, 1);
+    put16(&out, (unsigned int)o.chans);
+    put32(&out, (unsigned int)o.rate);
+    put32(&out, (unsigned int)(o.rate * o.chans * (o.bits / 8)));
+    put16(&out, (unsigned int)(o.chans * (o.bits / 8)));
+    put16(&out, (unsigned int)o.bits);
+    out += "data";
+    put32(&out, (unsigned int)len(data));
+    return out + data;
+}
+
+fn ds_method(): unsigned long {
+    let m = dx_method();
+    let r = dx_iunknown(m);
+    if (r >= 0) return (unsigned long)r;
+    let s = dx_self();
+    if (!DX.has(s)) return 0x80070057;
+    if (m == "QueryInterface") {
+        DX[s].ref += 1;
+        wrptr(arg(2), s);
+        return 0;
+    }
+    if (m == "CreateSoundBuffer") {
+        let d = arg(1);
+        let flags = d != 0 ? (unsigned long)rd32(d + 4) : (unsigned long)0;
+        let size = d != 0 ? (int)rd32(d + 8) : 0;
+        let primary = (flags & 1) != 0;
+        if (primary || size <= 0) size = 0x10000;
+        if (size > 0x4000000) return 0x80070057;
+        let b = dx_new(DX_DSBUF, dsbuf_vtable(), 0x40);
+        DX[b].bytes = size;
+        DX[b].primary = primary;
+        DX[b].pixels = heap_alloc((unsigned long)size, true);
+        ds_set_format(b, d != 0 ? rdptr(d + 16) : (unsigned long)0);
+        wrptr(arg(2), b);
+        dx_log_once("dsbuf", "[dsound] sound buffers are emulated; static buffers play, streams are silent");
+        return 0;
+    }
+    if (m == "DuplicateSoundBuffer") {
+        let src = arg(1);
+        if (DX_ALIAS.has(src)) src = DX_ALIAS[src];
+        if (!DX.has(src)) return 0x80070057;
+        let b = dx_new(DX_DSBUF, dsbuf_vtable(), 0x40);
+        DX[b].bytes = DX[src].bytes;
+        DX[b].pixels = DX[src].pixels;
+        DX[b].rate = DX[src].rate;
+        DX[b].chans = DX[src].chans;
+        DX[b].bits = DX[src].bits;
+        DX[b].gen = DX[src].gen;
+        wrptr(arg(2), b);
+        return 0;
+    }
+    if (m == "GetCaps") {
+        let p = arg(1);
+        if (p != 0) {
+            let n = (unsigned long)rd32(p);
+            if (n < 8 || n > 0x100) n = 96;
+            mem_fill(p + 4, 0, n - 4);
+            wr32(p + 4, 0x0f);
+            wr32(p + 8, 100);
+            wr32(p + 12, 100000);
+        }
+        return 0;
+    }
+    if (m == "GetSpeakerConfig") {
+        wr32(arg(1), 4);
+        return 0;
+    }
+    return 0;
+}
+
+fn dsbuf_method(): unsigned long {
+    let m = dx_method();
+    let r = dx_iunknown(m);
+    if (r >= 0) return (unsigned long)r;
+    let s = dx_self();
+    if (!DX.has(s)) return 0x80070057;
+    if (m == "QueryInterface") {
+        DX[s].ref += 1;
+        wrptr(arg(2), s);
+        return 0;
+    }
+    if (m == "GetCaps") {
+        let p = arg(1);
+        wr32(p + 4, DX[s].primary ? (unsigned long)1 : (unsigned long)0);
+        wr32(p + 8, (unsigned long)DX[s].bytes);
+        return 0;
+    }
+    if (m == "Lock") {
+        let size = DX[s].bytes;
+        let off = (int)arg32(1);
+        let n = (int)arg32(2);
+        let flags = arg32(7);
+        if ((flags & 1) != 0) off = ds_position(DX[s]);
+        if ((flags & 2) != 0 || n > size) n = size;
+        if (off >= size) off = 0;
+        let first = n;
+        if (off + n > size) first = size - off;
+        wrptr(arg(3), DX[s].pixels + (unsigned long)off);
+        wr32(arg(4), (unsigned long)first);
+        if (arg(5) != 0) wrptr(arg(5), first < n ? DX[s].pixels : (unsigned long)0);
+        if (arg(6) != 0) wr32(arg(6), (unsigned long)(n - first));
+        return 0;
+    }
+    if (m == "Unlock") {
+        DX[s].gen += 1;
+        return 0;
+    }
+    if (m == "GetCurrentPosition") {
+        let pos = ds_position(DX[s]);
+        if (DX[s].playing && !DX[s].looping && pos >= DX[s].bytes) {
+            DX[s].playing = false;
+            DX[s].stop_pos = 0;
+            pos = 0;
+        }
+        if (arg(1) != 0) wr32(arg(1), (unsigned long)pos);
+        if (arg(2) != 0) {
+            let ahead = (int)(ds_byte_rate(DX[s]) / 100.0);
+            wr32(arg(2), (unsigned long)((pos + ahead) % (DX[s].bytes < 1 ? 1 : DX[s].bytes)));
+        }
+        return 0;
+    }
+    if (m == "SetCurrentPosition") {
+        DX[s].stop_pos = (int)arg32(1);
+        if (DX[s].playing) DX[s].play_ms = now_ms() - (float)arg32(1) / ds_byte_rate(DX[s]) * 1000.0;
+        return 0;
+    }
+    if (m == "GetStatus") {
+        let st: unsigned long = 0;
+        if (DX[s].playing) {
+            if (!DX[s].looping && ds_position(DX[s]) >= DX[s].bytes) DX[s].playing = false;
+            else st = DX[s].looping ? (unsigned long)5 : (unsigned long)1;
+        }
+        wr32(arg(1), st);
+        return 0;
+    }
+    if (m == "Play") {
+        let looping = (arg32(3) & 1) != 0;
+        DX[s].playing = true;
+        DX[s].looping = looping;
+        DX[s].play_ms = now_ms() - (float)DX[s].stop_pos / ds_byte_rate(DX[s]) * 1000.0;
+        // a static sound: hand its samples to the mixer
+        if (!DX[s].primary && !looping) {
+            let id = snd_load("ds:" + hex(DX[s].pixels) + ":" + (string)DX[s].gen, ds_wav(DX[s]));
+            DX[s].voice = snd_play(id, false, DX[s].volume);
+        } else if (!DX[s].primary && DX[s].bytes <= 4 * 1024 * 1024 && DX[s].gen <= 1) {
+            let id = snd_load("ds:" + hex(DX[s].pixels) + ":" + (string)DX[s].gen, ds_wav(DX[s]));
+            DX[s].voice = snd_play(id, true, DX[s].volume);
+        }
+        return 0;
+    }
+    if (m == "Stop") {
+        DX[s].stop_pos = ds_position(DX[s]);
+        DX[s].playing = false;
+        if (DX[s].voice != 0) gfx.stop(DX[s].voice);
+        DX[s].voice = 0;
+        return 0;
+    }
+    if (m == "SetFormat") {
+        ds_set_format(s, arg(1));
+        return 0;
+    }
+    if (m == "GetFormat") {
+        let p = arg(1);
+        if (p != 0) {
+            wr16(p, 1);
+            wr16(p + 2, (unsigned long)DX[s].chans);
+            wr32(p + 4, (unsigned long)DX[s].rate);
+            wr32(p + 8, (unsigned long)ds_byte_rate(DX[s]));
+            wr16(p + 12, (unsigned long)(DX[s].chans * DX[s].bits / 8));
+            wr16(p + 14, (unsigned long)DX[s].bits);
+        }
+        if (arg(3) != 0) wr32(arg(3), 18);
+        return 0;
+    }
+    if (m == "SetVolume") {
+        // hundredths of a decibel, 0 = full, -10000 = silent
+        let db = (int)sx32(arg(1));
+        let v = 255 + db * 255 / 3000;
+        DX[s].volume = v < 0 ? 0 : (v > 255 ? 255 : v);
+        return 0;
+    }
+    if (m == "GetVolume" || m == "GetPan") {
+        wr32(arg(1), 0);
+        return 0;
+    }
+    if (m == "GetFrequency") {
+        wr32(arg(1), (unsigned long)DX[s].rate);
+        return 0;
+    }
+    if (m == "SetFrequency") {
+        if (arg32(1) != 0) DX[s].rate = (int)arg32(1);
+        return 0;
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------ BASS
+
+struct BassChan {
+    kind: int;
+    sound: int;
+    voice: int;
+    looped: bool;
+    volume: int;
+    start_ms: float;
+    secs: float;
+    bytes: long;
+    playing: bool;
+}
+
+let BASS: map[unsigned long]BassChan;
+let BASS_NEXT: unsigned long = 0x10001;
+
+fn wav_seconds(d: string): float {
+    if (len(d) < 44 || !d.starts_with("RIFF")) return 0.0;
+    let rate = (float)b32(d, 28);
+    let at = 12;
+    while (at + 8 <= len(d)) {
+        let id = d.substring(at, 4);
+        let n = (int)b32(d, at + 4);
+        if (id == "data") return rate > 0.0 ? (float)n / rate : 0.0;
+        at += 8 + n + (n & 1);
+    }
+    return 0.0;
+}
+
+fn bass_new(kind: int, data: string, key: string, looped: bool): unsigned long {
+    let h = BASS_NEXT;
+    BASS_NEXT += 1;
+    let c: BassChan;
+    c.kind = kind;
+    c.sound = snd_load(key, data);
+    c.looped = looped;
+    c.volume = 255;
+    c.secs = wav_seconds(data);
+    c.bytes = (long)len(data);
+    BASS[h] = c;
+    if (c.sound == 0 && len(data) > 0) dx_log_once("bass:" + key, "[bass] " + key + " is not a WAV file; it stays silent");
+    return h;
+}
+
+// BASS file arguments: (mem, file, offset QWORD, length)
+fn bass_data(mem: bool, file: unsigned long, off: unsigned long, n: unsigned long, flags: unsigned long, key: *string): string {
+    if (mem) {
+        *key = "bassmem:" + hex(file) + ":" + (string)n;
+        return mem_read_str(file + off, n);
+    }
+    let name = (flags & 0x80000000) != 0 ? read_wstr_n(file, -1) : read_cstr(file, 1024);
+    let path = full_path(name);
+    *key = lower(path);
+    let d = fs_get(path);
+    if (off > 0 && off < (unsigned long)len(d)) d = d.substring((int)off, -1);
+    if (n > 0 && n < (unsigned long)len(d)) d = d.substring(0, (int)n);
+    return d;
+}
+
+fn reg_bass() {
+    let b = "bass";
+    BASS.clear();
+    BASS_NEXT = 0x10001;
+    api(b, "BASS_Init", 5, fn (): unsigned long { return 1; });
+    api(b, "BASS_Free", 0, fn (): unsigned long {
+        snd_stop_all();
+        BASS.clear();
+        return 1;
+    });
+    api(b, "BASS_GetVersion", 0, fn (): unsigned long { return 0x02040000; });
+    api(b, "BASS_ErrorGetCode", 0, fn (): unsigned long { return 0; });
+    for (nm in ["BASS_Start", "BASS_Stop", "BASS_Pause", "BASS_Apply3D"]) {
+        api(b, nm, 0, fn (): unsigned long {
+            if (API_FN == "BASS_Stop" || API_FN == "BASS_Pause") snd_stop_all();
+            return 1;
+        });
+    }
+    for (nm in ["BASS_SetConfig", "BASS_SetConfigPtr"]) {
+        api(b, nm, 2, fn (): unsigned long { return 1; });
+    }
+    api(b, "BASS_GetConfig", 1, fn (): unsigned long { return 0; });
+    api(b, "BASS_SetVolume", 1, fn (): unsigned long {
+        let v: float = argf32(0);
+        if (AUDIO_USED || v >= 0.0) gfx.volume((int)(v * 255.0));
+        return 1;
+    });
+    api(b, "BASS_GetVolume", 0, fn (): unsigned long { return ret_float(1.0); });
+    api(b, "BASS_GetInfo", 1, fn (): unsigned long {
+        mem_fill(arg(0), 0, 64);
+        wr32(arg(0) + 4, 44100);
+        return 1;
+    });
+    for (nm in ["BASS_GetDevice", "BASS_GetCPU"]) {
+        api(b, nm, 0, fn (): unsigned long { return 0; });
+    }
+    api(b, "BASS_SetDevice", 1, fn (): unsigned long { return 1; });
+    api(b, "BASS_GetDeviceInfo", 2, fn (): unsigned long {
+        if (arg32(0) != 1) return 0;
+        let p = arg(1);
+        let ps = ptr_size();
+        let s = heap_alloc(32, true);
+        write_cstr(s, "Default");
+        wrptr(p, s);
+        wrptr(p + ps, s);
+        wr32(p + ps * 2, 7);
+        return 1;
+    });
+    api(b, "BASS_PluginLoad", 2, fn (): unsigned long { return 0; });
+    api(b, "BASS_PluginFree", 1, fn (): unsigned long { return 1; });
+    api(b, "BASS_StreamCreateFile", PE64 ? 5 : 7, fn (): unsigned long {
+        let key: string = "";
+        let off = PE64 ? arg(2) : (arg32(2) | (arg32(3) << 32));
+        let n = PE64 ? arg(3) : (arg32(4) | (arg32(5) << 32));
+        let flags = arg32(PE64 ? 4 : 6);
+        let d = bass_data(arg32(0) != 0, arg(1), off, n, flags, &key);
+        if (len(d) == 0) return 0;
+        return bass_new(1, d, key, (flags & 4) != 0);
+    });
+    api(b, "BASS_SampleLoad", PE64 ? 6 : 7, fn (): unsigned long {
+        let key: string = "";
+        let off = PE64 ? arg(2) : (arg32(2) | (arg32(3) << 32));
+        let n = arg32(PE64 ? 3 : 4);
+        let flags = arg32(PE64 ? 5 : 6);
+        let d = bass_data(arg32(0) != 0, arg(1), off, n, flags, &key);
+        if (len(d) == 0) return 0;
+        return bass_new(2, d, key, (flags & 4) != 0);
+    });
+    api(b, "BASS_MusicLoad", PE64 ? 6 : 7, fn (): unsigned long {
+        let key: string = "";
+        let off = PE64 ? arg(2) : (arg32(2) | (arg32(3) << 32));
+        let n = arg32(PE64 ? 3 : 4);
+        let flags = arg32(PE64 ? 4 : 5);
+        let d = bass_data(arg32(0) != 0, arg(1), off, n, flags, &key);
+        if (len(d) == 0) return 0;
+        return bass_new(3, d, key, (flags & 4) != 0);
+    });
+    for (nm in ["BASS_StreamCreate", "BASS_StreamCreateFileUser"]) {
+        api(b, nm, nm == "BASS_StreamCreate" ? 5 : 4, fn (): unsigned long { return bass_new(1, "", "user", false); });
+    }
+    api(b, "BASS_StreamCreateURL", 5, fn (): unsigned long { return 0; });
+    api(b, "BASS_SampleGetChannel", 2, fn (): unsigned long {
+        let s = arg32(0);
+        if (!BASS.has(s)) return 0;
+        let h = BASS_NEXT;
+        BASS_NEXT += 1;
+        let c = BASS[s];
+        c.kind = 4;
+        c.voice = 0;
+        c.playing = false;
+        BASS[h] = c;
+        return h;
+    });
+    for (nm in ["BASS_StreamFree", "BASS_SampleFree", "BASS_MusicFree", "BASS_ChannelFree"]) {
+        api(b, nm, 1, fn (): unsigned long {
+            let h = arg32(0);
+            if (BASS.has(h) && BASS[h].voice != 0) gfx.stop(BASS[h].voice);
+            BASS.remove(h);
+            return 1;
+        });
+    }
+    api(b, "BASS_ChannelPlay", 2, fn (): unsigned long {
+        let h = arg32(0);
+        if (!BASS.has(h)) return 0;
+        if (BASS[h].voice != 0 && arg32(1) == 0 && BASS[h].playing) return 1;
+        if (BASS[h].voice != 0) gfx.stop(BASS[h].voice);
+        BASS[h].voice = snd_play(BASS[h].sound, BASS[h].looped, BASS[h].volume);
+        BASS[h].playing = true;
+        BASS[h].start_ms = now_ms();
+        return 1;
+    });
+    for (nm in ["BASS_ChannelStop", "BASS_ChannelPause", "BASS_SampleStop"]) {
+        api(b, nm, 1, fn (): unsigned long {
+            let h = arg32(0);
+            if (BASS.has(h)) {
+                if (BASS[h].voice != 0) gfx.stop(BASS[h].voice);
+                BASS[h].voice = 0;
+                BASS[h].playing = false;
+            }
+            return 1;
+        });
+    }
+    api(b, "BASS_ChannelIsActive", 1, fn (): unsigned long {
+        let h = arg32(0);
+        if (!BASS.has(h) || !BASS[h].playing) return 0;
+        if (!BASS[h].looped && BASS[h].secs > 0.0 && now_ms() - BASS[h].start_ms > BASS[h].secs * 1000.0) {
+            BASS[h].playing = false;
+            return 0;
+        }
+        return 1;
+    });
+    api(b, "BASS_ChannelSetAttribute", 3, fn (): unsigned long {
+        let h = arg32(0);
+        let v: float = argf32(2);
+        if (BASS.has(h) && arg32(1) == 2) BASS[h].volume = v <= 0.0 ? 0 : (v >= 1.0 ? 255 : (int)(v * 255.0));
+        return 1;
+    });
+    api(b, "BASS_ChannelGetAttribute", 3, fn (): unsigned long {
+        let h = arg32(0);
+        let v: float = BASS.has(h) ? (float)BASS[h].volume / 255.0 : 1.0;
+        if (arg32(1) == 2 && arg(2) != 0) wr32(arg(2), (unsigned long)bits((float32)v));
+        else if (arg(2) != 0) wr32(arg(2), 0);
+        return 1;
+    });
+    api(b, "BASS_ChannelSlideAttribute", 4, fn (): unsigned long { return 1; });
+    api(b, "BASS_ChannelIsSliding", 2, fn (): unsigned long { return 0; });
+    api(b, "BASS_ChannelFlags", 3, fn (): unsigned long {
+        let h = arg32(0);
+        if (!BASS.has(h)) return 0xffffffff;
+        let mask = arg32(2);
+        if ((mask & 4) != 0) BASS[h].looped = (arg32(1) & 4) != 0;
+        return BASS[h].looped ? (unsigned long)4 : (unsigned long)0;
+    });
+    api(b, "BASS_ChannelGetLength", PE64 ? 2 : 2, fn (): unsigned long {
+        let h = arg32(0);
+        if (!BASS.has(h)) return 0;
+        let v = (unsigned long)BASS[h].bytes;
+        API_SET_HI = true;
+        API_HI = v >> 32;
+        return v;
+    });
+    api(b, "BASS_ChannelGetPosition", 2, fn (): unsigned long {
+        let h = arg32(0);
+        API_SET_HI = true;
+        API_HI = 0;
+        if (!BASS.has(h) || !BASS[h].playing || BASS[h].secs <= 0.0) return 0;
+        let t = (now_ms() - BASS[h].start_ms) / 1000.0;
+        if (BASS[h].looped) t = t - floor(t / BASS[h].secs) * BASS[h].secs;
+        if (t > BASS[h].secs) t = BASS[h].secs;
+        return (unsigned long)(t / BASS[h].secs * (float)BASS[h].bytes);
+    });
+    api(b, "BASS_ChannelSetPosition", PE64 ? 3 : 4, fn (): unsigned long { return 1; });
+    api(b, "BASS_ChannelBytes2Seconds", PE64 ? 2 : 3, fn (): unsigned long {
+        let h = arg32(0);
+        let n = PE64 ? arg(1) : (arg32(1) | (arg32(2) << 32));
+        if (!BASS.has(h) || BASS[h].bytes <= 0) return ret_double(0.0);
+        return ret_double(BASS[h].secs * (float)n / (float)BASS[h].bytes);
+    });
+    api(b, "BASS_ChannelSeconds2Bytes", PE64 ? 2 : 3, fn (): unsigned long {
+        let h = arg32(0);
+        let secs: float = PE64 ? argf(1) : argf(1);
+        API_SET_HI = true;
+        API_HI = 0;
+        if (!BASS.has(h) || BASS[h].secs <= 0.0) return 0;
+        return (unsigned long)(secs / BASS[h].secs * (float)BASS[h].bytes);
+    });
+    api(b, "BASS_ChannelGetLevel", 1, fn (): unsigned long { return 0; });
+    api(b, "BASS_ChannelGetData", 3, fn (): unsigned long { return 0xffffffff; });
+    api(b, "BASS_ChannelSetSync", PE64 ? 5 : 6, fn (): unsigned long { return 1; });
+    api(b, "BASS_ChannelRemoveSync", 2, fn (): unsigned long { return 1; });
+    api(b, "BASS_ChannelSetFX", 3, fn (): unsigned long { return 0; });
+    api(b, "BASS_ChannelRemoveFX", 2, fn (): unsigned long { return 1; });
+    api(b, "BASS_ChannelSetDSP", 4, fn (): unsigned long { return 0; });
+    api(b, "BASS_ChannelRemoveDSP", 2, fn (): unsigned long { return 1; });
+    api(b, "BASS_ChannelGetInfo", 2, fn (): unsigned long {
+        mem_fill(arg(1), 0, PE64 ? 48 : 32);
+        wr32(arg(1), 44100);
+        wr32(arg(1) + 4, 2);
+        return 1;
+    });
+    api(b, "BASS_ChannelGetDevice", 1, fn (): unsigned long { return 1; });
+    api(b, "BASS_ChannelUpdate", 2, fn (): unsigned long { return 1; });
+    api(b, "BASS_Update", 1, fn (): unsigned long { return 1; });
+    api(b, "BASS_SampleGetInfo", 2, fn (): unsigned long { return 1; });
+    api(b, "BASS_SampleSetInfo", 2, fn (): unsigned long { return 1; });
+    api(b, "BASS_StreamGetFilePosition", 2, fn (): unsigned long {
+        API_SET_HI = true;
+        API_HI = 0;
+        return 0;
+    });
+    api(b, "BASS_ChannelGetTags", 2, fn (): unsigned long { return 0; });
+    api(b, "BASS_Set3DFactors", 3, fn (): unsigned long { return 1; });
+    api(b, "BASS_Set3DPosition", 4, fn (): unsigned long { return 1; });
+    api(b, "BASS_ChannelSet3DAttributes", 7, fn (): unsigned long { return 1; });
+    api(b, "BASS_ChannelSet3DPosition", 4, fn (): unsigned long { return 1; });
+    api(b, "BASS_RecordInit", 1, fn (): unsigned long { return 0; });
+    api(b, "BASS_RecordFree", 0, fn (): unsigned long { return 1; });
+}
+
+// ------------------------------------------------------------ entry points
+
+fn reg_dx() {
+    dx_reset();
+    let d = "ddraw";
+    api(d, "DirectDrawCreate", 3, fn (): unsigned long {
+        if (arg(1) == 0) return 0x80070057;
+        wrptr(arg(1), dd_new(1));
+        return 0;
+    });
+    api(d, "DirectDrawCreateEx", 4, fn (): unsigned long {
+        if (arg(1) == 0) return 0x80070057;
+        wrptr(arg(1), dd_new(7));
+        return 0;
+    });
+    for (nm in ["DirectDrawEnumerateA", "DirectDrawEnumerateW"]) {
+        api(d, nm, 2, fn (): unsigned long {
+            if (arg(0) == 0) return 0;
+            let desc = heap_alloc(64, true);
+            write_cstr(desc, "Primary Display Driver");
+            let name = heap_alloc(16, true);
+            write_cstr(name, "display");
+            call_guest3(arg(0), 0, desc, name);
+            return 0;
+        });
+    }
+    for (nm in ["DirectDrawEnumerateExA", "DirectDrawEnumerateExW"]) {
+        api(d, nm, 3, fn (): unsigned long {
+            if (arg(0) == 0) return 0;
+            let desc = heap_alloc(64, true);
+            write_cstr(desc, "Primary Display Driver");
+            let name = heap_alloc(16, true);
+            write_cstr(name, "display");
+            let a: []unsigned long = [0, desc, name, arg(1), 0];
+            call_guest(arg(0), a);
+            return 0;
+        });
+    }
+    api(d, "DirectDrawCreateClipper", 3, fn (): unsigned long {
+        let c = dx_new(DX_CLIP, clip_vtable(), 0x40);
+        if (arg(1) != 0) wrptr(arg(1), c);
+        return 0;
+    });
+    let s = "dsound";
+    for (nm in ["DirectSoundCreate", "DirectSoundCreate8", "#1"]) {
+        api(s, nm, 3, fn (): unsigned long {
+            if (arg(1) == 0) return 0x80070057;
+            wrptr(arg(1), dx_new(DX_DS, ds_vtable(), 0x40));
+            return 0;
+        });
+    }
+    for (nm in ["DirectSoundEnumerateA", "DirectSoundEnumerateW"]) {
+        api(s, nm, 2, fn (): unsigned long { return 0; });
+    }
+    api(s, "DirectSoundCaptureCreate", 3, fn (): unsigned long { return 0x88780078; });
+    api(s, "DirectSoundCaptureCreate8", 3, fn (): unsigned long { return 0x88780078; });
+    reg_bass();
+}

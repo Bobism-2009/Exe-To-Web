@@ -1,0 +1,179 @@
+// Little-endian helpers over binary-safe strings, plus small text helpers.
+
+fn b8(s: string, o: int): unsigned int {
+    return (unsigned int)(unsigned char)s[o];
+}
+
+fn b16(s: string, o: int): unsigned int {
+    return b8(s, o) | (b8(s, o + 1) << 8);
+}
+
+fn b32(s: string, o: int): unsigned int {
+    return b8(s, o) | (b8(s, o + 1) << 8) | (b8(s, o + 2) << 16) | (b8(s, o + 3) << 24);
+}
+
+fn b64(s: string, o: int): unsigned long {
+    return (unsigned long)b32(s, o) | ((unsigned long)b32(s, o + 4) << 32);
+}
+
+fn put8(s: *string, v: unsigned int) {
+    *s += (char)(v & 0xff);
+}
+
+fn put16(s: *string, v: unsigned int) {
+    put8(s, v);
+    put8(s, v >> 8);
+}
+
+fn put32(s: *string, v: unsigned int) {
+    put16(s, v);
+    put16(s, v >> 16);
+}
+
+fn lower(s: string): string {
+    let out: string = s;
+    let i = 0;
+    let n = len(out);
+    while (i < n) {
+        let c = out[i];
+        if (c >= 'A' && c <= 'Z') out[i] = (char)(c + 32);
+        i += 1;
+    }
+    return out;
+}
+
+fn upper(s: string): string {
+    let out: string = s;
+    let i = 0;
+    let n = len(out);
+    while (i < n) {
+        let c = out[i];
+        if (c >= 'a' && c <= 'z') out[i] = (char)(c - 32);
+        i += 1;
+    }
+    return out;
+}
+
+fn hex(v: unsigned long): string {
+    return f"{v:x}";
+}
+
+fn hex8(v: unsigned long): string {
+    let s: string = f"{v:x}";
+    while (len(s) < 8) s = "0" + s;
+    return s;
+}
+
+// Last path component, accepting both slash styles.
+fn base_name(p: string): string {
+    let i = len(p) - 1;
+    while (i >= 0) {
+        if (p[i] == '/' || p[i] == '\\') return p.substring(i + 1, -1);
+        i -= 1;
+    }
+    return p;
+}
+
+fn ends_with_ci(s: string, suffix: string): bool {
+    if (len(suffix) > len(s)) return false;
+    return lower(s.substring(len(s) - len(suffix), -1)) == lower(suffix);
+}
+
+fn starts_with_ci(s: string, prefix: string): bool {
+    if (len(prefix) > len(s)) return false;
+    return lower(s.substring(0, len(prefix))) == lower(prefix);
+}
+
+fn replace_all(s: string, from: string, to: string): string {
+    if (len(from) == 0) return s;
+    let out: string = "";
+    let i = 0;
+    let n = len(s);
+    let m = len(from);
+    while (i < n) {
+        if (i + m <= n && s.substring(i, m) == from) {
+            out += to;
+            i += m;
+        } else {
+            out += s[i];
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// Case-insensitive glob with * and ?.
+fn glob_match(pat: string, name: string): bool {
+    let p = lower(pat);
+    let s = lower(name);
+    if (p == "*" || p == "*.*") return true;
+    let pi = 0;
+    let si = 0;
+    let star = -1;
+    let mark = 0;
+    let pn = len(p);
+    let sn = len(s);
+    while (si < sn) {
+        if (pi < pn && (p[pi] == '?' || p[pi] == s[si])) {
+            pi += 1;
+            si += 1;
+        } else if (pi < pn && p[pi] == '*') {
+            star = pi;
+            pi += 1;
+            mark = si;
+        } else if (star >= 0) {
+            pi = star + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pn && p[pi] == '*') pi += 1;
+    return pi == pn;
+}
+
+// UTF-16LE bytes -> UTF-8 text (BMP + surrogate pairs).
+fn utf8_of_code(c: unsigned int): string {
+    let o: string = "";
+    if (c < 0x80) {
+        o += (char)c;
+    } else if (c < 0x800) {
+        o += (char)(0xc0 | (c >> 6));
+        o += (char)(0x80 | (c & 0x3f));
+    } else if (c < 0x10000) {
+        o += (char)(0xe0 | (c >> 12));
+        o += (char)(0x80 | ((c >> 6) & 0x3f));
+        o += (char)(0x80 | (c & 0x3f));
+    } else {
+        o += (char)(0xf0 | (c >> 18));
+        o += (char)(0x80 | ((c >> 12) & 0x3f));
+        o += (char)(0x80 | ((c >> 6) & 0x3f));
+        o += (char)(0x80 | (c & 0x3f));
+    }
+    return o;
+}
+
+// UTF-8 text -> list of code points (invalid bytes pass through as Latin-1).
+fn utf8_codes(s: string): []unsigned int {
+    let out: []unsigned int;
+    let i = 0;
+    let n = len(s);
+    while (i < n) {
+        let c = b8(s, i);
+        if (c >= 0xf0 && i + 3 < n) {
+            out.push(((c & 7) << 18) | ((b8(s, i + 1) & 0x3f) << 12) | ((b8(s, i + 2) & 0x3f) << 6) | (b8(s, i + 3) & 0x3f));
+            i += 4;
+        } else if (c >= 0xe0 && i + 2 < n) {
+            out.push(((c & 15) << 12) | ((b8(s, i + 1) & 0x3f) << 6) | (b8(s, i + 2) & 0x3f));
+            i += 3;
+        } else if (c >= 0xc0 && i + 1 < n) {
+            out.push(((c & 31) << 6) | (b8(s, i + 1) & 0x3f));
+            i += 2;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    return out;
+}

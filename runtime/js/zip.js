@@ -11,14 +11,15 @@ function put32(o, v) {
   o.push(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff);
 }
 
-async function inflateRaw(data) {
+export async function inflateRaw(data) {
   if (typeof DecompressionStream !== "undefined") {
     const ds = new DecompressionStream("deflate-raw");
     const ab = await new Response(new Blob([data]).stream().pipeThrough(ds)).arrayBuffer();
     return new Uint8Array(ab);
   }
-  // Node fallback
-  const zlib = await import("node:zlib");
+  // Node fallback. Hidden from browser bundlers, which have DecompressionStream.
+  const load = new Function("return import(arguments[0])");
+  const zlib = await load("node:zlib");
   return new Promise((resolve, reject) => {
     zlib.inflateRaw(Buffer.from(data), (err, out) => {
       if (err) reject(err);

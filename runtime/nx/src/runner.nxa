@@ -1,0 +1,95 @@
+// Load a program and run it to the end (native) or step it from the UI (wasm).
+
+let RUN_ACTIVE: bool = false;
+let RUN_DONE_MSG: string = "";
+
+// Load and prepare a program. false (with a message printed) on failure.
+fn run_start(data: string, file_name: string, args: []string): bool {
+    RUN_ACTIVE = false;
+    HOST_STOP = false;
+    let pkg = load_program_bytes(data, file_name);
+    if (!pkg.ok) {
+        host_print("error: " + pkg.err + "\n");
+        return false;
+    }
+    PROGRAM_ARGS = args;
+    gui_reset();
+    if (!load_package(pkg)) {
+        host_print("error: " + LOAD_ERR + "\n");
+        return false;
+    }
+    save_load();
+    RUN_ACTIVE = true;
+    if (CPU_STOP != STOP_NONE) {
+        run_finish();
+        return false;
+    }
+    return true;
+}
+
+// Run scheduler rounds for up to budget_ms. Returns false when the program ended.
+fn run_some(budget_ms: float): bool {
+    if (!RUN_ACTIVE) return false;
+    let until = now_ms() + budget_ms;
+    while (true) {
+        if (!sched_round()) {
+            run_finish();
+            return false;
+        }
+        if (now_ms() >= until) {
+            save_flush(false);
+            return true;
+        }
+    }
+    return true;
+}
+
+fn run_finish() {
+    if (!RUN_ACTIVE) return;
+    RUN_ACTIVE = false;
+    save_flush(true);
+    if (CPU_STOP == STOP_FAULT || CPU_STOP == STOP_BADOP) {
+        let at = "0x" + hex(RIP);
+        let mi = module_index_of_addr(RIP);
+        if (mi >= 0) at += " (" + MODS[mi].name + "+0x" + hex(RIP - MODS[mi].base) + ")";
+        host_print("\n[" + (CPU_STOP == STOP_FAULT ? "fault" : "unsupported") + "] " + CPU_MSG + " at " + at + "\n");
+        host_print(" eax=0x" + hex(R[0]) + " ebx=0x" + hex(R[3]) + " ecx=0x" + hex(R[1]) + " edx=0x" + hex(R[2]) + "\n");
+        host_print(" esi=0x" + hex(R[6]) + " edi=0x" + hex(R[7]) + " ebp=0x" + hex(R[5]) + " esp=0x" + hex(R[4]) + "\n");
+        let cebp = rd32(R[5]);
+        if (cebp > 0x10000) {
+            let k = 0;
+            while (k < 8) {
+                host_print("  cf-" + hex((unsigned long)(0x20 - k * 4)) + "=0x" + hex(rd32(cebp - 0x20 + (unsigned long)(k * 4))) + "\n");
+                k += 1;
+            }
+            let saved = rd32(cebp - 0x10);
+            if (saved > 0x10000) {
+                host_print("  this+0=0x" + hex(rd32(saved)) + " this+2c=0x" + hex(rd32(saved + 0x2c)) + " this+b0=0x" + hex(rd32(saved + 0xb0)) + " this+c=0x" + hex(rd32(saved + 0xc)) + "\n");
+            }
+        }
+        let si = 0;
+        while (si < 12) {
+            let slot = (R[5] + (unsigned long)(si * 4)) & 0xffffffff;
+            let w = (unsigned long)rd32(slot);
+            let who = "";
+            let sm = module_index_of_addr(w);
+            if (sm >= 0) who = " " + MODS[sm].name + "+0x" + hex(w - MODS[sm].base);
+            host_print("  [ebp+" + (string)(si * 4) + "] 0x" + hex(w) + who + "\n");
+            si += 1;
+        }
+        EXIT_CODE = CPU_STOP == STOP_FAULT ? (unsigned long)0xc0000005 : (unsigned long)0xc000001d;
+    } else if (HOST_STOP && !EXITING) {
+        host_print("\n[stopped]\n");
+    } else if (!EXITING) {
+        if (CPU_STOP == STOP_EXIT && len(CPU_MSG) > 0) host_print("\n[" + CPU_MSG + "]\n");
+        host_print("\n[exit code=" + (string)(long)sx32(EXIT_CODE & 0xffffffff) + "]\n");
+    }
+    gui_finish();
+}
+
+// Native: run to completion. Returns the exit code.
+fn run_to_end(data: string, file_name: string, args: []string): int {
+    if (!run_start(data, file_name, args)) return 1;
+    while (run_some(100.0)) {}
+    return (int)(EXIT_CODE & 0xff);
+}

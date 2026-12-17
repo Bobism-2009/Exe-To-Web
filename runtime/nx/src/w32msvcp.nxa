@@ -1,0 +1,425 @@
+// msvcp140: the C++ standard library's exported iostream pieces, backed by the
+// CRT's FILEs and the console. Inline template code in the program does most
+// of the work; these are the out-of-line members it calls (x64 names; lookups
+// ignore case).
+
+let MP_IOS_SBUF: map[unsigned long]unsigned long;
+let MP_SBUF_FILE: map[unsigned long]unsigned long;
+let MP_LATEST_SBUF: unsigned long = 0;
+let MP_LOCALE_SEQ: unsigned long = 1;
+let MP_FACET: unsigned long = 0;
+let MP_LOCALE: unsigned long = 0;
+
+fn mp_init_data() {
+    MP_IOS_SBUF.clear();
+    MP_SBUF_FILE.clear();
+    MP_LATEST_SBUF = 0;
+    MP_LOCALE_SEQ = 1;
+    MP_FACET = heap_alloc(0x40, true);
+    MP_LOCALE = heap_alloc(0x20, true);
+    wrptr(MP_LOCALE, MP_FACET);
+    api_data("msvcp", "?id@?$ctype@D@std@@2V0locale@2@A", heap_alloc(0x10, true));
+    api_data("msvcp", "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A", heap_alloc(0x10, true));
+}
+
+// ios state lives at a version-dependent offset; set the bits in the usual slots
+fn mp_set_state_at(self: unsigned long, off: unsigned long, bits: unsigned long, merge: bool) {
+    let prev = merge ? (unsigned long)rd32(self + off) : (unsigned long)0;
+    wr32(self + off, prev | bits);
+}
+
+fn mp_set_state(self: unsigned long, bits: unsigned long, merge: bool) {
+    if (self < 0x10000 || (self >= STUB_BASE && self < STUB_END)) return;
+    mp_set_state_at(self, 8, bits, merge);
+    mp_set_state_at(self, 0x10, bits, merge);
+    mp_set_state_at(self, 0x18, bits, merge);
+    mp_set_state_at(self, 0x20, bits, merge);
+}
+
+fn mp_bind(self: unsigned long, sb: unsigned long) {
+    if (self == 0) return;
+    MP_IOS_SBUF[self] = sb;
+    if (sb == 0 || self < 0x10000 || (self >= STUB_BASE && self < STUB_END)) return;
+    // the usual rdbuf slots, so inline code that reads it finds the buffer
+    wrptr(self + 0x40, sb);
+    wrptr(self + 0x48, sb);
+    wrptr(self + 0x50, sb);
+    wrptr(self + 0x58, sb);
+    wrptr(self + 0x60, sb);
+}
+
+// the FILE behind a stream buffer or stream (0 = console)
+fn mp_file_of_sbuf(sb: unsigned long): unsigned long {
+    if (sb != 0 && MP_SBUF_FILE.has(sb) && CFILES.has(MP_SBUF_FILE[sb])) return MP_SBUF_FILE[sb];
+    return 0;
+}
+
+fn mp_file_of_ios(self: unsigned long): unsigned long {
+    if (!MP_IOS_SBUF.has(self)) return 0;
+    return mp_file_of_sbuf(MP_IOS_SBUF[self]);
+}
+
+// next character without taking it: -1 end of input, -2 wait for console input
+fn mp_peek(fp: unsigned long): int {
+    if (fp != 0) {
+        if (CFILES[fp].unget >= 0) return CFILES[fp].unget;
+        let s = cfile_read(fp, 1);
+        if (len(s) == 0) return -1;
+        CFILES[fp].unget = (int)b8(s, 0);
+        return CFILES[fp].unget;
+    }
+    if (len(STDIN_BUF) == 0) {
+        if (STDIN_EOF) return -1;
+        if (!stdin_need_any()) return -2;
+        if (len(STDIN_BUF) == 0) return -1;
+    }
+    return (int)b8(STDIN_BUF, 0);
+}
+
+fn mp_take(fp: unsigned long): int {
+    let c = mp_peek(fp);
+    if (c < 0) return c;
+    if (fp != 0) CFILES[fp].unget = -1;
+    else STDIN_BUF = STDIN_BUF.substring(1, -1);
+    return c;
+}
+
+fn mp_is_space(c: int): bool {
+    return c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d || c == 0x0c || c == 0x0b;
+}
+
+fn mp_throw(what: string) {
+    con_write("\n" + what + "\n");
+    process_exit(3, "abort", false);
+}
+
+fn reg_msvcp() {
+    let m = "msvcp";
+    let sb = "@?$basic_streambuf@DU?$char_traits@D@std@@@std@@";
+    let os = "@?$basic_ostream@DU?$char_traits@D@std@@@std@@";
+    let is = "@?$basic_istream@DU?$char_traits@D@std@@@std@@";
+    let ios = "@?$basic_ios@DU?$char_traits@D@std@@@std@@";
+    // ---- output
+    for (nm in ["?sputn" + sb + "QEAA_JPEBD_J@Z", "?xsputn" + sb + "MEAA_JPEBD_J@Z"]) {
+        api(m, nm, 3, fn (): unsigned long {
+            let buf = arg(1);
+            let n = (long)arg(2);
+            if (buf < 0x10000 || n <= 0) return 0;
+            if (n > 0x1000000) n = 0x1000000;
+            let fp = mp_file_of_sbuf(arg(0));
+            let data = mem_read_str(buf, (unsigned long)n);
+            if (fp != 0) cfile_write(fp, data);
+            else con_write(data);
+            return (unsigned long)n;
+        });
+    }
+    for (nm in ["?sputc" + sb + "QEAAHD@Z", "?overflow" + sb + "MEAAHH@Z"]) {
+        api(m, nm, 2, fn (): unsigned long {
+            let c = arg(1) & 0xff;
+            let s: string = "";
+            s += (char)c;
+            let fp = mp_file_of_sbuf(arg(0));
+            if (fp != 0) cfile_write(fp, s);
+            else con_write(s);
+            return c;
+        });
+    }
+    api(m, "??6" + os + "QEAAAEAV01@H@Z", 2, fn (): unsigned long {
+        con_write((string)(long)sx32(arg(1)));
+        return arg(0);
+    });
+    api(m, "??6" + os + "QEAAAEAV01@I@Z", 2, fn (): unsigned long {
+        con_write((string)(arg(1) & 0xffffffff));
+        return arg(0);
+    });
+    api(m, "??6" + os + "QEAAAEAV01@_J@Z", 2, fn (): unsigned long {
+        con_write((string)(long)arg(1));
+        return arg(0);
+    });
+    api(m, "??6" + os + "QEAAAEAV01@_K@Z", 2, fn (): unsigned long {
+        con_write((string)arg(1));
+        return arg(0);
+    });
+    api(m, "??6" + os + "QEAAAEAV01@N@Z", 2, fn (): unsigned long {
+        let v: float = argf(1);
+        let s: string = nx_fmt_dbl("%g", v);
+        con_write(s);
+        return arg(0);
+    });
+    api(m, "??6" + os + "QEAAAEAV01@_N@Z", 2, fn (): unsigned long {
+        con_write((arg(1) & 0xff) != 0 ? "1" : "0");
+        return arg(0);
+    });
+    // manipulators such as std::endl are passed as functions: call it on the stream
+    api(m, "??6" + os + "QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", 2, fn (): unsigned long {
+        if (arg(1) != 0) return call_guest1(arg(1), arg(0));
+        return arg(0);
+    });
+    api(m, "?put" + os + "QEAAAEAV12@D@Z", 2, fn (): unsigned long {
+        let s: string = "";
+        s += (char)(arg(1) & 0xff);
+        con_write(s);
+        return arg(0);
+    });
+    api(m, "?flush" + os + "QEAAAEAV12@XZ", 1, fn (): unsigned long { return arg(0); });
+    api(m, "?_Osfx" + os + "QEAAXXZ", 1, fn (): unsigned long { return 0; });
+    api(m, "?uncaught_exceptions@std@@YAHXZ", 0, fn (): unsigned long { return 0; });
+    api(m, "?widen" + ios + "QEBADD@Z", 2, fn (): unsigned long { return arg(1) & 0xff; });
+    api(m, "?setstate" + ios + "QEAAXH_N@Z", 3, fn (): unsigned long {
+        mp_set_state(arg(0), arg(1) & 0xffffffff, true);
+        return 0;
+    });
+    api(m, "?clear" + ios + "QEAAXH_N@Z", 3, fn (): unsigned long {
+        mp_set_state(arg(0), arg(1) & 0xffffffff, false);
+        return 0;
+    });
+    // ---- input
+    api(m, "?sgetc" + sb + "QEAAHXZ", 1, fn (): unsigned long {
+        let c = mp_peek(mp_file_of_sbuf(arg(0)));
+        if (c == -2) return api_block();
+        return (unsigned long)(long)c & 0xffffffff;
+    });
+    for (nm in ["?sbumpc" + sb + "QEAAHXZ", "?uflow" + sb + "MEAAHXZ"]) {
+        api(m, nm, 1, fn (): unsigned long {
+            let c = mp_take(mp_file_of_sbuf(arg(0)));
+            if (c == -2) return api_block();
+            return (unsigned long)(long)c & 0xffffffff;
+        });
+    }
+    api(m, "?underflow" + sb + "MEAAHXZ", 1, fn (): unsigned long {
+        let c = mp_peek(mp_file_of_sbuf(arg(0)));
+        if (c == -2) return api_block();
+        return (unsigned long)(long)c & 0xffffffff;
+    });
+    api(m, "?snextc" + sb + "QEAAHXZ", 1, fn (): unsigned long {
+        let fp = mp_file_of_sbuf(arg(0));
+        // both characters must be there before anything is taken
+        let c = mp_peek(fp);
+        if (c == -2) return api_block();
+        if (c < 0) return 0xffffffff;
+        if (fp == 0 && len(STDIN_BUF) < 2 && !STDIN_EOF) {
+            if (!stdin_need_line()) return api_block();
+        }
+        mp_take(fp);
+        let n = mp_peek(fp);
+        if (n == -2) return api_block();
+        return (unsigned long)(long)n & 0xffffffff;
+    });
+    api(m, "?xsgetn" + sb + "MEAA_JPEAD_J@Z", 3, fn (): unsigned long {
+        let fp = mp_file_of_sbuf(arg(0));
+        let buf = arg(1);
+        let count = (long)arg(2);
+        if (count <= 0) return 0;
+        if (fp == 0 && len(STDIN_BUF) == 0 && !STDIN_EOF && !stdin_need_any()) return api_block();
+        let n: long = 0;
+        while (n < count) {
+            let c = mp_take(fp);
+            if (c < 0) break;
+            wr8(buf + (unsigned long)n, (unsigned long)c);
+            n += 1;
+            if (fp == 0 && len(STDIN_BUF) == 0) break;
+        }
+        return (unsigned long)n;
+    });
+    api(m, "?showmanyc" + sb + "MEAA_JXZ", 1, fn (): unsigned long {
+        let fp = mp_file_of_sbuf(arg(0));
+        if (fp == 0) return (unsigned long)len(STDIN_BUF);
+        return mp_peek(fp) >= 0 ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(m, "?_Ipfx" + is + "QEAA_N_N@Z", 2, fn (): unsigned long {
+        let self = arg(0);
+        let fp = mp_file_of_ios(self);
+        let noskip = (arg(1) & 0xff) != 0;
+        while (true) {
+            let c = mp_peek(fp);
+            if (c == -2) return api_block();
+            if (c < 0) {
+                mp_set_state(self, 3, true);
+                return 0;
+            }
+            if (noskip || !mp_is_space(c)) return 1;
+            mp_take(fp);
+        }
+        return 1;
+    });
+    for (nm in ["??5" + is + "QEAAAEAV01@AEAH@Z", "??5" + is + "QEAAAEAV01@AEAI@Z", "??5" + is + "QEAAAEAV01@AEA_J@Z", "??5" + is + "QEAAAEAV01@AEAJ@Z"]) {
+        api(m, nm, 2, fn (): unsigned long {
+            let self = arg(0);
+            let out = arg(1);
+            let fp = mp_file_of_ios(self);
+            // wait for a whole console line so the number is complete
+            if (fp == 0 && !stdin_need_line()) return api_block();
+            while (true) {
+                let c = mp_peek(fp);
+                if (c < 0 || !mp_is_space(c)) break;
+                mp_take(fp);
+                if (fp == 0 && len(STDIN_BUF) == 0 && !STDIN_EOF && !stdin_need_line()) return api_block();
+            }
+            let neg = false;
+            let c = mp_peek(fp);
+            if (c == 0x2d || c == 0x2b) {
+                neg = c == 0x2d;
+                mp_take(fp);
+            }
+            let v: long = 0;
+            let digits = 0;
+            while (true) {
+                c = mp_peek(fp);
+                if (c < 0x30 || c > 0x39) break;
+                mp_take(fp);
+                v = v * 10 + (long)(c - 0x30);
+                digits += 1;
+            }
+            if (neg) v = 0 - v;
+            if (digits == 0) {
+                mp_set_state(self, c < 0 ? (unsigned long)3 : (unsigned long)2, true);
+                return self;
+            }
+            if (out != 0) {
+                if (API_FN.ends_with("AEA_J@Z")) wr64(out, (unsigned long)v);
+                else wr32(out, (unsigned long)v & 0xffffffff);
+            }
+            if (c < 0) mp_set_state(self, 1, true);
+            return self;
+        });
+    }
+    api(m, "?ignore" + is + "QEAAAEAV12@_JH@Z", 3, fn (): unsigned long {
+        let self = arg(0);
+        let count = (long)arg(1);
+        let delim = (int)sx32(arg(2));
+        let fp = mp_file_of_ios(self);
+        if (count < 0) count = 0x7fffffffffffffff;
+        if (fp == 0 && !stdin_need_line()) return api_block();
+        while (count > 0) {
+            let c = mp_take(fp);
+            if (c < 0) {
+                if (c == -1) mp_set_state(self, 1, true);
+                break;
+            }
+            count -= 1;
+            if (c == delim) break;
+        }
+        return self;
+    });
+    // ---- construction and buffers
+    api(m, "??0" + sb + "IEAA@XZ", 1, fn (): unsigned long {
+        MP_LATEST_SBUF = arg(0);
+        return arg(0);
+    });
+    api(m, "??0" + ios + "IEAA@XZ", 1, fn (): unsigned long {
+        mp_set_state(arg(0), 0, false);
+        return arg(0);
+    });
+    for (nm in ["??0" + is + "QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", "??0" + os + "QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z"]) {
+        api(m, nm, 3, fn (): unsigned long {
+            mp_set_state(arg(0), 0, false);
+            mp_bind(arg(0), arg(1) != 0 ? arg(1) : MP_LATEST_SBUF);
+            return arg(0);
+        });
+    }
+    for (nm in ["??1" + is + "UEAA@XZ", "??1" + os + "UEAA@XZ", "??1" + ios + "UEAA@XZ"]) {
+        api(m, nm, 1, fn (): unsigned long {
+            MP_IOS_SBUF.remove(arg(0));
+            return 0;
+        });
+    }
+    api(m, "??1" + sb + "UEAA@XZ", 1, fn (): unsigned long {
+        MP_SBUF_FILE.remove(arg(0));
+        return 0;
+    });
+    for (nm in ["??0_Lockit@std@@QEAA@H@Z", "??1_Lockit@std@@QEAA@XZ", "?_Lock" + sb + "UEAAXXZ", "?_Unlock" + sb + "UEAAXXZ", "?sync" + sb + "MEAAHXZ", "?_Init" + sb + "IEAAXXZ", "?imbue" + sb + "MEAAXAEBVlocale@2@@Z"]) {
+        api(m, nm, 1, fn (): unsigned long { return 0; });
+    }
+    api(m, "?_Pninc" + sb + "IEAAPEADXZ", 1, fn (): unsigned long { return heap_alloc(4, true); });
+    api(m, "?setbuf" + sb + "MEAAPEAV12@PEAD_J@Z", 3, fn (): unsigned long { return arg(0); });
+    for (nm in ["?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", "?getloc" + sb + "QEBA?AVlocale@2@XZ", "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ"]) {
+        api(m, nm, 2, fn (): unsigned long {
+            // the by-value forms get a hidden result pointer
+            if (!API_FN.starts_with("?_Getglobal") && arg(1) > 0x10000) {
+                wrptr(arg(1), MP_FACET);
+                return arg(1);
+            }
+            return MP_LOCALE;
+        });
+    }
+    api(m, "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", 2, fn (): unsigned long {
+        if (arg(0) != 0) wrptr(arg(0), MP_FACET);
+        return 2;
+    });
+    api(m, "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", 2, fn (): unsigned long {
+        if (arg(0) != 0) wrptr(arg(0), MP_FACET);
+        return 4;
+    });
+    api(m, "?always_noconv@codecvt_base@std@@QEBA_NXZ", 1, fn (): unsigned long { return 1; });
+    api(m, "??Bid@locale@std@@QEAA_KXZ", 1, fn (): unsigned long {
+        let v = MP_LOCALE_SEQ;
+        MP_LOCALE_SEQ += 1;
+        return v;
+    });
+    for (nm in ["?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z"]) {
+        api(m, nm, 8, fn (): unsigned long {
+            let from = arg(2);
+            let from_end = arg(3);
+            let to = arg(5);
+            let to_end = arg(6);
+            let n = from_end - from;
+            if (to_end - to < n) n = to_end - to;
+            for (i, (int)n) wr8(to + (unsigned long)i, (unsigned long)rd8(from + (unsigned long)i));
+            if (arg(4) != 0) wrptr(arg(4), from + n);
+            if (arg(7) != 0) wrptr(arg(7), to + n);
+            return 3;
+        });
+    }
+    api(m, "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", 5, fn (): unsigned long {
+        if (arg(4) != 0) wrptr(arg(4), arg(2));
+        return 3;
+    });
+    api(m, "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", 3, fn (): unsigned long {
+        let path = arg_str(0);
+        let mode = arg32(1);
+        // ios_base::openmode: in 1, out 2, ate 4, app 8, trunc 0x10, binary 0x20
+        let cm = "r";
+        if ((mode & 8) != 0) cm = (mode & 1) != 0 ? "a+" : "a";
+        else if ((mode & 2) != 0) cm = (mode & 1) != 0 ? ((mode & 0x10) != 0 ? "w+" : "r+") : "w";
+        let fp = crt_fopen(path, cm);
+        if (fp == 0 && cm == "r+") fp = crt_fopen(path, "w+");
+        if (fp != 0 && (mode & 4) != 0) fs_seek((int)CFILES[fp].handle, 0, 2);
+        if (fp != 0 && MP_LATEST_SBUF != 0) MP_SBUF_FILE[MP_LATEST_SBUF] = fp;
+        return fp;
+    });
+    // ---- misc
+    api(m, "_Xtime_get_ticks", 0, fn (): unsigned long { return (unsigned long)(long)((now_ms() - START_MS + 13300000000000.0) * 10000.0); });
+    api(m, "_Query_perf_counter", 0, fn (): unsigned long { return (unsigned long)(long)((now_ms() - START_MS) * 1000.0); });
+    api(m, "_Query_perf_frequency", 0, fn (): unsigned long { return 1000000; });
+    api(m, "_Thrd_sleep", 1, fn (): unsigned long { return 0; });
+    api(m, "_Thrd_yield", 0, fn (): unsigned long {
+        SWITCH_REQ = true;
+        return 0;
+    });
+    api(m, "?_Syserror_map@std@@YAPEBDH@Z", 1, fn (): unsigned long { return 0; });
+    api(m, "?_Winerror_map@std@@YAHH@Z", 1, fn (): unsigned long { return arg32(0); });
+    api(m, "?_Xlength_error@std@@YAXPEBD@Z", 1, fn (): unsigned long {
+        mp_throw("std::length_error: " + arg_str(0));
+        return 0;
+    });
+    api(m, "?_Xout_of_range@std@@YAXPEBD@Z", 1, fn (): unsigned long {
+        mp_throw("std::out_of_range: " + arg_str(0));
+        return 0;
+    });
+    api(m, "?_Xinvalid_argument@std@@YAXPEBD@Z", 1, fn (): unsigned long {
+        mp_throw("std::invalid_argument: " + arg_str(0));
+        return 0;
+    });
+    api(m, "?_Xbad_alloc@std@@YAXXZ", 0, fn (): unsigned long {
+        mp_throw("std::bad_alloc");
+        return 0;
+    });
+    api(m, "?_Xbad_function_call@std@@YAXXZ", 0, fn (): unsigned long {
+        mp_throw("std::bad_function_call");
+        return 0;
+    });
+    api(m, "?_Xruntime_error@std@@YAXPEBD@Z", 1, fn (): unsigned long {
+        mp_throw("std::runtime_error: " + arg_str(0));
+        return 0;
+    });
+}

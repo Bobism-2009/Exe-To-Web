@@ -1,5 +1,5 @@
 /**
- * Minimal DirectSound stubs for PopCap / SexyApp (Plants vs. Zombies).
+ * Minimal DirectSound stubs.
  * Enough for init: DirectSoundCreate → SetCooperativeLevel → CreateSoundBuffer.
  * COM methods are stdcall with `this` as the first stack arg.
  */
@@ -132,25 +132,6 @@ export function createDSoundStubs(runner, ctx) {
     if (!runner._dsCreateBufLogged) {
       runner._dsCreateBufLogged = true;
       runner.writeConsole(`[dsound] CreateSoundBuffer ${bytes} bytes\n`);
-    }
-    // Safe point to turn on x86 JIT (CRT/DD init is done).
-    // Main must JIT too: workers-only left the UI thread interpreting on WASM
-    // memory after the first worker compile, at ~150 steps/ms, never reaching
-    // LoadingThreadProc in a reasonable time.
-    // Also restore empty-list jz patches so font CharList defines work.
-    if (typeof runner.restorePopCapEmptyListLoops === "function") {
-      runner.restorePopCapEmptyListLoops();
-    }
-    if (runner.cpu && runner.cpu.jitEnabled) {
-      runner.cpu.jitReady = true;
-      runner.cpu.jitWorkersOnly = false;
-      if (typeof runner.cpu.ensureJit === "function") runner.cpu.ensureJit();
-      try {
-        runner.cpu.jit?.ensureWasmMemory?.();
-      } catch (_) {
-        /* grow/attach best-effort */
-      }
-      runner.writeConsole("[jit] enabled after DirectSound init (main+workers)\n");
     }
     return comRet(3, DS_OK);
   }

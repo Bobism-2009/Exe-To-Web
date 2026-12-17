@@ -1,0 +1,866 @@
+// The smaller system DLLs: advapi32's registry (in memory, per run), ole32,
+// shell32, winmm (timers, PlaySound, no MIDI/wave devices), shcore, mscoree.
+#include <std/gfx>
+#include <std/os>
+
+// ------------------------------------------------------------ registry
+
+let REG_HANDLES: map[unsigned long]string;
+let REG_KEYS: map[string]bool;
+let REG_VTYPE: map[string]unsigned long;
+let REG_VDATA: map[string]string;
+let REG_VNAME: map[string]string;
+let REG_NEXT: unsigned long = 0x7000;
+
+fn reg_reset() {
+    REG_HANDLES.clear();
+    REG_KEYS.clear();
+    REG_VTYPE.clear();
+    REG_VDATA.clear();
+    REG_VNAME.clear();
+    REG_NEXT = 0x7000;
+    let roots: []string = ["hkcr", "hkcu", "hklm", "hku", "hkcc"];
+    for (r in roots) REG_KEYS[r] = true;
+    reg_seed("hklm\\software\\microsoft\\windows nt\\currentversion", "ProductName", 1, "Windows 10 Pro");
+    reg_seed("hklm\\software\\microsoft\\windows nt\\currentversion", "CurrentBuild", 1, "19045");
+    reg_seed("hklm\\software\\microsoft\\windows nt\\currentversion", "CurrentVersion", 1, "6.3");
+    reg_seed("hklm\\hardware\\description\\system\\centralprocessor\\0", "ProcessorNameString", 1, "Nexa Virtual CPU");
+}
+
+fn reg_seed(path: string, name: string, typ: unsigned long, text: string) {
+    reg_make_path(path);
+    let vk = path + "\\?" + lower(name);
+    REG_VTYPE[vk] = typ;
+    REG_VDATA[vk] = text;
+    REG_VNAME[vk] = name;
+}
+
+fn reg_make_path(path: string) {
+    let parts = path.split("\\");
+    let cur: string = "";
+    for (p in parts) {
+        if (len(p) == 0) continue;
+        cur = len(cur) == 0 ? p : cur + "\\" + p;
+        REG_KEYS[cur] = true;
+    }
+}
+
+fn reg_root_name(h: unsigned long): string {
+    let v = h & 0xffffffff;
+    if (v == 0x80000000) return "hkcr";
+    if (v == 0x80000001) return "hkcu";
+    if (v == 0x80000002) return "hklm";
+    if (v == 0x80000003) return "hku";
+    if (v == 0x80000005) return "hkcc";
+    if (REG_HANDLES.has(h)) return REG_HANDLES[h];
+    return "";
+}
+
+// full lower-case path of hkey + sub ("" if hkey is not a key)
+fn reg_path(h: unsigned long, sub: string): string {
+    let base = reg_root_name(h);
+    if (len(base) == 0) return "";
+    let s = lower(replace_all(sub, "/", "\\"));
+    while (s.starts_with("\\")) s = s.substring(1, -1);
+    while (s.ends_with("\\")) s = s.substring(0, len(s) - 1);
+    if (len(s) == 0) return base;
+    return base + "\\" + s;
+}
+
+fn reg_open(path: string): unsigned long {
+    let h = REG_NEXT;
+    REG_NEXT += 4;
+    REG_HANDLES[h] = path;
+    return h;
+}
+
+fn reg_is_text(t: unsigned long): bool {
+    return t == 1 || t == 2 || t == 7;
+}
+
+// value bytes as the caller wants them (text types are stored as UTF-8)
+fn reg_bytes(vk: string, wide: bool): string {
+    let t = REG_VTYPE[vk];
+    let d = REG_VDATA[vk];
+    if (!reg_is_text(t)) return d;
+    let out: string = "";
+    if (wide) {
+        for (u in utf16_units(d)) put16(&out, u);
+        put16(&out, 0);
+        if (t == 7) put16(&out, 0);
+    } else {
+        out = utf8_to_ansi(d);
+        out += (char)0;
+        if (t == 7) out += (char)0;
+    }
+    return out;
+}
+
+// copy value data to the caller's buffer: 0, 234 (more data) or 2 (not found)
+fn reg_query(vk: string, wide: bool, ptype: unsigned long, pdata: unsigned long, pcb: unsigned long): unsigned long {
+    if (!REG_VTYPE.has(vk)) return 2;
+    if (ptype != 0) wr32(ptype, REG_VTYPE[vk]);
+    let b = reg_bytes(vk, wide);
+    let need = (unsigned long)len(b);
+    if (pcb == 0) return pdata == 0 ? (unsigned long)0 : (unsigned long)87;
+    let cap = (unsigned long)rd32(pcb);
+    wr32(pcb, need);
+    if (pdata == 0) return 0;
+    if (cap < need) return 234;
+    mem_write_str(pdata, b);
+    return 0;
+}
+
+fn reg_set(vk: string, name: string, t: unsigned long, p: unsigned long, cb: unsigned long, wide: bool) {
+    let d: string = "";
+    if (reg_is_text(t)) {
+        if (wide) d = read_wstr_n(p, (long)(cb / 2));
+        else d = ansi_to_utf8(read_bytes_n(p, (long)cb));
+        // drop the terminators that came with it
+        while (len(d) > 0 && d[len(d) - 1] == (char)0) d = d.substring(0, len(d) - 1);
+    } else {
+        d = read_bytes_n(p, (long)cb);
+    }
+    REG_VTYPE[vk] = t;
+    REG_VDATA[vk] = d;
+    REG_VNAME[vk] = name;
+}
+
+fn reg_children(path: string): []string {
+    let out: []string;
+    let pre = path + "\\";
+    for (k, v in REG_KEYS) {
+        if (k.starts_with(pre) && k.substring(len(pre), -1).index_of("\\") < 0) out.push(k.substring(len(pre), -1));
+    }
+    return out;
+}
+
+fn reg_values(path: string): []string {
+    let out: []string;
+    let pre = path + "\\?";
+    for (k, v in REG_VTYPE) {
+        if (k.starts_with(pre)) out.push(k);
+    }
+    return out;
+}
+
+fn reg_advapi() {
+    let a = "advapi32";
+    for (nm in ["RegOpenKeyA", "RegOpenKeyW", "RegOpenKeyExA", "RegOpenKeyExW"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api_p(a, nm, ex ? 5 : 3, (nm.ends_with("W") ? 1 : 0) | (ex ? 2 : 0), fn (): unsigned long {
+            let path = reg_path(arg(0), arg_tstr(1, (API_P & 1) != 0));
+            let out = arg((API_P & 2) != 0 ? 4 : 2);
+            if (len(path) == 0 || !REG_KEYS.has(path)) return 2;
+            if (out != 0) wrptr(out, reg_open(path));
+            return 0;
+        });
+    }
+    for (nm in ["RegCreateKeyA", "RegCreateKeyW", "RegCreateKeyExA", "RegCreateKeyExW"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api_p(a, nm, ex ? 9 : 3, (nm.ends_with("W") ? 1 : 0) | (ex ? 2 : 0), fn (): unsigned long {
+            let path = reg_path(arg(0), arg_tstr(1, (API_P & 1) != 0));
+            if (len(path) == 0) return 6;
+            let existed = REG_KEYS.has(path);
+            reg_make_path(path);
+            let ex2 = (API_P & 2) != 0;
+            let out = arg(ex2 ? 7 : 2);
+            if (out != 0) wrptr(out, reg_open(path));
+            if (ex2 && arg(8) != 0) wr32(arg(8), existed ? (unsigned long)2 : (unsigned long)1);
+            return 0;
+        });
+    }
+    api(a, "RegCloseKey", 1, fn (): unsigned long {
+        REG_HANDLES.remove(arg(0));
+        return 0;
+    });
+    api(a, "RegFlushKey", 1, fn (): unsigned long { return 0; });
+    for (nm in ["RegQueryValueExA", "RegQueryValueExW"]) {
+        api_p(a, nm, 6, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let path = reg_path(arg(0), "");
+            if (len(path) == 0) return 6;
+            return reg_query(path + "\\?" + lower(arg_tstr(1, wide)), wide, arg(3), arg(4), arg(5));
+        });
+    }
+    for (nm in ["RegGetValueA", "RegGetValueW"]) {
+        api_p(a, nm, 7, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let path = reg_path(arg(0), arg_tstr(1, wide));
+            if (len(path) == 0) return 6;
+            return reg_query(path + "\\?" + lower(arg_tstr(2, wide)), wide, arg(4), arg(5), arg(6));
+        });
+    }
+    for (nm in ["RegSetValueExA", "RegSetValueExW"]) {
+        api_p(a, nm, 6, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let path = reg_path(arg(0), "");
+            if (len(path) == 0) return 6;
+            let name = arg_tstr(1, wide);
+            reg_set(path + "\\?" + lower(name), name, arg32(3), arg(4), arg32(5), wide);
+            return 0;
+        });
+    }
+    for (nm in ["RegSetKeyValueA", "RegSetKeyValueW"]) {
+        api_p(a, nm, 6, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let path = reg_path(arg(0), arg_tstr(1, wide));
+            if (len(path) == 0) return 6;
+            reg_make_path(path);
+            let name = arg_tstr(2, wide);
+            reg_set(path + "\\?" + lower(name), name, arg32(3), arg(4), arg32(5), wide);
+            return 0;
+        });
+    }
+    for (nm in ["RegDeleteValueA", "RegDeleteValueW"]) {
+        api_p(a, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let vk = reg_path(arg(0), "") + "\\?" + lower(arg_tstr(1, API_P == 1));
+            if (!REG_VTYPE.has(vk)) return 2;
+            REG_VTYPE.remove(vk);
+            REG_VDATA.remove(vk);
+            REG_VNAME.remove(vk);
+            return 0;
+        });
+    }
+    for (nm in ["RegDeleteKeyA", "RegDeleteKeyW", "RegDeleteTreeA", "RegDeleteTreeW"]) {
+        api_p(a, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let path = reg_path(arg(0), arg_tstr(1, API_P == 1));
+            if (!REG_KEYS.has(path)) return 2;
+            let gone: []string;
+            for (k, v in REG_KEYS) {
+                if (k == path || k.starts_with(path + "\\")) gone.push(k);
+            }
+            for (k in gone) REG_KEYS.remove(k);
+            let vals: []string;
+            for (k, v in REG_VTYPE) {
+                if (k.starts_with(path + "\\")) vals.push(k);
+            }
+            for (k in vals) {
+                REG_VTYPE.remove(k);
+                REG_VDATA.remove(k);
+                REG_VNAME.remove(k);
+            }
+            return 0;
+        });
+    }
+    for (nm in ["RegEnumKeyExA", "RegEnumKeyExW", "RegEnumKeyA", "RegEnumKeyW"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api_p(a, nm, ex ? 8 : 4, (nm.ends_with("W") ? 1 : 0) | (ex ? 2 : 0), fn (): unsigned long {
+            let wide = (API_P & 1) != 0;
+            let kids = reg_children(reg_path(arg(0), ""));
+            let i = (int)arg32(1);
+            if (i >= len(kids)) return 259;
+            let buf = arg(2);
+            if ((API_P & 2) != 0) {
+                let pcap = arg(3);
+                let cap = (unsigned long)rd32(pcap);
+                let n = ret_tstr(buf, cap, kids[i], wide);
+                if (n >= cap) return 234;
+                wr32(pcap, n);
+            } else {
+                let cap = arg32(3);
+                if (ret_tstr(buf, cap, kids[i], wide) >= cap) return 234;
+            }
+            return 0;
+        });
+    }
+    for (nm in ["RegEnumValueA", "RegEnumValueW"]) {
+        api_p(a, nm, 8, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let vals = reg_values(reg_path(arg(0), ""));
+            let i = (int)arg32(1);
+            if (i >= len(vals)) return 259;
+            let vk = vals[i];
+            let pcap = arg(3);
+            let cap = (unsigned long)rd32(pcap);
+            let n = ret_tstr(arg(2), cap, REG_VNAME[vk], wide);
+            if (n >= cap) return 234;
+            wr32(pcap, n);
+            return reg_query(vk, wide, arg(5), arg(6), arg(7));
+        });
+    }
+    for (nm in ["RegQueryInfoKeyA", "RegQueryInfoKeyW"]) {
+        api_p(a, nm, 12, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let path = reg_path(arg(0), "");
+            if (len(path) == 0) return 6;
+            let kids = reg_children(path);
+            let vals = reg_values(path);
+            if (arg(2) != 0) wr32(arg(2), 0);
+            if (arg(4) != 0) wr32(arg(4), (unsigned long)len(kids));
+            let mk = 0;
+            for (k in kids) {
+                if (len(k) > mk) mk = len(k);
+            }
+            if (arg(5) != 0) wr32(arg(5), (unsigned long)mk);
+            if (arg(6) != 0) wr32(arg(6), 0);
+            if (arg(7) != 0) wr32(arg(7), (unsigned long)len(vals));
+            let mn = 0;
+            let md = 0;
+            for (v in vals) {
+                if (len(REG_VNAME[v]) > mn) mn = len(REG_VNAME[v]);
+                if (len(REG_VDATA[v]) * 2 + 2 > md) md = len(REG_VDATA[v]) * 2 + 2;
+            }
+            if (arg(8) != 0) wr32(arg(8), (unsigned long)mn);
+            if (arg(9) != 0) wr32(arg(9), (unsigned long)md);
+            if (arg(10) != 0) wr32(arg(10), 0);
+            if (arg(11) != 0) wr64(arg(11), 0);
+            return 0;
+        });
+    }
+}
+
+// ------------------------------------------------------------ ole32
+
+fn guid_string(p: unsigned long): string {
+    let s = "{" + hex8((unsigned long)rd32(p)) + "-";
+    let a = hex((unsigned long)rd16(p + 4));
+    while (len(a) < 4) a = "0" + a;
+    let b = hex((unsigned long)rd16(p + 6));
+    while (len(b) < 4) b = "0" + b;
+    s += a + "-" + b + "-";
+    for (i, 8) {
+        if (i == 2) s += "-";
+        let h = hex((unsigned long)rd8(p + 8 + (unsigned long)i));
+        if (len(h) < 2) h = "0" + h;
+        s += h;
+    }
+    return upper(s) + "}";
+}
+
+fn reg_ole32() {
+    let o = "ole32";
+    api(o, "CoInitialize", 1, fn (): unsigned long { return 0; });
+    api(o, "CoInitializeEx", 2, fn (): unsigned long { return 0; });
+    api(o, "OleInitialize", 1, fn (): unsigned long { return 0; });
+    api(o, "CoUninitialize", 0, fn (): unsigned long { return 0; });
+    api(o, "OleUninitialize", 0, fn (): unsigned long { return 0; });
+    api(o, "CoInitializeSecurity", 9, fn (): unsigned long { return 0; });
+    api(o, "CoTaskMemAlloc", 1, fn (): unsigned long { return heap_alloc(arg(0) == 0 ? (unsigned long)1 : arg(0), false); });
+    api(o, "CoTaskMemFree", 1, fn (): unsigned long {
+        if (arg(0) != 0) heap_free(arg(0));
+        return 0;
+    });
+    api(o, "CoTaskMemRealloc", 2, fn (): unsigned long { return heap_realloc(arg(0), arg(1)); });
+    api(o, "CoCreateInstance", 5, fn (): unsigned long {
+        if (arg(4) != 0) wrptr(arg(4), 0);
+        con_log("[ole32] CoCreateInstance " + guid_string(arg(0)) + ": class not available");
+        return 0x80040154;
+    });
+    api(o, "CoGetClassObject", 5, fn (): unsigned long {
+        if (arg(4) != 0) wrptr(arg(4), 0);
+        return 0x80040154;
+    });
+    api(o, "CoCreateGuid", 1, fn (): unsigned long {
+        for (i, 16) wr8(arg(0) + (unsigned long)i, (unsigned long)(rng_next() & 0xff));
+        wr8(arg(0) + 7, (unsigned long)(0x40 | (rd8(arg(0) + 7) & 0x0f)));
+        return 0;
+    });
+    api(o, "StringFromGUID2", 3, fn (): unsigned long {
+        let s = guid_string(arg(0));
+        if (arg32(2) < (unsigned long)len(s) + 1) return 0;
+        write_wstr(arg(1), s);
+        return (unsigned long)len(s) + 1;
+    });
+    api(o, "CoRegisterMessageFilter", 2, fn (): unsigned long {
+        if (arg(1) != 0) wrptr(arg(1), 0);
+        return 0;
+    });
+    api(o, "RegisterDragDrop", 2, fn (): unsigned long { return 0; });
+    api(o, "RevokeDragDrop", 1, fn (): unsigned long { return 0; });
+    api(o, "PropVariantClear", 1, fn (): unsigned long { return 0; });
+}
+
+// ------------------------------------------------------------ shell32
+
+// folder for a CSIDL or KNOWNFOLDERID (first dword)
+fn shell_folder(id: unsigned long): string {
+    let u = "C:\\Users\\Nexa";
+    switch ((int)(id & 0xff)) {
+        case 0x00: return u + "\\Desktop";
+        case 0x05: return u + "\\Documents";
+        case 0x10: return u + "\\Desktop";
+        case 0x1a: return u + "\\AppData\\Roaming";
+        case 0x1c: return u + "\\AppData\\Local";
+        case 0x23: return "C:\\ProgramData";
+        case 0x24: return "C:\\Windows";
+        case 0x25: return "C:\\Windows\\System32";
+        case 0x26: return "C:\\Program Files";
+        case 0x28: return u;
+        case 0x2a: return "C:\\Program Files (x86)";
+        default: return u + "\\Documents";
+    }
+    return u;
+}
+
+fn known_folder(guid: unsigned long): string {
+    let d = (unsigned long)rd32(guid);
+    let u = "C:\\Users\\Nexa";
+    if (d == 0x3eb685db) return u + "\\AppData\\Roaming";
+    if (d == 0xf1b32785) return u + "\\AppData\\Local";
+    if (d == 0xa520a1a4) return u + "\\AppData\\LocalLow";
+    if (d == 0xfdd39ad0) return u + "\\Documents";
+    if (d == 0xb4bfcc3a) return u + "\\Desktop";
+    if (d == 0x62ab5d82) return "C:\\ProgramData";
+    if (d == 0x4c5c32ff) return u + "\\Saved Games";
+    if (d == 0x5e6c858f) return u;
+    if (d == 0x374de290) return u + "\\Downloads";
+    if (d == 0x33e28130) return u + "\\Pictures";
+    if (d == 0x905e63b6) return "C:\\Program Files";
+    return u + "\\Documents";
+}
+
+// Windows command-line splitting (CommandLineToArgvW rules)
+fn split_cmdline(s: string): []string {
+    let out: []string;
+    let i = 0;
+    let n = len(s);
+    while (i < n) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t')) i += 1;
+        if (i >= n) break;
+        let cur: string = "";
+        let quoted = false;
+        while (i < n) {
+            let c = s[i];
+            if ((c == ' ' || c == '\t') && !quoted) break;
+            if (c == '\\') {
+                let k = i;
+                while (k < n && s[k] == '\\') k += 1;
+                let nb = k - i;
+                if (k < n && s[k] == '"') {
+                    for (j, nb / 2) cur += "\\";
+                    if (nb % 2 == 1) {
+                        cur += "\"";
+                        i = k + 1;
+                    } else {
+                        i = k;
+                    }
+                } else {
+                    for (j, nb) cur += "\\";
+                    i = k;
+                }
+                continue;
+            }
+            if (c == '"') {
+                if (quoted && i + 1 < n && s[i + 1] == '"') {
+                    cur += "\"";
+                    i += 2;
+                    continue;
+                }
+                quoted = !quoted;
+                i += 1;
+                continue;
+            }
+            cur += c;
+            i += 1;
+        }
+        out.push(cur);
+    }
+    return out;
+}
+
+fn reg_shell32() {
+    let s = "shell32";
+    api(s, "CommandLineToArgvW", 2, fn (): unsigned long {
+        let line = read_wstr_n(arg(0), -1);
+        let parts = split_cmdline(line);
+        if (len(line) == 0) parts.push(PROGRAM_PATH);
+        let ps = ptr_size();
+        let total = (unsigned long)(len(parts) + 1) * ps;
+        for (p in parts) total += (unsigned long)(len(utf16_units(p)) + 1) * 2;
+        let blk = heap_alloc(total, true);
+        let at = blk + (unsigned long)(len(parts) + 1) * ps;
+        for (i, p in parts) {
+            wrptr(blk + (unsigned long)i * ps, at);
+            write_wstr(at, p);
+            at += (unsigned long)(len(utf16_units(p)) + 1) * 2;
+        }
+        if (arg(1) != 0) wr32(arg(1), (unsigned long)len(parts));
+        return blk;
+    });
+    for (nm in ["ShellExecuteA", "ShellExecuteW"]) {
+        api_p(s, nm, 6, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            con_log("[shell] " + arg_tstr(1, wide) + " " + arg_tstr(2, wide) + " (not opened)");
+            return 42;
+        });
+    }
+    for (nm in ["ShellExecuteExA", "ShellExecuteExW"]) {
+        api(s, nm, 1, fn (): unsigned long {
+            con_log("[shell] ShellExecuteEx (not opened)");
+            return 1;
+        });
+    }
+    for (nm in ["SHGetFolderPathA", "SHGetFolderPathW"]) {
+        api_p(s, nm, 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let path = shell_folder(arg32(1));
+            fs_create_dir(path);
+            ret_tstr(arg(4), 260, path, API_P == 1);
+            return 0;
+        });
+    }
+    for (nm in ["SHGetSpecialFolderPathA", "SHGetSpecialFolderPathW"]) {
+        api_p(s, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let path = shell_folder(arg32(2));
+            fs_create_dir(path);
+            ret_tstr(arg(1), 260, path, API_P == 1);
+            return 1;
+        });
+    }
+    api(s, "SHGetSpecialFolderLocation", 3, fn (): unsigned long { return 0x80004005; });
+    api(s, "SHGetMalloc", 1, fn (): unsigned long { return 0x80004005; });
+    api(s, "SHGetPathFromIDListA", 2, fn (): unsigned long { return 0; });
+    api(s, "SHGetPathFromIDListW", 2, fn (): unsigned long { return 0; });
+    api(s, "SHGetKnownFolderPath", 4, fn (): unsigned long {
+        let path = known_folder(arg(0));
+        fs_create_dir(path);
+        let p = heap_alloc((unsigned long)(len(utf16_units(path)) + 1) * 2, true);
+        write_wstr(p, path);
+        wrptr(arg(3), p);
+        return 0;
+    });
+    for (nm in ["SHCreateDirectoryExA", "SHCreateDirectoryExW"]) {
+        api_p(s, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let path = full_path(arg_tstr(1, API_P == 1));
+            if (fs_is_dir(path)) return 183;
+            fs_create_dir(path);
+            return 0;
+        });
+    }
+    api(s, "DragAcceptFiles", 2, fn (): unsigned long { return 0; });
+    api(s, "DragFinish", 1, fn (): unsigned long { return 0; });
+    for (nm in ["DragQueryFileA", "DragQueryFileW"]) {
+        api(s, nm, 4, fn (): unsigned long { return 0; });
+    }
+    api(s, "Shell_NotifyIconA", 2, fn (): unsigned long { return 1; });
+    api(s, "Shell_NotifyIconW", 2, fn (): unsigned long { return 1; });
+    for (nm in ["ExtractIconA", "ExtractIconW"]) {
+        api(s, nm, 3, fn (): unsigned long { return 0; });
+    }
+}
+
+// ------------------------------------------------------------ winmm (and sound)
+
+let SND_SEQ: int = 0;
+let SND_CACHE: map[string]int;
+let SND_VOICES: map[unsigned long]int;
+let AUDIO_USED: bool = false;
+
+// load WAV bytes for gfx; 0 if they are not a WAV gfx can play
+fn snd_load(key: string, data: string): int {
+    if (SND_CACHE.has(key)) return SND_CACHE[key];
+    if (len(data) < 44 || !data.starts_with("RIFF")) return 0;
+    SND_SEQ += 1;
+    let dir: string = "";
+#if defined(__wasm__)
+    dir = "/tmp";
+#else
+    dir = os.tempdir();
+#endif
+    let path = dir + "/nxsnd_" + (string)SND_SEQ + ".wav";
+    if (os.save(path, data) != 1) return 0;
+    let id: int = gfx.sound(path);
+    SND_CACHE[key] = id;
+    return id;
+}
+
+fn snd_play(id: int, looped: bool, volume: int): int {
+    if (id == 0) return 0;
+    AUDIO_USED = true;
+    if (looped) return gfx.loop(id, volume);
+    return gfx.play(id, volume);
+}
+
+fn snd_stop_all() {
+    if (AUDIO_USED) gfx.stop();
+}
+
+// keep the mixer fed (called with the host's frames)
+fn snd_pump() {
+    if (AUDIO_USED && !DISP_OPEN) gfx.poll();
+}
+
+struct WaveDev {
+    rate: int;
+    chans: int;
+    bits: int;
+    volume: int;
+}
+
+let WAVE: map[unsigned long]WaveDev;
+let WAVE_SEQ: unsigned long = 0x720000;
+let WAVE_VOL: unsigned long = 0xffffffff;
+
+fn wave_hdr_flags(p: unsigned long): unsigned long {
+    return p + ptr_size() + 8 + ptr_size();
+}
+
+fn wave_has(): bool {
+    return WAVE.has(arg(0));
+}
+
+fn wave_open(): unsigned long {
+    let outp = arg(0);
+    let fmt = arg(2);
+    if (outp == 0 || fmt == 0) return 11;
+    let h = WAVE_SEQ;
+    WAVE_SEQ += 1;
+    let w: WaveDev;
+    w.chans = (int)rd16(fmt + 2);
+    w.rate = (int)rd32(fmt + 4);
+    w.bits = (int)rd16(fmt + 14);
+    if (w.chans < 1) w.chans = 1;
+    if (w.bits != 8) w.bits = 16;
+    if (w.rate < 1000) w.rate = 22050;
+    w.volume = 255;
+    WAVE[h] = w;
+    wrptr(outp, h);
+    return 0;
+}
+
+fn wave_caps(wide: bool): unsigned long {
+    let p = arg(1);
+    let cb = arg32(2);
+    if (p == 0 || cb < 48) return 11;
+    mem_fill(p, 0, cb > 256 ? (unsigned long)256 : cb);
+    wr16(p, 1);
+    wr16(p + 2, 1);
+    wr32(p + 4, 0x100);
+    let name = "NXW Wave";
+    if (wide) {
+        write_wstr(p + 8, name);
+        if (cb >= 80) {
+            wr32(p + 72, 0xfff);
+            wr16(p + 76, 2);
+            wr32(p + 80, 2);
+        }
+    } else {
+        write_cstr(p + 8, name);
+        wr32(p + 40, 0xfff);
+        wr16(p + 44, 2);
+        wr32(p + 48, 2);
+    }
+    return 0;
+}
+
+fn wave_prepare(on: bool): unsigned long {
+    if (!WAVE.has(arg(0)) || arg(1) == 0) return 5;
+    let f = wave_hdr_flags(arg(1));
+    let bits = rd32(f);
+    if (on) bits = bits | 2;
+    wr32(f, bits);
+    return 0;
+}
+
+fn wave_pcm_wav(o: WaveDev, pcm: string): string {
+    let out: string = "RIFF";
+    put32(&out, (unsigned int)(36 + len(pcm)));
+    out += "WAVEfmt ";
+    put32(&out, 16);
+    put16(&out, 1);
+    put16(&out, (unsigned int)o.chans);
+    put32(&out, (unsigned int)o.rate);
+    put32(&out, (unsigned int)(o.rate * o.chans * (o.bits / 8)));
+    put16(&out, (unsigned int)(o.chans * (o.bits / 8)));
+    put16(&out, (unsigned int)o.bits);
+    out += "data";
+    put32(&out, (unsigned int)len(pcm));
+    return out + pcm;
+}
+
+fn wave_write(): unsigned long {
+    let h = arg(0);
+    let hdr = arg(1);
+    if (!WAVE.has(h) || hdr == 0) return 5;
+    let n = (int)rd32(hdr + ptr_size());
+    if (n < 0) n = 0;
+    if (n > 0x400000) n = 0x400000;
+    let pcm = n == 0 ? "" : mem_read_str(rdptr(hdr), (unsigned long)n);
+    let mark = len(pcm) > 0 ? (string)b8(pcm, 0) : "0";
+    let id = snd_load("wave:" + hex(h) + ":" + (string)n + ":" + mark, wave_pcm_wav(WAVE[h], pcm));
+    if (id != 0) snd_play(id, false, WAVE[h].volume);
+    let f = wave_hdr_flags(hdr);
+    wr32(f, rd32(f) | 1);
+    return 0;
+}
+
+fn wave_close(): unsigned long {
+    let h = arg(0);
+    if (!WAVE.has(h)) return 5;
+    WAVE.remove(h);
+    return 0;
+}
+
+fn wave_volume(set: bool): unsigned long {
+    let h = arg(0);
+    if (set) {
+        let v = arg32(1);
+        WAVE_VOL = v;
+        if (WAVE.has(h)) {
+            let vol = (int)(v & 255);
+            if (vol > 255) vol = 255;
+            WAVE[h].volume = vol;
+        }
+        return 0;
+    }
+    if (arg(1) == 0) return 11;
+    wr32(arg(1), WAVE.has(h) ? (unsigned long)(WAVE[h].volume | (WAVE[h].volume << 16)) : WAVE_VOL);
+    return 0;
+}
+
+fn snd_reset() {
+    WAVE.clear();
+    WAVE_SEQ = 0x720000;
+    if (AUDIO_USED) gfx.stop();
+    SND_CACHE.clear();
+    SND_VOICES.clear();
+}
+
+fn play_sound(p: unsigned long, flags: unsigned long, wide: bool): unsigned long {
+    // SND_ASYNC 1, SND_LOOP 8, SND_MEMORY 4, SND_PURGE 0x40, SND_ALIAS 0x10000, SND_FILENAME 0x20000, SND_RESOURCE 0x40004
+    if (p == 0 || (flags & 0x40) != 0) {
+        snd_stop_all();
+        return 1;
+    }
+    let data: string = "";
+    let key: string = "";
+    if ((flags & 0x40004) == 0x40004) {
+        return 0;
+    } else if ((flags & 4) != 0) {
+        let size = (unsigned long)rd32(p + 4) + 8;
+        data = mem_read_str(p, size);
+        key = "mem:" + hex(p) + ":" + (string)size;
+    } else {
+        let name = wide ? read_wstr_n(p, -1) : arg_tstr(0, false);
+        if ((flags & 0x10000) != 0 && (flags & 0x20000) == 0) return 1;
+        let path = full_path(name);
+        if (!fs_exists(path)) return 0;
+        data = fs_get(path);
+        key = lower(path);
+    }
+    let id = snd_load(key, data);
+    if (id == 0) return 0;
+    snd_play(id, (flags & 8) != 0, 255);
+    return 1;
+}
+
+fn reg_winmm() {
+    let w = "winmm";
+    api(w, "timeGetTime", 0, fn (): unsigned long { return (unsigned long)(long)(game_ms() + 60000.0) & 0xffffffff; });
+    api(w, "timeBeginPeriod", 1, fn (): unsigned long { return 0; });
+    api(w, "timeEndPeriod", 1, fn (): unsigned long { return 0; });
+    api(w, "timeGetDevCaps", 2, fn (): unsigned long {
+        wr32(arg(0), 1);
+        wr32(arg(0) + 4, 1000000);
+        return 0;
+    });
+    api(w, "timeGetSystemTime", 2, fn (): unsigned long {
+        wr32(arg(0), 1);
+        wr32(arg(0) + 4, (unsigned long)(long)(now_ms() - START_MS + 60000.0) & 0xffffffff);
+        return 0;
+    });
+    for (nm in ["PlaySoundA", "PlaySoundW", "PlaySound"]) {
+        api_p(w, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return play_sound(arg(0), arg32(2), API_P == 1); });
+    }
+    for (nm in ["sndPlaySoundA", "sndPlaySoundW"]) {
+        api_p(w, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let f = arg32(1);
+            // sndPlaySound: SND_MEMORY 4, SND_LOOP 8 as in PlaySound; a name is a file
+            return play_sound(arg(0), (f & 0x4c) | ((f & 4) == 0 ? (unsigned long)0x20000 : (unsigned long)0), API_P == 1);
+        });
+    }
+    // one waveOut device that plays PCM. MIDI, capture, mixer, and joystick stay absent.
+    api(w, "waveOutGetNumDevs", 0, fn (): unsigned long { return 1; });
+    for (nm in ["midiOutGetNumDevs", "waveInGetNumDevs", "mixerGetNumDevs", "joyGetNumDevs", "auxGetNumDevs"]) {
+        api(w, nm, 0, fn (): unsigned long { return 0; });
+    }
+    api(w, "waveOutOpen", 6, fn (): unsigned long { return wave_open(); });
+    api(w, "midiOutOpen", 5, fn (): unsigned long { return 2; });
+    api(w, "waveInOpen", 6, fn (): unsigned long { return 2; });
+    api(w, "mixerOpen", 5, fn (): unsigned long { return 2; });
+    for (nm in ["waveOutGetDevCapsA", "waveOutGetDevCapsW"]) {
+        api_p(w, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return wave_caps(API_P == 1); });
+    }
+    for (nm in ["midiOutGetDevCapsA", "midiOutGetDevCapsW", "joyGetDevCapsA", "joyGetDevCapsW"]) {
+        api(w, nm, 3, fn (): unsigned long { return 2; });
+    }
+    api(w, "waveOutPrepareHeader", 3, fn (): unsigned long { return wave_prepare(true); });
+    api(w, "waveOutUnprepareHeader", 3, fn (): unsigned long { return wave_prepare(false); });
+    api(w, "waveOutWrite", 3, fn (): unsigned long { return wave_write(); });
+    api(w, "waveOutReset", 1, fn (): unsigned long { return wave_has() ? (unsigned long)0 : (unsigned long)5; });
+    api(w, "waveOutPause", 1, fn (): unsigned long { return wave_has() ? (unsigned long)0 : (unsigned long)5; });
+    api(w, "waveOutRestart", 1, fn (): unsigned long { return wave_has() ? (unsigned long)0 : (unsigned long)5; });
+    api(w, "waveOutClose", 1, fn (): unsigned long { return wave_close(); });
+    api(w, "waveOutSetVolume", 2, fn (): unsigned long { return wave_volume(true); });
+    api(w, "waveOutGetVolume", 2, fn (): unsigned long { return wave_volume(false); });
+    api(w, "joyGetPos", 2, fn (): unsigned long { return 167; });
+    api(w, "joyGetPosEx", 2, fn (): unsigned long { return 167; });
+    for (nm in ["mciSendStringA", "mciSendStringW"]) {
+        api_p(w, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let cmd = arg_tstr(0, API_P == 1);
+            if (arg(1) != 0 && arg32(2) > 0) ret_tstr(arg(1), arg32(2), "", API_P == 1);
+            con_log("[winmm] mciSendString \"" + cmd + "\" (no MCI devices)");
+            return 263;
+        });
+    }
+    api(w, "mciSendCommandA", 4, fn (): unsigned long { return 263; });
+    api(w, "mciSendCommandW", 4, fn (): unsigned long { return 263; });
+    api(w, "mciGetErrorStringA", 3, fn (): unsigned long {
+        ret_tstr(arg(1), arg32(2), "No MCI device is available.", false);
+        return 1;
+    });
+    api(w, "mciGetErrorStringW", 3, fn (): unsigned long {
+        ret_tstr(arg(1), arg32(2), "No MCI device is available.", true);
+        return 1;
+    });
+    api(w, "timeSetEvent", 5, fn (): unsigned long { return 0; });
+    api(w, "timeKillEvent", 1, fn (): unsigned long { return 0; });
+}
+
+// ------------------------------------------------------------ the rest
+
+fn reg_misc() {
+    reg_reset();
+    snd_reset();
+    reg_advapi();
+    reg_ole32();
+    reg_shell32();
+    reg_winmm();
+    let k = "kernel32";
+    for (nm in ["OpenFileMappingA", "OpenFileMappingW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let name = arg_tstr(2, API_P == 1);
+            if (NAMED_OBJ.has(name) && KOBJ.has(NAMED_OBJ[name])) {
+                let h = NAMED_OBJ[name];
+                KOBJ[h].refs += 1;
+                return h;
+            }
+            set_last_error(2);
+            return 0;
+        });
+    }
+    api(k, "SetHandleCount", 1, fn (): unsigned long { return arg32(0); });
+    api("crt", "_set_error_mode", 1, fn (): unsigned long { return 0; });
+    api_data("crt", "__initenv", CRT_ENVP);
+    api_data("crt", "__winitenv", CRT_WENVP);
+    for (nm in ["SetProcessDpiAwareness", "GetProcessDpiAwareness"]) {
+        api("shcore", nm, nm.starts_with("Set") ? 1 : 2, fn (): unsigned long {
+            if (API_FN.starts_with("Get") && arg(1) != 0) wr32(arg(1), 2);
+            return 0;
+        });
+    }
+    for (dll in ["shcore", "user32"]) {
+        api(dll, "GetDpiForMonitor", 4, fn (): unsigned long {
+            if (arg(2) != 0) wr32(arg(2), 96);
+            if (arg(3) != 0) wr32(arg(3), 96);
+            return 0;
+        });
+    }
+    api("shcore", "GetScaleFactorForMonitor", 2, fn (): unsigned long {
+        if (arg(1) != 0) wr32(arg(1), 100);
+        return 0;
+    });
+    api("mscoree", "CorExitProcess", 1, fn (): unsigned long {
+        process_exit(arg32(0), "ExitProcess", true);
+        return 0;
+    });
+}

@@ -1,6 +1,6 @@
-# Graphics roadmap (HostGL → full games)
+# Graphics roadmap
 
-Goal: pack and play real Windows games in the browser (Godot near-term experiments, XNA/FNA titles like Terraria much later).
+Goal: run graphical Windows programs in the browser by translating their graphics APIs to WebGL.
 
 ## What works today
 
@@ -9,7 +9,8 @@ Goal: pack and play real Windows games in the browser (Godot near-term experimen
 | Win32 GDI (`FillRect`, `TextOut`, brushes) | Supported — `samples/gui32`, `gui64` |
 | **HostGL** WGL + clear/swap + shaders/buffers/textures/draw → WebGL | **Milestone 2** — `samples/glclear64` |
 | OpenGL ES / Godot-complete probe surface | Partial — expand via missing `wglGetProcAddress` logs |
-| Direct3D 9 / 11 / 12, DXGI | Not yet |
+| **D3D9** clear, present, XYZRHW triangles, A8R8G8B8 textures | Started — `samples/d3dclear`, `samples/sprite` |
+| Direct3D 10 / 11 / 12, DXGI, Vulkan | Not yet |
 | Vulkan | Not yet |
 
 ## Architecture
@@ -29,13 +30,13 @@ GDI and HostGL share the Screen canvas. After `SwapBuffers`, `display.glOwnsScre
 1. **MVP (done)** — pixel format, wglCreateContext/MakeCurrent, `glClearColor`/`glClear`/`glViewport`, `SwapBuffers`, LoadLibrary/GetProcAddress for `opengl32`
 2. **Shader/buffer/texture/draw (in progress)** — guest stubs wired to HostGL; WebGL compile/link/draw path live
 3. **Godot smoke** — fill missing `wglGetProcAddress` probes; GLES3 compatibility quirks
-4. **Textured game content** — validate real GLES2/3 engines paint sprites/meshes end-to-end
-5. **D3D9 → HostGL** — translate a subset of D3D9 (FNA/XNA style) for 2D games
-6. **D3D11 / Terraria-class** — large undertaking: effects, render targets, constant buffers, content pipeline / FNA assets
+4. **Textured content** — validate real GLES2/3 engines paint sprites/meshes end-to-end
+5. **D3D9 → HostGL** — translate a subset of D3D9 (FNA/XNA style) for 2D rendering
+6. **D3D11** — large undertaking: effects, render targets, constant buffers, content pipeline / FNA assets
 
-## Terraria note
+## XNA / FNA note
 
-Terraria on Windows is **FNA/XNA → Direct3D** (not OpenGL). Path is milestone 5–6, after HostGL can draw textured sprites reliably. Do not expect Terraria until that D3D translation layer exists.
+XNA/FNA programs on Windows render through **Direct3D**, not OpenGL. They depend on milestones 5–6, after HostGL can draw textured sprites reliably.
 
 ## Sample
 

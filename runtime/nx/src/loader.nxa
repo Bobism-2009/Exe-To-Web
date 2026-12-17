@@ -1,0 +1,592 @@
+// Loads a package into guest memory and drives execution.
+// Guest memory layout (one block starting at MEM_BASE):
+//   images (entry module first, at its preferred base)  -> IMAGE_END
+//   stub page for imports and return markers           -> STUB_BASE..STUB_END
+//   main thread stack                                  -> STACK_TOP
+//   heap (grows; memory block is reallocated as needed)
+
+struct LMod {
+    name: string;
+    base: unsigned long;
+    size: unsigned long;
+    pkg_index: int;
+    synthetic: bool;
+    is_dll: bool;
+    entry: unsigned long;
+    exports: map[string]unsigned long;
+    exports_ord: map[unsigned int]unsigned long;
+}
+
+struct StubInfo {
+    dll: string;
+    name: string;
+    api: int;
+}
+
+let PKG: NxPackage;
+let MODS: []LMod;
+let MOD_BY_NAME: map[string]int;
+let ENTRY_MOD: int = 0;
+let GUEST_BASE: unsigned long = 0;
+let IMAGE_END: unsigned long = 0;
+let STUB_BASE: unsigned long = 0;
+let STUB_NEXT: unsigned long = 0;
+let STUB_END: unsigned long = 0;
+let RET_MARK: unsigned long = 0;
+let STACK_TOP: unsigned long = 0;
+let HEAP_START: unsigned long = 0;
+let STUBS: map[unsigned long]StubInfo;
+let LOAD_ERR: string = "";
+let PE64: bool = false;
+let MAIN_TEB: unsigned long = 0;
+let MAIN_PEB: unsigned long = 0;
+let TLS_START: unsigned long = 0;
+let TLS_END: unsigned long = 0;
+let TLS_ZERO: unsigned long = 0;
+let TLS_INDEX_VA: unsigned long = 0;
+let TLS_CALLBACKS: unsigned long = 0;
+
+fn align_up(n: unsigned long, a: unsigned long): unsigned long {
+    return (n + a - 1) & ~(a - 1);
+}
+
+fn norm_dll(name: string): string {
+    let n = lower(base_name(name));
+    return n;
+}
+
+fn dll_bare(name: string): string {
+    let n = norm_dll(name);
+    if (n.ends_with(".dll") || n.ends_with(".exe") || n.ends_with(".drv")) return n.substring(0, len(n) - 4);
+    return n;
+}
+
+// ------------------------------------------------------------ memory block
+
+fn mem_alloc_block(size: unsigned long): bool {
+    // Grow the existing block in place when we can. A second copy of a
+    // multi-gigabyte guest does not fit beside the first one.
+    if (MEM != null) {
+        let grown: *unsigned char = nx_realloc(MEM, (size_t)size);
+        if (grown != null) {
+            if (size > MEM_SIZE) memset(&grown[MEM_SIZE], 0, (size_t)(size - MEM_SIZE));
+            MEM = grown;
+            MEM_SIZE = size;
+            return true;
+        }
+    }
+    let p: *unsigned char = nx_calloc((size_t)size);
+    if (p == null) return false;
+    if (MEM != null) {
+        let keep = MEM_SIZE < size ? MEM_SIZE : size;
+        memcpy(p, MEM, keep);
+        nx_free(MEM);
+    }
+    MEM = p;
+    MEM_SIZE = size;
+    return true;
+}
+
+// Make sure guest addresses below `end` are backed.
+fn mem_ensure(end: unsigned long): bool {
+    if (end <= MEM_BASE + MEM_SIZE) return true;
+    let need = end - MEM_BASE;
+    let cap: unsigned long = 0xc0000000;
+    let ns = MEM_SIZE;
+    if (ns < 0x100000) ns = 0x100000;
+    while (ns < need) {
+        let step = ns / 2;
+        if (step < 0x100000) step = 0x100000;
+        if (ns > cap - step) {
+            ns = cap;
+            break;
+        }
+        ns = ns + step;
+    }
+    ns = align_up(ns, 0x100000);
+    if (ns > cap) ns = cap;
+    if (ns < need) return false;
+    if (mem_alloc_block(ns)) return true;
+    let exact = align_up(need, 0x1000);
+    if (exact > cap || exact == ns) return false;
+    return mem_alloc_block(exact);
+}
+
+fn mem_free_all() {
+    if (MEM != null) nx_free(MEM);
+    MEM = null;
+    MEM_SIZE = 0;
+}
+
+fn mem_fill(a: unsigned long, v: int, n: unsigned long) {
+    if (n == 0) return;
+    if (in_mem(a, n)) {
+        memset(&MEM[a - MEM_BASE], v, (size_t)n);
+        return;
+    }
+    for (i, (int)n) wr8(a + (unsigned long)i, (unsigned long)v);
+}
+
+fn mem_write_str(a: unsigned long, data: string) {
+    let n = (unsigned long)len(data);
+    if (n == 0) return;
+    if (in_mem(a, n)) {
+        nx_copy_from(&MEM[a - MEM_BASE], data, (size_t)n);
+        return;
+    }
+    for (i, (int)n) wr8(a + (unsigned long)i, (unsigned long)b8(data, i));
+}
+
+fn mem_read_str(a: unsigned long, n: unsigned long): string {
+    let out: string = "";
+    if (n == 0) return out;
+    if (in_mem(a, n)) {
+        return nx_str_from(&MEM[a - MEM_BASE], (size_t)n);
+    }
+    for (i, (int)n) out += (char)rd8(a + (unsigned long)i);
+    return out;
+}
+
+fn mem_copy(dst: unsigned long, src: unsigned long, n: unsigned long) {
+    if (n == 0) return;
+    if (in_mem(dst, n) && in_mem(src, n)) {
+        memmove(&MEM[dst - MEM_BASE], &MEM[src - MEM_BASE], (size_t)n);
+        return;
+    }
+    for (i, (int)n) wr8(dst + (unsigned long)i, (unsigned long)rd8(src + (unsigned long)i));
+}
+
+// ------------------------------------------------------------ loading
+
+fn find_mod(dll: string): int {
+    let k = norm_dll(dll);
+    if (MOD_BY_NAME.has(k)) return MOD_BY_NAME[k];
+    let b = dll_bare(dll);
+    if (MOD_BY_NAME.has(b)) return MOD_BY_NAME[b];
+    return -1;
+}
+
+fn register_mod_name(name: string, idx: int) {
+    let n = norm_dll(name);
+    if (len(n) == 0) return;
+    MOD_BY_NAME[n] = idx;
+    let b = dll_bare(name);
+    MOD_BY_NAME[b] = idx;
+    MOD_BY_NAME[b + ".dll"] = idx;
+    MOD_BY_NAME[b + ".exe"] = idx;
+}
+
+fn map_module(mi: int) {
+    let m = MODS[mi];
+    let n = PKG.modules[m.pkg_index].nxw;
+    let data = n.data;
+    let ps = (int)n.payload_start;
+    let hdr = (int)n.size_headers;
+    if (hdr > len(data) - ps) hdr = len(data) - ps;
+    if (hdr > 0) mem_write_str(m.base, data.substring(ps, hdr));
+    for (s in n.sections) {
+        let off = (int)s.foff;
+        let raw = (int)s.raw;
+        let dest = m.base + (unsigned long)s.va;
+        let vsize = (unsigned long)(s.vsize > s.raw ? s.vsize : s.raw);
+        if (off + raw > len(data)) raw = len(data) - off;
+        if (raw < 0) raw = 0;
+        if (raw > 0) mem_write_str(dest, data.substring(off, raw));
+        if (vsize > (unsigned long)raw) mem_fill(dest + (unsigned long)raw, 0, vsize - (unsigned long)raw);
+    }
+}
+
+fn apply_relocs(mi: int) {
+    let m = MODS[mi];
+    let n = PKG.modules[m.pkg_index].nxw;
+    let delta = m.base - n.image_base;
+    if (delta == 0) return;
+    if (n.reloc_rva == 0 || n.reloc_size == 0) {
+        con_log("[loader] " + m.name + " has no relocations but was moved from 0x" + hex(n.image_base) + " to 0x" + hex(m.base));
+        return;
+    }
+    let p = m.base + (unsigned long)n.reloc_rva;
+    let end = p + (unsigned long)n.reloc_size;
+    while (p + 8 <= end) {
+        let page = (unsigned long)rd32(p);
+        let bsize = (unsigned long)rd32(p + 4);
+        if (bsize < 8) break;
+        let cnt = (int)((bsize - 8) / 2);
+        for (i, cnt) {
+            let e = rd16(p + 8 + (unsigned long)(i * 2));
+            let typ = e >> 12;
+            let at = m.base + page + (unsigned long)(e & 0xfff);
+            if (typ == 3) wr32(at, (unsigned long)rd32(at) + delta);
+            else if (typ == 10) wr64(at, rd64(at) + delta);
+            else if (typ == 2) wr16(at, (unsigned long)rd16(at) + (delta >> 16));
+            else if (typ == 1) wr16(at, (unsigned long)rd16(at) + (delta & 0xffff));
+        }
+        p += bsize;
+    }
+}
+
+fn build_exports(mi: int) {
+    let n = PKG.modules[MODS[mi].pkg_index].nxw;
+    for (e in n.exports) {
+        let a = MODS[mi].base + (unsigned long)e.rva;
+        if (len(e.name) > 0) {
+            MODS[mi].exports[e.name] = a;
+            MODS[mi].exports[lower(e.name)] = a;
+        }
+        MODS[mi].exports_ord[e.ord] = a;
+    }
+}
+
+fn resolve_export(dll: string, fname: string, ord: int): unsigned long {
+    let mi = find_mod(dll);
+    if (mi < 0) return 0;
+    if (ord >= 0) {
+        let o = (unsigned int)ord;
+        if (MODS[mi].exports_ord.has(o)) return MODS[mi].exports_ord[o];
+        return 0;
+    }
+    if (MODS[mi].exports.has(fname)) return MODS[mi].exports[fname];
+    let l = lower(fname);
+    if (MODS[mi].exports.has(l)) return MODS[mi].exports[l];
+    return 0;
+}
+
+fn new_stub(dll: string, fname: string): unsigned long {
+    let a = STUB_NEXT;
+    STUB_NEXT += 16;
+    if (STUB_NEXT > STUB_END) {
+        con_log("[loader] out of import stub space");
+        STUB_NEXT = STUB_END;
+        return 0;
+    }
+    let st: StubInfo;
+    st.dll = dll;
+    st.name = fname;
+    st.api = api_lookup(dll, fname);
+    STUBS[a] = st;
+    return a;
+}
+
+fn patch_imports(mi: int) {
+    let base = MODS[mi].base;
+    let pe = base + (unsigned long)rd32(base + 0x3c);
+    let opt = pe + 24;
+    let magic = rd16(opt);
+    let is64 = magic == 0x20b;
+    let dd = opt + (is64 ? 112 : 96);
+    let imp_rva = (unsigned long)rd32(dd + 8);
+    if (imp_rva == 0) return;
+    let ptr = (unsigned long)(is64 ? 8 : 4);
+    let idx = 0;
+    while (idx < 4096) {
+        let desc = base + imp_rva + (unsigned long)(idx * 20);
+        let ilt = (unsigned long)rd32(desc);
+        let name_rva = (unsigned long)rd32(desc + 12);
+        let iat = (unsigned long)rd32(desc + 16);
+        if (ilt == 0 && name_rva == 0 && iat == 0) break;
+        let dll = read_cstr(base + name_rva, 260);
+        let lookup = ilt != 0 ? ilt : iat;
+        let t = 0;
+        while (t < 65536) {
+            let slot = base + lookup + (unsigned long)t * ptr;
+            let v = is64 ? rd64(slot) : (unsigned long)rd32(slot);
+            if (v == 0) break;
+            let by_ord = is64 ? (v >> 63) != 0 : (v & 0x80000000) != 0;
+            let fname: string = "";
+            let ord = -1;
+            if (by_ord) {
+                ord = (int)(v & 0xffff);
+                fname = "#" + (string)ord;
+            } else {
+                fname = read_cstr(base + (v & 0x7fffffff) + 2, 512);
+            }
+            let target = resolve_export(dll, fname, ord);
+            if (target == 0) target = api_data_import(dll, fname);
+            if (target == 0) target = new_stub(dll, fname);
+            let iat_slot = base + iat + (unsigned long)t * ptr;
+            if (is64) wr64(iat_slot, target); else wr32(iat_slot, target);
+            t += 1;
+        }
+        idx += 1;
+    }
+}
+
+fn load_tls_template() {
+    let m = MODS[ENTRY_MOD];
+    let base = m.base;
+    let pe = base + (unsigned long)rd32(base + 0x3c);
+    let opt = pe + 24;
+    let is64 = rd16(opt) == 0x20b;
+    let dd = opt + (is64 ? 112 : 96);
+    let rva = (unsigned long)rd32(dd + 9 * 8);
+    let size = rd32(dd + 9 * 8 + 4);
+    TLS_START = 0;
+    TLS_END = 0;
+    TLS_ZERO = 0;
+    TLS_INDEX_VA = 0;
+    TLS_CALLBACKS = 0;
+    if (rva == 0 || size < 24) return;
+    let t = base + rva;
+    if (is64) {
+        TLS_START = rd64(t);
+        TLS_END = rd64(t + 8);
+        TLS_INDEX_VA = rd64(t + 16);
+        TLS_CALLBACKS = rd64(t + 24);
+        TLS_ZERO = (unsigned long)rd32(t + 32);
+    } else {
+        TLS_START = (unsigned long)rd32(t);
+        TLS_END = (unsigned long)rd32(t + 4);
+        TLS_INDEX_VA = (unsigned long)rd32(t + 8);
+        TLS_CALLBACKS = (unsigned long)rd32(t + 12);
+        TLS_ZERO = (unsigned long)rd32(t + 16);
+    }
+}
+
+// Allocate and fill a TEB (+ TLS block) for a thread. Returns the TEB address.
+fn make_teb(stack_top: unsigned long, stack_size: unsigned long, tid: unsigned long): unsigned long {
+    let teb = heap_alloc(0x2000, true);
+    let slots = heap_alloc(64 * 8 + 1088 * 8, true);
+    if (MAIN_PEB == 0) {
+        MAIN_PEB = heap_alloc(0x1000, true);
+        if (PE64) {
+            wr64(MAIN_PEB + 0x10, MODS[ENTRY_MOD].base);
+        } else {
+            wr32(MAIN_PEB + 0x08, MODS[ENTRY_MOD].base);
+        }
+        let params = heap_alloc(0x400, true);
+        if (PE64) wr64(MAIN_PEB + 0x20, params); else wr32(MAIN_PEB + 0x10, params);
+        let heap_handle: unsigned long = 0x50000;
+        if (PE64) wr64(MAIN_PEB + 0x30, heap_handle); else wr32(MAIN_PEB + 0x18, heap_handle);
+        wr32(MAIN_PEB + (PE64 ? 0x118 : 0xa4), 10);
+        wr32(MAIN_PEB + (PE64 ? 0x11c : 0xa8), 0);
+        wr16(MAIN_PEB + (PE64 ? 0x120 : 0xac), 19041);
+    }
+    if (PE64) {
+        wr64(teb + 0x00, 0);
+        wr64(teb + 0x08, stack_top);
+        wr64(teb + 0x10, stack_top - stack_size);
+        wr64(teb + 0x30, teb);
+        wr64(teb + 0x40, 0x1000);
+        wr64(teb + 0x48, tid);
+        wr64(teb + 0x58, slots);
+        wr64(teb + 0x60, MAIN_PEB);
+    } else {
+        wr32(teb + 0x00, 0xffffffff);
+        wr32(teb + 0x04, stack_top);
+        wr32(teb + 0x08, stack_top - stack_size);
+        wr32(teb + 0x18, teb);
+        wr32(teb + 0x20, 0x1000);
+        wr32(teb + 0x24, tid);
+        wr32(teb + 0x2c, slots);
+        wr32(teb + 0x30, MAIN_PEB);
+    }
+    if (TLS_END > TLS_START || TLS_ZERO > 0) {
+        let raw = TLS_END > TLS_START ? TLS_END - TLS_START : (unsigned long)0;
+        let total = raw + TLS_ZERO;
+        let block = heap_alloc(total < 16 ? 16 : total, true);
+        mem_copy(block, TLS_START, raw);
+        if (PE64) wr64(slots, block); else wr32(slots, block);
+    }
+    return teb;
+}
+
+fn teb_tls_array(teb: unsigned long): unsigned long {
+    if (PE64) return rd64(teb + 0x58);
+    return (unsigned long)rd32(teb + 0x2c);
+}
+
+// Reset everything and load PKG. Returns false with LOAD_ERR on failure.
+fn load_package(p: NxPackage): bool {
+    PKG = p;
+    PE64 = p.pe64;
+    MODS.clear();
+    MOD_BY_NAME.clear();
+    STUBS.clear();
+    LOAD_ERR = "";
+    ENTRY_MOD = 0;
+    mem_free_all();
+    cpu_reset(PE64);
+    fs_reset();
+    for (i, len(p.asset_paths)) fs_seed(p.asset_paths[i], p.asset_data[i]);
+
+    // order: entry first, then the rest
+    let order: []int;
+    order.push(p.entry);
+    for (i, len(p.modules)) {
+        if (i != p.entry) order.push(i);
+    }
+    let entry_nxw = p.modules[p.entry].nxw;
+    if (PE64) {
+        GUEST_BASE = entry_nxw.image_base;
+        if (GUEST_BASE < 0x10000 || GUEST_BASE > 0x7ff000000000) GUEST_BASE = 0x140000000;
+    } else {
+        GUEST_BASE = entry_nxw.image_base;
+        if (GUEST_BASE < 0x10000 || GUEST_BASE >= 0x40000000) GUEST_BASE = 0x400000;
+    }
+    let total: unsigned long = 0;
+    for (i in order) total += align_up((unsigned long)p.modules[i].nxw.size_image, 0x10000);
+    IMAGE_END = GUEST_BASE + total;
+    STUB_BASE = IMAGE_END + 0x10000;
+    STUB_END = STUB_BASE + 0x100000;
+    RET_MARK = STUB_END - 0x100;
+    STUB_NEXT = STUB_BASE;
+    let stack_size: unsigned long = PE64 ? 0x800000 : 0x400000;
+    STACK_TOP = STUB_END + 0x10000 + stack_size;
+    HEAP_START = STACK_TOP + 0x10000;
+    MEM_BASE = PE64 ? GUEST_BASE : (unsigned long)0x10000;
+    if (!mem_alloc_block(align_up(HEAP_START - MEM_BASE + 0x4000000, 0x100000))) {
+        LOAD_ERR = "out of memory";
+        return false;
+    }
+    heap_init(HEAP_START);
+    // stub area: fill with int3 so a stray jump is caught
+    mem_fill(STUB_BASE, 0xcc, STUB_END - STUB_BASE);
+
+    let off: unsigned long = 0;
+    for (i in order) {
+        let n = p.modules[i].nxw;
+        let m: LMod;
+        m.name = p.modules[i].name;
+        m.base = GUEST_BASE + off;
+        m.size = (unsigned long)n.size_image;
+        m.pkg_index = i;
+        m.synthetic = false;
+        m.is_dll = n.dll;
+        m.entry = n.entry != 0 ? m.base + (unsigned long)n.entry : (unsigned long)0;
+        MODS.push(m);
+        let mi = len(MODS) - 1;
+        if (i == p.entry) ENTRY_MOD = mi;
+        register_mod_name(m.name, mi);
+        if (len(n.module_name) > 0) register_mod_name(n.module_name, mi);
+        off += align_up(m.size, 0x10000);
+    }
+    for (i in order) {
+        let n = p.modules[i].nxw;
+        let ps = (int)n.payload_start;
+        if (ps + 2 > len(n.data) || n.data[ps] != 'M' || n.data[ps + 1] != 'Z') {
+            LOAD_ERR = p.modules[i].name + " was packed without its PE headers by an old converter; convert the .exe again with exe2nxw";
+            return false;
+        }
+    }
+    for (mi, len(MODS)) {
+        map_module(mi);
+        apply_relocs(mi);
+        build_exports(mi);
+    }
+    patch_msvc_locale_names();
+    win32_init();
+    for (mi, len(MODS)) patch_imports(mi);
+    hle_install();
+    load_tls_template();
+    R[4] = STACK_TOP - 0x100;
+    R[5] = 0;
+    MAIN_TEB = make_teb(STACK_TOP, stack_size, 0x1004);
+    FS_BASE = MAIN_TEB;
+    GS_BASE = MAIN_TEB;
+    sched_init_main(MAIN_TEB, STACK_TOP, stack_size);
+    win32_after_load();
+    return true;
+}
+
+// MSVC std::locale("English_United States") fails without code pages; use "C".
+fn patch_msvc_locale_names() {
+    let needle = "English_United States";
+    for (m in MODS) {
+        let s = mem_read_str(m.base, m.size);
+        let at = s.index_of(needle);
+        while (at >= 0) {
+            wr8(m.base + (unsigned long)at, 0x43);
+            wr8(m.base + (unsigned long)at + 1, 0);
+            at = s.index_of(needle, at + 1);
+        }
+    }
+}
+
+fn read_cstr(a: unsigned long, max: int): string {
+    let out: string = "";
+    let i = 0;
+    while (i < max) {
+        let c = rd8(a + (unsigned long)i);
+        if (c == 0 || CPU_STOP == STOP_FAULT) break;
+        out += (char)c;
+        i += 1;
+    }
+    return out;
+}
+
+fn read_wstr(a: unsigned long, max: int): string {
+    let out: string = "";
+    let i = 0;
+    while (i < max) {
+        let c = rd16(a + (unsigned long)(i * 2));
+        if (c == 0 || CPU_STOP == STOP_FAULT) break;
+        if (c >= 0xd800 && c < 0xdc00) {
+            let c2 = rd16(a + (unsigned long)((i + 1) * 2));
+            if (c2 >= 0xdc00 && c2 < 0xe000) {
+                out += utf8_of_code(0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00));
+                i += 2;
+                continue;
+            }
+        }
+        out += utf8_of_code(c);
+        i += 1;
+    }
+    return out;
+}
+
+// synthetic module for a system DLL known only through API stubs
+fn ensure_system_module(name: string): int {
+    let mi = find_mod(name);
+    if (mi >= 0) return mi;
+    let m: LMod;
+    let b = dll_bare(name);
+    m.name = b + ".dll";
+    m.base = STUB_NEXT;
+    STUB_NEXT += 0x100;
+    m.size = 0x100;
+    m.pkg_index = -1;
+    m.synthetic = true;
+    m.is_dll = true;
+    m.entry = 0;
+    MODS.push(m);
+    let idx = len(MODS) - 1;
+    register_mod_name(m.name, idx);
+    return idx;
+}
+
+fn module_index_of_handle(h: unsigned long): int {
+    if (h == 0) return ENTRY_MOD;
+    for (i, m in MODS) {
+        if (m.base == h) return i;
+    }
+    return -1;
+}
+
+fn module_index_of_addr(a: unsigned long): int {
+    for (i, m in MODS) {
+        if (a >= m.base && a < m.base + m.size) return i;
+    }
+    return -1;
+}
+
+fn get_proc_address(h: unsigned long, fname: string, ord: int): unsigned long {
+    let mi = module_index_of_handle(h);
+    if (mi < 0) return 0;
+    if (ord >= 0) {
+        let o = (unsigned int)ord;
+        if (MODS[mi].exports_ord.has(o)) return MODS[mi].exports_ord[o];
+        return 0;
+    }
+    if (MODS[mi].exports.has(fname)) return MODS[mi].exports[fname];
+    let lname = lower(fname);
+    if (MODS[mi].exports.has(lname)) return MODS[mi].exports[lname];
+    if (!MODS[mi].synthetic && MODS[mi].pkg_index >= 0) return 0;
+    let api = api_lookup(MODS[mi].name, fname);
+    if (api < 0) {
+        let d = api_data_import(MODS[mi].name, fname);
+        return d;
+    }
+    let a = new_stub(MODS[mi].name, fname);
+    MODS[mi].exports[fname] = a;
+    return a;
+}

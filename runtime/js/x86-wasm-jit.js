@@ -379,7 +379,7 @@ export class X86WasmJIT {
   ensureWasmMemory() {
     if (this._wasmMem) return this._wasmMem;
     const pages = Math.max(1, Math.ceil(this.cpu.mem.length / 65536));
-    // Allow growth — pe32 maps main.pak (~45MB) after JIT may already be live.
+    // Allow growth — large assets may be mapped after the JIT is already live.
     const maxPages = 8192; // 512 MiB
     this._wasmMem = new WebAssembly.Memory({ initial: pages, maximum: maxPages });
     const view = new Uint8Array(this._wasmMem.buffer);

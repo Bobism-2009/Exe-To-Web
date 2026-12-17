@@ -1,0 +1,489 @@
+// x87 floating point unit. Values are held as doubles; 80-bit memory
+// operands are converted on load and store.
+#include <math.h>
+
+let FPU_R: *float = null;
+let FPU_TAG: int[8];
+let FPU_TOP: int = 0;
+let FPU_CW: int = 0x37f;
+let FPU_SW: int = 0;
+
+fn fpu_reset() {
+    if (FPU_R == null) FPU_R = new float[8];
+    for (i, 8) {
+        FPU_R[i] = 0.0;
+        FPU_TAG[i] = 1;
+    }
+    FPU_TOP = 0;
+    FPU_CW = 0x37f;
+    FPU_SW = 0;
+}
+
+fn fpu_emms() {
+    for (i, 8) FPU_TAG[i] = 1;
+}
+
+fn fpu_sw(): int {
+    return (FPU_SW & ~0x3800) | ((FPU_TOP & 7) << 11);
+}
+
+fn fpu_set_sw(v: int) {
+    FPU_SW = v & ~0x3800;
+    FPU_TOP = (v >> 11) & 7;
+}
+
+fn fpu_st(i: int): float {
+    return FPU_R[(FPU_TOP + i) & 7];
+}
+
+fn fpu_set(i: int, v: float) {
+    let p = (FPU_TOP + i) & 7;
+    FPU_R[p] = v;
+    FPU_TAG[p] = 0;
+}
+
+fn fpu_push(v: float) {
+    FPU_TOP = (FPU_TOP - 1) & 7;
+    FPU_R[FPU_TOP] = v;
+    FPU_TAG[FPU_TOP] = 0;
+}
+
+fn fpu_pop(): float {
+    let v = FPU_R[FPU_TOP];
+    FPU_TAG[FPU_TOP] = 1;
+    FPU_TOP = (FPU_TOP + 1) & 7;
+    return v;
+}
+
+fn fpu_cc(c3: bool, c2: bool, c0: bool) {
+    let s = FPU_SW & ~0x4500;
+    if (c0) s |= 0x100;
+    if (c2) s |= 0x400;
+    if (c3) s |= 0x4000;
+    FPU_SW = s;
+}
+
+fn fpu_compare(a: float, b: float) {
+    if (isnan(a) || isnan(b)) fpu_cc(true, true, true);
+    else if (a > b) fpu_cc(false, false, false);
+    else if (a < b) fpu_cc(false, false, true);
+    else fpu_cc(true, false, false);
+}
+
+fn fpu_comi(a: float, b: float) {
+    FL &= ~(unsigned int)F_ARITH;
+    if (isnan(a) || isnan(b)) FL |= F_ZF | F_PF | F_CF;
+    else if (a < b) FL |= F_CF;
+    else if (a == b) FL |= F_ZF;
+}
+
+fn fpu_round(x: float): float {
+    let rc = (FPU_CW >> 10) & 3;
+    if (rc == 1) return floor(x);
+    if (rc == 2) return ceil(x);
+    if (rc == 3) return trunc(x);
+    return nearbyint(x);
+}
+
+// integer store with x87 "integer indefinite" on overflow
+fn fpu_to_int(x: float, bytes: int, truncate: bool): unsigned long {
+    let r = truncate ? trunc(x) : fpu_round(x);
+    if (bytes == 2) {
+        if (isnan(r) || r > 32767.0 || r < -32768.0) return 0x8000;
+        return (unsigned long)(long)r & 0xffff;
+    }
+    if (bytes == 4) {
+        if (isnan(r) || r > 2147483647.0 || r < -2147483648.0) return 0x80000000;
+        return (unsigned long)(long)r & 0xffffffff;
+    }
+    if (isnan(r) || r >= 9223372036854775808.0 || r < -9223372036854775808.0) return 0x8000000000000000;
+    return (unsigned long)(long)r;
+}
+
+fn fpu_load80(a: unsigned long): float {
+    let mant = rd64(a);
+    let se = (int)rd16(a + 8);
+    let sign = (se & 0x8000) != 0;
+    let e = se & 0x7fff;
+    let v = 0.0;
+    if (e == 0 && mant == 0) {
+        v = 0.0;
+    } else if (e == 0x7fff) {
+        if ((mant << 1) == 0) v = INFINITY; else v = NAN;
+    } else {
+        v = ldexp((float)mant, e - 16383 - 63);
+    }
+    return sign ? -v : v;
+}
+
+fn fpu_store80(a: unsigned long, x: float) {
+    let sign = signbit(x) != 0;
+    let mant: unsigned long = 0;
+    let e = 0;
+    let ax = fabs(x);
+    if (isnan(x)) {
+        mant = 0xc000000000000000;
+        e = 0x7fff;
+    } else if (isinf(x)) {
+        mant = 0x8000000000000000;
+        e = 0x7fff;
+    } else if (ax == 0.0) {
+        mant = 0;
+        e = 0;
+    } else {
+        let ex: int = 0;
+        let fr = frexp(ax, &ex);
+        // fr in [0.5, 1): mantissa with explicit integer bit
+        mant = (unsigned long)ldexp(fr, 64);
+        e = ex - 1 + 16383;
+    }
+    wr64(a, mant);
+    wr16(a + 8, (unsigned long)(e | (sign ? 0x8000 : 0)));
+}
+
+fn fpu_load_m(sz: int, a: unsigned long, is_int: bool): float {
+    if (is_int) {
+        if (sz == 2) return (float)(long)sx16((unsigned long)rd16(a));
+        if (sz == 4) return (float)(long)sx32((unsigned long)rd32(a));
+        return (float)(long)rd64(a);
+    }
+    if (sz == 4) return (float)from_bits32(rd32(a));
+    if (sz == 8) return from_bits64(rd64(a));
+    return fpu_load80(a);
+}
+
+// arith kind: 0 add 1 mul 2 com 3 comp 4 sub 5 subr 6 div 7 divr
+fn fpu_arith(kind: int, dst: int, src: float, pop_after: bool) {
+    let a = fpu_st(dst);
+    let r = a;
+    switch (kind) {
+        case 0: r = a + src; break; 
+        case 1: r = a * src; break; 
+        case 2:
+        case 3:
+            fpu_compare(a, src);
+            if (kind == 3) fpu_pop();
+            if (pop_after) fpu_pop();
+            return;
+        
+        case 4: r = a - src; break; 
+        case 5: r = src - a; break; 
+        case 6: r = a / src; break; 
+        default: r = src / a; 
+    }
+    fpu_set(dst, r);
+    if (pop_after) fpu_pop();
+}
+
+fn fpu_store_env(a: unsigned long) {
+    // 28-byte protected-mode environment (32-bit layout; good enough for 64-bit)
+    for (i, 28) wr8(a + (unsigned long)i, 0);
+    wr16(a, (unsigned long)FPU_CW);
+    wr16(a + 4, (unsigned long)fpu_sw());
+    let tw: unsigned long = 0;
+    for (i, 8) {
+        if (FPU_TAG[i] != 0) tw |= (unsigned long)3 << (i * 2);
+    }
+    wr16(a + 8, tw);
+}
+
+fn fpu_load_env(a: unsigned long) {
+    FPU_CW = (int)rd16(a);
+    fpu_set_sw((int)rd16(a + 4));
+    let tw = rd16(a + 8);
+    for (i, 8) FPU_TAG[i] = ((tw >> (i * 2)) & 3) == 3 ? 1 : 0;
+}
+
+fn fpu_exec(op: int) {
+    modrm(0);
+    let sub = m_reg & 7;
+    let rm = m_rm & 7;
+    if (!m_isreg) {
+        let a = m_ea;
+        switch (op) {
+            case 0xd8: fpu_arith(sub, 0, fpu_load_m(4, a, false), false); return; 
+            case 0xdc: fpu_arith(sub, 0, fpu_load_m(8, a, false), false); return; 
+            case 0xda: fpu_arith(sub, 0, fpu_load_m(4, a, true), false); return; 
+            case 0xde: fpu_arith(sub, 0, fpu_load_m(2, a, true), false); return; 
+            case 0xd9:
+                if (sub == 0) fpu_push(fpu_load_m(4, a, false));
+                else if (sub == 2 || sub == 3) {
+                    wr32(a, (unsigned long)bits((float32)fpu_st(0)));
+                    if (sub == 3) fpu_pop();
+                } else if (sub == 4) fpu_load_env(a);
+                else if (sub == 5) FPU_CW = (int)rd16(a);
+                else if (sub == 6) fpu_store_env(a);
+                else if (sub == 7) wr16(a, (unsigned long)FPU_CW);
+                else cpu_badop("D9 /1");
+                return;
+            
+            case 0xdb:
+                if (sub == 0) fpu_push(fpu_load_m(4, a, true));
+                else if (sub == 1) { wr32(a, fpu_to_int(fpu_st(0), 4, true)); fpu_pop(); }
+                else if (sub == 2 || sub == 3) {
+                    wr32(a, fpu_to_int(fpu_st(0), 4, false));
+                    if (sub == 3) fpu_pop();
+                } else if (sub == 5) fpu_push(fpu_load80(a));
+                else if (sub == 7) { fpu_store80(a, fpu_st(0)); fpu_pop(); }
+                else cpu_badop("DB /" + (string)sub);
+                return;
+            
+            case 0xdd:
+                if (sub == 0) fpu_push(fpu_load_m(8, a, false));
+                else if (sub == 1) { wr64(a, fpu_to_int(fpu_st(0), 8, true)); fpu_pop(); }
+                else if (sub == 2 || sub == 3) {
+                    wr64(a, bits(fpu_st(0)));
+                    if (sub == 3) fpu_pop();
+                } else if (sub == 4) {
+                    fpu_load_env(a);
+                    for (i, 8) FPU_R[(FPU_TOP + i) & 7] = fpu_load80(a + 28 + (unsigned long)(i * 10));
+                } else if (sub == 6) {
+                    fpu_store_env(a);
+                    for (i, 8) fpu_store80(a + 28 + (unsigned long)(i * 10), fpu_st(i));
+                    fpu_reset();
+                } else if (sub == 7) wr16(a, (unsigned long)fpu_sw());
+                else cpu_badop("DD /" + (string)sub);
+                return;
+            
+            case 0xdf:
+                if (sub == 0) fpu_push(fpu_load_m(2, a, true));
+                else if (sub == 1) { wr16(a, fpu_to_int(fpu_st(0), 2, true)); fpu_pop(); }
+                else if (sub == 2 || sub == 3) {
+                    wr16(a, fpu_to_int(fpu_st(0), 2, false));
+                    if (sub == 3) fpu_pop();
+                } else if (sub == 5) fpu_push(fpu_load_m(8, a, true));
+                else if (sub == 7) { wr64(a, fpu_to_int(fpu_st(0), 8, false)); fpu_pop(); }
+                else if (sub == 4) {
+                    let v = 0.0;
+                    let i = 8;
+                    while (i >= 0) {
+                        let b = (int)rd8(a + (unsigned long)i);
+                        v = v * 100.0 + (float)((b >> 4) * 10 + (b & 15));
+                        i -= 1;
+                    }
+                    if ((rd8(a + 9) & 0x80) != 0) v = -v;
+                    fpu_push(v);
+                } else {
+                    let v = fpu_round(fpu_pop());
+                    let neg = v < 0.0;
+                    let x = (unsigned long)fabs(v);
+                    for (i, 9) {
+                        let lo = x % 10;
+                        x = x / 10;
+                        let hi = x % 10;
+                        x = x / 10;
+                        wr8(a + (unsigned long)i, lo | (hi << 4));
+                    }
+                    wr8(a + 9, neg ? 0x80 : 0);
+                }
+                return;
+            
+            default:
+        }
+        return;
+    }
+    // register forms
+    switch (op) {
+        case 0xd8:
+            fpu_arith(sub, 0, fpu_st(rm), false);
+            return;
+        
+        case 0xdc:
+        case 0xde:
+            let k = sub;
+            if (k == 4) k = 5;
+            else if (k == 5) k = 4;
+            else if (k == 6) k = 7;
+            else if (k == 7) k = 6;
+            if (op == 0xde && sub == 3) {
+                if (rm == 1) {
+                    fpu_compare(fpu_st(0), fpu_st(1));
+                    fpu_pop();
+                    fpu_pop();
+                } else cpu_badop("DE /3");
+                return;
+            }
+            if (k == 2 || k == 3) {
+                fpu_compare(fpu_st(0), fpu_st(rm));
+                if (k == 3) fpu_pop();
+                if (op == 0xde) fpu_pop();
+                return;
+            }
+            fpu_arith(k, rm, fpu_st(0), op == 0xde);
+            return;
+        
+        case 0xd9:
+            fpu_d9_reg(sub, rm);
+            return;
+        
+        case 0xda:
+            if (sub < 4) {
+                let take = false;
+                if (sub == 0) take = (FL & F_CF) != 0;
+                else if (sub == 1) take = (FL & F_ZF) != 0;
+                else if (sub == 2) take = (FL & (F_CF | F_ZF)) != 0;
+                else take = (FL & F_PF) != 0;
+                if (take) fpu_set(0, fpu_st(rm));
+                return;
+            }
+            if (sub == 5 && rm == 1) {
+                fpu_compare(fpu_st(0), fpu_st(1));
+                fpu_pop();
+                fpu_pop();
+                return;
+            }
+            cpu_badop("DA reg");
+            return;
+        
+        case 0xdb:
+            if (sub < 4) {
+                let take = false;
+                if (sub == 0) take = (FL & F_CF) == 0;
+                else if (sub == 1) take = (FL & F_ZF) == 0;
+                else if (sub == 2) take = (FL & (F_CF | F_ZF)) == 0;
+                else take = (FL & F_PF) == 0;
+                if (take) fpu_set(0, fpu_st(rm));
+                return;
+            }
+            if (sub == 4) {
+                if (rm == 2) { FPU_SW &= 0x7f00; return; }
+                if (rm == 3) { fpu_reset(); return; }
+                return;
+            }
+            if (sub == 5 || sub == 6) {
+                fpu_comi(fpu_st(0), fpu_st(rm));
+                return;
+            }
+            cpu_badop("DB reg");
+            return;
+        
+        case 0xdd:
+            if (sub == 0) FPU_TAG[(FPU_TOP + rm) & 7] = 1;
+            else if (sub == 2) fpu_set(rm, fpu_st(0));
+            else if (sub == 3) {
+                fpu_set(rm, fpu_st(0));
+                fpu_pop();
+            } else if (sub == 4 || sub == 5) {
+                fpu_compare(fpu_st(0), fpu_st(rm));
+                if (sub == 5) fpu_pop();
+            } else cpu_badop("DD reg");
+            return;
+        
+        case 0xdf:
+            if (sub == 4 && rm == 0) {
+                wreg(0, 2, (unsigned long)fpu_sw());
+                return;
+            }
+            if (sub == 5 || sub == 6) {
+                fpu_comi(fpu_st(0), fpu_st(rm));
+                fpu_pop();
+                return;
+            }
+            if (sub == 0) {
+                FPU_TAG[(FPU_TOP + rm) & 7] = 1;
+                fpu_pop();
+                return;
+            }
+            cpu_badop("DF reg");
+            return;
+        
+        default:
+    }
+}
+
+fn fpu_d9_reg(sub: int, rm: int) {
+    if (sub == 0) {
+        fpu_push(fpu_st(rm));
+        return;
+    }
+    if (sub == 1) {
+        let t = fpu_st(0);
+        fpu_set(0, fpu_st(rm));
+        fpu_set(rm, t);
+        return;
+    }
+    let code = 0xc0 + sub * 8 + rm;
+    let x = fpu_st(0);
+    switch (code) {
+        case 0xd0: return;
+        case 0xe0: fpu_set(0, -x); return; 
+        case 0xe1: fpu_set(0, fabs(x)); return; 
+        case 0xe4: fpu_compare(x, 0.0); return; 
+        case 0xe5:
+            let p = (FPU_TOP) & 7;
+            let neg = signbit(x) != 0;
+            let c1 = neg;
+            if (FPU_TAG[p] != 0) fpu_cc(true, false, true);
+            else if (isnan(x)) fpu_cc(false, false, true);
+            else if (isinf(x)) fpu_cc(false, true, true);
+            else if (x == 0.0) fpu_cc(true, false, false);
+            else fpu_cc(false, true, false);
+            if (c1) FPU_SW |= 0x200; else FPU_SW &= ~0x200;
+            return;
+        
+        case 0xe8: fpu_push(1.0); return; 
+        case 0xe9: fpu_push(3.321928094887362347870319429489390175864831393); return; 
+        case 0xea: fpu_push(1.442695040888963407359924681001892137426645954); return; 
+        case 0xeb: fpu_push(3.141592653589793238462643383279502884197169399); return; 
+        case 0xec: fpu_push(0.301029995663981195213738894724493026768189881); return; 
+        case 0xed: fpu_push(0.693147180559945309417232121458176568075500134); return; 
+        case 0xee: fpu_push(0.0); return; 
+        case 0xf0: fpu_set(0, pow(2.0, x) - 1.0); return; 
+        case 0xf1:
+            let y = fpu_st(1);
+            fpu_pop();
+            fpu_set(0, y * log2(x));
+            return;
+        
+        case 0xf2:
+            fpu_set(0, tan(x));
+            fpu_push(1.0);
+            FPU_SW &= ~0x400;
+            return;
+        
+        case 0xf3:
+            let y = fpu_st(1);
+            fpu_pop();
+            fpu_set(0, atan2(y, x));
+            return;
+        
+        case 0xf4:
+            let ex: int = 0;
+            let fr = frexp(x, &ex);
+            fpu_set(0, (float)(ex - 1));
+            fpu_push(fr * 2.0);
+            return;
+        
+        case 0xf5:
+        case 0xf8:
+            let y = fpu_st(1);
+            let r = code == 0xf8 ? fmod(x, y) : remainder(x, y);
+            fpu_set(0, r);
+            let q = (long)trunc(code == 0xf8 ? (x - r) / y : (x - r) / y);
+            if (q < 0) q = 0 - q;
+            fpu_cc((q & 2) != 0, false, (q & 4) != 0);
+            if ((q & 1) != 0) FPU_SW |= 0x200; else FPU_SW &= ~0x200;
+            return;
+        
+        case 0xf6: FPU_TOP = (FPU_TOP - 1) & 7; return; 
+        case 0xf7: FPU_TOP = (FPU_TOP + 1) & 7; return; 
+        case 0xf9:
+            let y = fpu_st(1);
+            fpu_pop();
+            fpu_set(0, y * log2(x + 1.0));
+            return;
+        
+        case 0xfa: fpu_set(0, sqrt(x)); return; 
+        case 0xfb:
+            fpu_set(0, sin(x));
+            fpu_push(cos(x));
+            FPU_SW &= ~0x400;
+            return;
+        
+        case 0xfc: fpu_set(0, fpu_round(x)); return; 
+        case 0xfd: fpu_set(0, ldexp(x, (int)trunc(fpu_st(1)))); return; 
+        case 0xfe: fpu_set(0, sin(x)); FPU_SW &= ~0x400; return; 
+        case 0xff: fpu_set(0, cos(x)); FPU_SW &= ~0x400; return; 
+        default: cpu_badop("D9 " + hex((unsigned long)code)); 
+    }
+}

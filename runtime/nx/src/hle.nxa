@@ -1,0 +1,847 @@
+// High-level replacements for hot guest library code. Each one is found by a
+// byte signature in a loaded module and patched with a jump to a native stub,
+// so the guest calls it exactly as before.
+//
+// zlib inflate_fast (1.2.5+ state layout, 32-bit): Clickteam's mmfs2.dll
+// inflates every image and sound it loads with a static zlib; interpreting
+// that loop is most of the load time.
+#include <std/inline>
+
+inline_cpp! {
+#include <cstdint>
+#include <cstring>
+
+// Clickteam pixel loops and checksums (mmf2d3d9.dll texture uploads, mmfs2.dll).
+static uint8_t* nx_gp(uint8_t* mem, uint64_t base, uint64_t size, uint32_t a, uint64_t n) {
+    uint64_t h = (uint64_t)a - base;
+    if ((uint64_t)a < base || h >= size || n > size - h) return nullptr;
+    return mem + h;
+}
+// kind 1: 4->3 bytes; 2: rgb + alpha plane; 3: color key -> argb; 4: rgb + 0xff alpha
+static int nx_hle_px(uint8_t* mem, uint64_t base, uint64_t size, int kind, uint32_t dst, uint32_t src, uint32_t aux, uint32_t n) {
+    if ((int32_t)n <= 0) return 0;
+    uint8_t* d = nx_gp(mem, base, size, dst, (uint64_t)n * (kind == 1 ? 3 : 4));
+    uint8_t* s = nx_gp(mem, base, size, src, (uint64_t)n * 4);
+    if (!d || !s) return 1;
+    if (kind == 1) {
+        for (uint32_t i = 0; i < n; i++) { d[3*i] = s[4*i]; d[3*i+1] = s[4*i+1]; d[3*i+2] = s[4*i+2]; }
+    } else if (kind == 2) {
+        uint8_t* a = nx_gp(mem, base, size, aux, n);
+        if (!a) return 1;
+        for (uint32_t i = 0; i < n; i++) { d[4*i] = s[4*i]; d[4*i+1] = s[4*i+1]; d[4*i+2] = s[4*i+2]; d[4*i+3] = a[i]; }
+    } else if (kind == 3) {
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t v; memcpy(&v, s + 4*i, 4); v &= 0xffffff;
+            uint32_t o = v == aux ? 0u : (v | 0xff000000u);
+            memcpy(d + 4*i, &o, 4);
+        }
+    } else {
+        for (uint32_t i = 0; i < n; i++) { d[4*i] = s[4*i]; d[4*i+1] = s[4*i+1]; d[4*i+2] = s[4*i+2]; d[4*i+3] = 0xff; }
+    }
+    return 0;
+}
+static int64_t nx_hle_adler(uint8_t* mem, uint64_t base, uint64_t size, uint32_t adler, uint32_t buf, uint32_t len) {
+    if (buf == 0) return 1;
+    uint8_t* p = nx_gp(mem, base, size, buf, len);
+    if (!p) return -1;
+    uint32_t a = adler & 0xffff, b = adler >> 16;
+    while (len > 0) {
+        uint32_t k = len < 5552 ? len : 5552;
+        len -= k;
+        while (k--) { a += *p++; b += a; }
+        a %= 65521; b %= 65521;
+    }
+    return (int64_t)((b << 16) | a);
+}
+static int64_t nx_hle_ck16(uint8_t* mem, uint64_t base, uint64_t size, uint32_t buf, uint32_t len) {
+    uint8_t* p = nx_gp(mem, base, size, buf, len);
+    if (!p) return -1;
+    uint16_t dx = 0;
+    for (uint32_t i = 0; i < len; i++) { dx = (uint16_t)(dx + p[i]); dx = (uint16_t)((dx << 1) | (dx >> 15)); }
+    return dx;
+}
+// mmfs2 alpha split / BGR swap (cdecl px, w, h, split, swap, color)
+static int64_t nx_hle_swz(uint8_t* mem, uint64_t base, uint64_t size, uint32_t px, int32_t w, int32_t h, uint32_t split, uint32_t swap, uint32_t color) {
+    if (w <= 0 || h <= 0) return 0;
+    uint64_t cnt = (uint64_t)w * (uint64_t)h;
+    uint8_t* p = nx_gp(mem, base, size, px, cnt * 4);
+    if (!p) return -1;
+    if (split) {
+        uint32_t stride = ((uint32_t)w + 3) & ~3u;
+        uint8_t* a = nx_gp(mem, base, size, px + (uint32_t)cnt * 4, (uint64_t)stride * (uint64_t)h);
+        if (!a) return -1;
+        for (int32_t y = 0; y < h; y++) {
+            uint8_t* ar = a + (uint64_t)y * stride;
+            for (int32_t x = 0; x < w; x++, p += 4) {
+                if (swap) { uint8_t t = p[0]; p[0] = p[2]; p[2] = t; }
+                ar[x] = p[3]; p[3] = 0;
+            }
+        }
+        return (int64_t)(px + (uint32_t)cnt * 4);
+    }
+    uint32_t c = swap ? color : (((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff));
+    for (uint64_t i = 0; i < cnt; i++, p += 4) {
+        if (p[3] == 0) { memcpy(p, &c, 4); if (!swap) p[3] = 0; }
+        else { if (swap) { uint8_t t = p[0]; p[0] = p[2]; p[2] = t; } p[3] = 0; }
+    }
+    return 0;
+}
+
+// LZ4 block decoder with LZ4_decompress_safe's contract: the decoded size,
+// or a negative value for bad input or a too small destination.
+static int64_t nx_hle_lz4(uint8_t* mem, uint64_t base, uint64_t size, uint32_t src, uint32_t dst, int32_t n, int32_t cap) {
+    if (n < 0 || cap < 0) return -1;
+    uint8_t* ip = nx_gp(mem, base, size, src, (uint64_t)n);
+    uint8_t* op0 = nx_gp(mem, base, size, dst, (uint64_t)cap);
+    if (!ip || !op0) return -1;
+    const uint8_t* iend = ip + n;
+    uint8_t* op = op0;
+    uint8_t* oend = op0 + cap;
+    if (cap == 0) return (n == 1 && *ip == 0) ? 0 : -1;
+    if (n == 0) return -1;
+    for (;;) {
+        unsigned token = *ip++;
+        size_t lit = token >> 4;
+        if (lit == 15) {
+            unsigned s;
+            do { if (ip >= iend) return -1; s = *ip++; lit += s; } while (s == 255);
+        }
+        if (lit > (size_t)(iend - ip) || lit > (size_t)(oend - op)) return -1;
+        memcpy(op, ip, lit);
+        op += lit; ip += lit;
+        if (ip == iend) break;
+        if (iend - ip < 2) return -1;
+        size_t off = (size_t)ip[0] | ((size_t)ip[1] << 8);
+        ip += 2;
+        if (off == 0 || off > (size_t)(op - op0)) return -1;
+        size_t ml = token & 15;
+        if (ml == 15) {
+            unsigned s;
+            do { if (ip >= iend) return -1; s = *ip++; ml += s; } while (s == 255);
+        }
+        ml += 4;
+        if (ml > (size_t)(oend - op)) return -1;
+        const uint8_t* m = op - off;
+        if (off >= ml) memcpy(op, m, ml);
+        else for (size_t i = 0; i < ml; i++) op[i] = m[i];
+        op += ml;
+    }
+    return (int64_t)(op - op0);
+}
+
+// ---- zlib inflate() replacement (1.2.8 z_stream). The decoder keeps its own
+// state per guest stream. When input runs out inside a block it stops at the
+// last whole symbol and resumes there with the block's tables once more input
+// arrives; output is handed out as the guest makes room for it.
+#include <vector>
+#include <unordered_map>
+
+// count/symbol is the canonical code (puff); fast maps the next NX_FAST input
+// bits to (symbol << 4 | length) for codes up to NX_FAST bits, 0 otherwise.
+static const int NX_FAST = 10;
+struct NxHuff { short count[16]; short symbol[320]; uint16_t fast[1 << NX_FAST]; };
+
+static int nx_huff_build(NxHuff* h, const short* len, int n) {
+    for (int i = 0; i < 16; i++) h->count[i] = 0;
+    for (int i = 0; i < n; i++) h->count[len[i]]++;
+    memset(h->fast, 0, sizeof(h->fast));
+    if (h->count[0] == n) return 0;
+    int left = 1;
+    for (int i = 1; i < 16; i++) { left <<= 1; left -= h->count[i]; if (left < 0) return left; }
+    short offs[16]; offs[1] = 0;
+    for (int i = 1; i < 15; i++) offs[i + 1] = offs[i] + h->count[i];
+    for (int i = 0; i < n; i++) if (len[i] != 0) h->symbol[offs[len[i]]++] = (short)i;
+    // canonical codes in order of length, then symbol; deflate sends them
+    // most significant bit first, so the table is indexed by the reversed code
+    int code = 0, k = 0;
+    for (int l = 1; l <= NX_FAST; l++) {
+        for (int j = 0; j < h->count[l]; j++, k++, code++) {
+            int r = 0;
+            for (int b = 0; b < l; b++) r |= ((code >> b) & 1) << (l - 1 - b);
+            uint16_t e = (uint16_t)((h->symbol[k] << 4) | l);
+            for (int x = r; x < (1 << NX_FAST); x += 1 << l) h->fast[x] = e;
+        }
+        code <<= 1;
+    }
+    return left;
+}
+
+struct NxBitIn {
+    const uint8_t* p; uint64_t nbits; uint64_t pos; bool more;
+    // the next 24 bits from pos (zero past the end of the input)
+    uint32_t peek() const {
+        uint64_t i = pos >> 3, nbytes = nbits >> 3;
+        uint32_t w = 0;
+        if (i + 3 < nbytes) w = p[i] | (p[i + 1] << 8) | (p[i + 2] << 16) | ((uint32_t)p[i + 3] << 24);
+        else for (int k = 0; k < 4 && i + k < nbytes; k++) w |= (uint32_t)p[i + k] << (8 * k);
+        return w >> (pos & 7);
+    }
+    int bits(int k) {
+        if (pos + (uint64_t)k > nbits) { more = true; pos = nbits; return 0; }
+        int v = (int)(peek() & ((1u << k) - 1));
+        pos += (uint64_t)k;
+        return v;
+    }
+    int decode(const NxHuff* h) {
+        if (pos + NX_FAST <= nbits) {
+            uint16_t e = h->fast[peek() & ((1u << NX_FAST) - 1)];
+            if (e) { pos += e & 15; return e >> 4; }
+        }
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len < 16; len++) {
+            if (pos >= nbits) { more = true; return -1; }
+            code |= (p[pos >> 3] >> (pos & 7)) & 1; pos++;
+            int count = h->count[len];
+            if (code - count < first) return h->symbol[index + (code - first)];
+            index += count; first += count; first <<= 1; code <<= 1;
+        }
+        return -2;
+    }
+};
+
+struct NxInf {
+    std::vector<uint8_t> in, out;
+    size_t delivered = 0, ck_out = 0, end_byte = 0;
+    uint64_t ck_bit = 0;
+    int stage = 0;        // 0 header, 1 blocks, 2 trailer, 3 done, 4 bad data
+    int wrap = 1;         // 0 raw, 1 zlib, 2 gzip
+    uint32_t total_in = 0;
+    uint32_t adler = 1;
+    bool freed = false;
+    bool init = false;
+    bool mid = false;     // stopped inside a compressed block, at ck_bit
+    bool mid_last = false;
+    NxHuff lc, dc;        // that block's tables
+};
+static std::unordered_map<uint32_t, NxInf> nx_infs;
+static NxHuff nx_fix_len, nx_fix_dist;
+static bool nx_fix_ready = false;
+
+static const short nx_lbase[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+static const short nx_lext[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+static const short nx_dbase[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+static const short nx_dext[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+
+// 0 ok, 1 need more input, 2 bad data. On 1, b.pos is back at the start of
+// the symbol that did not fit, after the last whole one.
+static int nx_inf_codes(NxBitIn& b, std::vector<uint8_t>& out, const NxHuff* lc, const NxHuff* dc) {
+    for (;;) {
+        uint64_t at = b.pos;
+        int sym = b.decode(lc);
+        if (b.more) { b.pos = at; return 1; }
+        if (sym < 0) return 2;
+        if (sym < 256) { out.push_back((uint8_t)sym); continue; }
+        if (sym == 256) return 0;
+        sym -= 257;
+        if (sym >= 29) return 2;
+        int len = nx_lbase[sym] + b.bits(nx_lext[sym]);
+        if (b.more) { b.pos = at; return 1; }
+        int ds = b.decode(dc);
+        if (b.more) { b.pos = at; return 1; }
+        if (ds < 0 || ds >= 30) return 2;
+        size_t dist = (size_t)nx_dbase[ds] + (size_t)b.bits(nx_dext[ds]);
+        if (b.more) { b.pos = at; return 1; }
+        if (dist > out.size()) return 2;
+        size_t from = out.size() - dist;
+        for (int i = 0; i < len; i++) out.push_back(out[from + i]);
+    }
+}
+
+// One block. Compressed blocks build their tables into *lc / *dc, so a block
+// cut off by the end of the input can be resumed with them.
+static int nx_inf_block(NxBitIn& b, std::vector<uint8_t>& out, bool* last, NxHuff* lcp, NxHuff* dcp, bool* started) {
+    *started = false;
+    *last = b.bits(1) != 0;
+    int type = b.bits(2);
+    if (b.more) return 1;
+    if (type == 0) {
+        b.pos = (b.pos + 7) & ~(uint64_t)7;
+        if (b.pos + 32 > b.nbits) { b.more = true; return 1; }
+        size_t at = (size_t)(b.pos >> 3);
+        unsigned len = b.p[at] | (b.p[at + 1] << 8), nlen = b.p[at + 2] | (b.p[at + 3] << 8);
+        if (len != (~nlen & 0xffff)) return 2;
+        if (b.pos + 32 + (uint64_t)len * 8 > b.nbits) { b.more = true; return 1; }
+        out.insert(out.end(), b.p + at + 4, b.p + at + 4 + len);
+        b.pos += 32 + (uint64_t)len * 8;
+        return 0;
+    }
+    if (type == 1) {
+        if (!nx_fix_ready) {
+            short l[288];
+            int i = 0;
+            for (; i < 144; i++) l[i] = 8;
+            for (; i < 256; i++) l[i] = 9;
+            for (; i < 280; i++) l[i] = 7;
+            for (; i < 288; i++) l[i] = 8;
+            nx_huff_build(&nx_fix_len, l, 288);
+            for (i = 0; i < 30; i++) l[i] = 5;
+            nx_huff_build(&nx_fix_dist, l, 30);
+            nx_fix_ready = true;
+        }
+        *lcp = nx_fix_len;
+        *dcp = nx_fix_dist;
+        *started = true;
+        return nx_inf_codes(b, out, lcp, dcp);
+    }
+    if (type != 2) return 2;
+    static const short order[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+    int nlen = b.bits(5) + 257, ndist = b.bits(5) + 1, ncode = b.bits(4) + 4;
+    if (b.more) return 1;
+    if (nlen > 286 || ndist > 30) return 2;
+    short lengths[320];
+    int i = 0;
+    for (; i < ncode; i++) lengths[order[i]] = (short)b.bits(3);
+    for (; i < 19; i++) lengths[order[i]] = 0;
+    if (b.more) return 1;
+    NxHuff& lc = *lcp;
+    NxHuff& dc = *dcp;
+    if (nx_huff_build(&lc, lengths, 19) != 0) return 2;
+    int idx = 0;
+    while (idx < nlen + ndist) {
+        int sym = b.decode(&lc);
+        if (b.more) return 1;
+        if (sym < 0) return 2;
+        if (sym < 16) { lengths[idx++] = (short)sym; continue; }
+        int len = 0, rep;
+        if (sym == 16) { if (idx == 0) return 2; len = lengths[idx - 1]; rep = 3 + b.bits(2); }
+        else if (sym == 17) rep = 3 + b.bits(3);
+        else rep = 11 + b.bits(7);
+        if (b.more) return 1;
+        if (idx + rep > nlen + ndist) return 2;
+        while (rep--) lengths[idx++] = (short)len;
+    }
+    if (lengths[256] == 0) return 2;
+    int err = nx_huff_build(&lc, lengths, nlen);
+    if (err < 0 || (err > 0 && nlen - lc.count[0] != 1)) return 2;
+    err = nx_huff_build(&dc, lengths + nlen, ndist);
+    if (err < 0 || (err > 0 && ndist - dc.count[0] != 1)) return 2;
+    *started = true;
+    return nx_inf_codes(b, out, &lc, &dc);
+}
+
+// Advance a stream over everything it has; returns false on bad data.
+static bool nx_inf_run(NxInf& z) {
+    if (z.stage == 0) {
+        size_t n = z.in.size();
+        const uint8_t* p = z.in.data();
+        if (z.wrap == 1) {
+            if (n < 2) return true;
+            if ((p[0] & 15) != 8 || ((p[0] << 8) | p[1]) % 31 != 0 || (p[1] & 0x20)) return false;
+            z.ck_bit = 16;
+        } else if (z.wrap == 2) {
+            if (n < 10) return true;
+            if (p[0] != 0x1f || p[1] != 0x8b || p[2] != 8) return false;
+            size_t at = 10;
+            int flg = p[3];
+            if (flg & 4) { if (n < at + 2) return true; at += 2 + (p[at] | (p[at + 1] << 8)); }
+            if (flg & 8) { while (at < n && p[at]) at++; if (at >= n) return true; at++; }
+            if (flg & 16) { while (at < n && p[at]) at++; if (at >= n) return true; at++; }
+            if (flg & 2) at += 2;
+            if (at > n) return true;
+            z.ck_bit = (uint64_t)at * 8;
+        } else {
+            z.ck_bit = 0;
+        }
+        z.stage = 1;
+    }
+    while (z.stage == 1) {
+        NxBitIn b{z.in.data(), (uint64_t)z.in.size() * 8, z.ck_bit, false};
+        if (z.mid) {
+            // finish the block that ran out of input last time
+            int r = nx_inf_codes(b, z.out, &z.lc, &z.dc);
+            if (r == 2) return false;
+            z.ck_bit = b.pos;
+            z.ck_out = z.out.size();
+            if (r == 1) return true;
+            z.mid = false;
+            if (z.mid_last) z.stage = 2;
+            continue;
+        }
+        bool last = false, started = false;
+        int r = nx_inf_block(b, z.out, &last, &z.lc, &z.dc, &started);
+        if (r == 2) return false;
+        if (r == 1) {
+            if (started) {
+                // keep every whole symbol; resume inside the block
+                z.mid = true;
+                z.mid_last = last;
+                z.ck_bit = b.pos;
+                z.ck_out = z.out.size();
+            } else {
+                z.out.resize(z.ck_out);
+            }
+            return true;
+        }
+        z.ck_bit = b.pos;
+        z.ck_out = z.out.size();
+        if (last) z.stage = 2;
+    }
+    if (z.stage == 2) {
+        uint64_t at = (z.ck_bit + 7) >> 3;
+        uint64_t need = z.wrap == 1 ? 4 : (z.wrap == 2 ? 8 : 0);
+        if (at + need > z.in.size()) return true;
+        z.end_byte = (size_t)(at + need);
+        z.stage = 3;
+    }
+    return true;
+}
+
+static uint32_t nx_adler_upd(uint32_t adler, const uint8_t* p, size_t n) {
+    uint32_t a = adler & 0xffff, b = adler >> 16;
+    while (n > 0) {
+        size_t k = n < 5552 ? n : 5552;
+        n -= k;
+        while (k--) { a += *p++; b += a; }
+        a %= 65521; b %= 65521;
+    }
+    return (b << 16) | a;
+}
+
+// cdecl inflate(strm, flush) for zlib 1.2.8 structures
+static int nx_hle_inflate(uint8_t* mem, uint64_t base, uint64_t size, uint32_t strm, int flush, uint32_t msg_bad) {
+    uint8_t* zs = nx_gp(mem, base, size, strm, 0x38);
+    if (!zs) return -2;
+    auto r32 = [&](int o) -> uint32_t { uint32_t v; memcpy(&v, zs + o, 4); return v; };
+    auto w32 = [&](int o, uint32_t v) { memcpy(zs + o, &v, 4); };
+    uint32_t st = r32(0x1c), next_out = r32(0xc), next_in = r32(0), avail_in = r32(4), avail_out = r32(0x10);
+    if (st == 0 || next_out == 0 || (next_in == 0 && avail_in != 0)) return -2;
+    uint8_t* sp = nx_gp(mem, base, size, st, 0x40);
+    if (!sp) return -2;
+    NxInf& z = nx_infs[st];
+    if (!z.init || z.total_in != r32(8) || (z.freed && r32(8) == 0)) {
+        z = NxInf();
+        z.init = true;
+        uint32_t wrap; memcpy(&wrap, sp + 8, 4);
+        z.wrap = (wrap & 1) ? 1 : ((wrap & 2) ? 2 : 0);
+        if ((wrap & 3) == 3) z.wrap = 1;
+    }
+    if (z.stage == 4) return -3;
+    uint32_t used = 0;
+    size_t before = z.in.size();
+    if (z.stage != 3 && avail_in > 0) {
+        uint8_t* ip = nx_gp(mem, base, size, next_in, avail_in);
+        if (!ip) return -2;
+        z.in.insert(z.in.end(), ip, ip + avail_in);
+        used = avail_in;
+    }
+    if (z.stage == 0 && z.wrap != 0 && (r32(4) > 0 || before > 0)) {
+        // windowBits+32 detection: gzip magic picks gzip
+        uint32_t wrap; memcpy(&wrap, sp + 8, 4);
+        if ((wrap & 3) == 3 && z.in.size() >= 2 && z.in[0] == 0x1f && z.in[1] == 0x8b) z.wrap = 2;
+    }
+    if (!nx_inf_run(z)) {
+        z.stage = 4;
+        w32(0x18, msg_bad);
+        w32(0, next_in + used); w32(4, avail_in - used); w32(8, r32(8) + used);
+        z.total_in += used;
+        return -3;
+    }
+    if (z.stage == 3 && z.end_byte < z.in.size()) {
+        size_t back = z.in.size() - z.end_byte;
+        if (back > used) back = used;
+        used -= (uint32_t)back;
+        z.in.resize(z.in.size() - back);
+    }
+    size_t ready = (z.stage >= 2 ? z.out.size() : z.ck_out) - z.delivered;
+    size_t put = ready < avail_out ? ready : avail_out;
+    if (put > 0) {
+        uint8_t* op = nx_gp(mem, base, size, next_out, put);
+        if (!op) return -2;
+        memcpy(op, z.out.data() + z.delivered, put);
+        z.adler = nx_adler_upd(z.adler, op, put);
+        z.delivered += put;
+    }
+    z.total_in += used;
+    w32(0, next_in + used); w32(4, avail_in - used); w32(8, r32(8) + used);
+    w32(0xc, next_out + (uint32_t)put); w32(0x10, avail_out - (uint32_t)put); w32(0x14, r32(0x14) + (uint32_t)put);
+    w32(0x30, z.adler);
+    bool done = z.stage == 3 && z.delivered == z.out.size();
+    if (done) {
+        if (!z.freed) {
+            std::vector<uint8_t>().swap(z.in);
+            std::vector<uint8_t>().swap(z.out);
+            z.delivered = 0; z.ck_out = 0;
+            z.freed = true;
+        }
+        return 1;
+    }
+    if ((used == 0 && put == 0) || flush == 4) return -5;
+    return 0;
+}
+
+// Returns 0 on success, 1 when a guest address was outside memory.
+static int nx_inflate_fast(uint8_t* mem, uint64_t base, uint64_t size, uint32_t strm, uint32_t start,
+                           uint32_t msg_lit, uint32_t msg_dist, uint32_t msg_far) {
+    auto ok = [&](uint32_t a, uint32_t n) -> bool {
+        uint64_t h = (uint64_t)a - base;
+        return (uint64_t)a >= base && h < size && (uint64_t)n <= size - h;
+    };
+    auto r32 = [&](uint32_t a) -> uint32_t { uint32_t v; memcpy(&v, mem + ((uint64_t)a - base), 4); return v; };
+    auto w32 = [&](uint32_t a, uint32_t v) { memcpy(mem + ((uint64_t)a - base), &v, 4); };
+    if (!ok(strm, 0x20)) return 1;
+    uint32_t st = r32(strm + 0x1c);
+    if (!ok(st, 0x60)) return 1;
+    uint32_t next_in = r32(strm + 0), avail_in = r32(strm + 4);
+    uint32_t next_out = r32(strm + 0xc), avail_out = r32(strm + 0x10);
+    uint32_t wsize = r32(st + 0x28), whave = r32(st + 0x2c), wnext = r32(st + 0x30), window = r32(st + 0x34);
+    uint32_t hold = r32(st + 0x38), bits = r32(st + 0x3c);
+    uint32_t lcode = r32(st + 0x4c), dcode = r32(st + 0x50);
+    uint32_t lmask = (1u << r32(st + 0x54)) - 1, dmask = (1u << r32(st + 0x58)) - 1;
+    if (avail_in < 6 || avail_out < 258) return 0;
+    if (!ok(next_in, avail_in) || !ok(next_out, avail_out)) return 1;
+    if (wsize != 0 && !ok(window, wsize)) return 1;
+    if (!ok(lcode, (lmask + 1) * 4) || !ok(dcode, (dmask + 1) * 4)) return 1;
+    // tables are walked with sub-table offsets; allow the whole ENOUGH area
+    const uint8_t* in = mem + ((uint64_t)next_in - base);
+    const uint8_t* last = in + (avail_in - 5);
+    uint8_t* out = mem + ((uint64_t)next_out - base);
+    uint8_t* beg = out - (start - avail_out);
+    uint8_t* end = out + (avail_out - 257);
+    const uint8_t* win = wsize ? mem + ((uint64_t)window - base) : nullptr;
+    // lencode/distcode point into state->codes (ENOUGH = 1444 entries)
+    auto code_at = [&](uint32_t table, uint32_t i, uint32_t& c) -> bool {
+        uint32_t a = table + i * 4;
+        if (!ok(a, 4)) return false;
+        c = r32(a);
+        return true;
+    };
+    uint32_t mode_set = 0xffffffff;
+    uint32_t msg = 0;
+    do {
+        if (bits < 15) {
+            hold += (uint32_t)(*in++) << bits; bits += 8;
+            hold += (uint32_t)(*in++) << bits; bits += 8;
+        }
+        uint32_t here;
+        if (!code_at(lcode, hold & lmask, here)) return 1;
+      dolen:
+        {
+            uint32_t op = here & 0xff, hb = (here >> 8) & 0xff, val = here >> 16;
+            hold >>= hb; bits -= hb;
+            if (op == 0) {
+                *out++ = (uint8_t)val;
+            } else if (op & 16) {
+                uint32_t len = val;
+                op &= 15;
+                if (op) {
+                    if (bits < op) { hold += (uint32_t)(*in++) << bits; bits += 8; }
+                    len += hold & ((1u << op) - 1);
+                    hold >>= op; bits -= op;
+                }
+                if (bits < 15) {
+                    hold += (uint32_t)(*in++) << bits; bits += 8;
+                    hold += (uint32_t)(*in++) << bits; bits += 8;
+                }
+                if (!code_at(dcode, hold & dmask, here)) return 1;
+              dodist:
+                op = here & 0xff; hb = (here >> 8) & 0xff; val = here >> 16;
+                hold >>= hb; bits -= hb;
+                if (op & 16) {
+                    uint32_t dist = val;
+                    op &= 15;
+                    if (bits < op) {
+                        hold += (uint32_t)(*in++) << bits; bits += 8;
+                        if (bits < op) { hold += (uint32_t)(*in++) << bits; bits += 8; }
+                    }
+                    dist += hold & ((1u << op) - 1);
+                    hold >>= op; bits -= op;
+                    uint32_t have = (uint32_t)(out - beg);
+                    if (dist > have) {
+                        uint32_t wop = dist - have;
+                        if (wop > whave) { msg = msg_far; mode_set = 29; break; }
+                        const uint8_t* from;
+                        if (wnext == 0) {
+                            from = win + (wsize - wop);
+                            if (wop < len) {
+                                len -= wop;
+                                while (wop--) *out++ = *from++;
+                                from = out - dist;
+                            }
+                        } else if (wnext < wop) {
+                            from = win + (wsize + wnext - wop);
+                            wop -= wnext;
+                            if (wop < len) {
+                                len -= wop;
+                                while (wop--) *out++ = *from++;
+                                from = win;
+                                if (wnext < len) {
+                                    wop = wnext;
+                                    len -= wop;
+                                    while (wop--) *out++ = *from++;
+                                    from = out - dist;
+                                }
+                            }
+                        } else {
+                            from = win + (wnext - wop);
+                            if (wop < len) {
+                                len -= wop;
+                                while (wop--) *out++ = *from++;
+                                from = out - dist;
+                            }
+                        }
+                        while (len--) *out++ = *from++;
+                    } else {
+                        const uint8_t* from = out - dist;
+                        while (len--) *out++ = *from++;
+                    }
+                } else if ((op & 64) == 0) {
+                    if (!code_at(dcode, val + (hold & ((1u << op) - 1)), here)) return 1;
+                    goto dodist;
+                } else {
+                    msg = msg_dist; mode_set = 29; break;
+                }
+            } else if ((op & 64) == 0) {
+                if (!code_at(lcode, val + (hold & ((1u << op) - 1)), here)) return 1;
+                goto dolen;
+            } else if (op & 32) {
+                mode_set = 11;
+                break;
+            } else {
+                msg = msg_lit; mode_set = 29; break;
+            }
+        }
+    } while (in < last && out < end);
+    uint32_t ret = bits >> 3;
+    in -= ret;
+    bits -= ret << 3;
+    hold &= (1u << bits) - 1;
+    uint32_t nin = (uint32_t)((uint64_t)(in - mem) + base);
+    uint32_t nout = (uint32_t)((uint64_t)(out - mem) + base);
+    w32(strm + 0, nin);
+    w32(strm + 0xc, nout);
+    w32(strm + 4, (uint32_t)(in < last ? 5 + (last - in) : 5 - (in - last)));
+    w32(strm + 0x10, (uint32_t)(out < end ? 257 + (end - out) : 257 - (out - end)));
+    w32(st + 0x38, hold);
+    w32(st + 0x3c, bits);
+    if (mode_set != 0xffffffff) w32(st + 0, mode_set);
+    if (msg) w32(strm + 0x18, msg);
+    return 0;
+}
+}
+
+
+// mid-function loop hooks: stub -> [kind, exit address]
+let HLE_LOOPS: map[unsigned long][]unsigned long;
+
+fn hle_r32(a: unsigned long): unsigned int {
+    return (unsigned int)rd32(a & 0xffffffff);
+}
+
+fn hle_pxloop(): unsigned long {
+    if (!HLE_LOOPS.has(RIP)) {
+        cpu_fault(RIP, false);
+        return 0;
+    }
+    let k = HLE_LOOPS[RIP];
+    let kind = (int)k[0];
+    let bp = R[5] & 0xffffffff;
+    let rc = 0;
+    if (kind == 1) {
+        rc = nx_hle_px(MEM, MEM_BASE, MEM_SIZE, 1, (unsigned int)R[7], (unsigned int)R[2], 0, (unsigned int)R[0]);
+    } else if (kind == 2) {
+        let n = (unsigned int)R[1];
+        rc = nx_hle_px(MEM, MEM_BASE, MEM_SIZE, 2, (unsigned int)R[7], hle_r32(bp - 0x50), hle_r32(bp - 0x44), n);
+        if ((int)n > 0) wr32((bp - 0x30) & 0xffffffff, (unsigned long)n);
+    } else if (kind == 3) {
+        rc = nx_hle_px(MEM, MEM_BASE, MEM_SIZE, 3, (unsigned int)R[7], (unsigned int)R[6], hle_r32(bp - 0x60), (unsigned int)R[0]);
+        wr32((bp - 0x50) & 0xffffffff, (R[7] - R[6]) & 0xffffffff);
+    } else {
+        rc = nx_hle_px(MEM, MEM_BASE, MEM_SIZE, 4, (unsigned int)R[2], hle_r32(bp - 0x4c), 0, (unsigned int)R[0]);
+    }
+    if (rc != 0) {
+        cpu_fault(RIP, false);
+        return 0;
+    }
+    RIP = k[1];
+    API_ACTION = ACT_JUMP;
+    return 0;
+}
+
+fn hle_adler32(): unsigned long {
+    let sp = R[4] & 0xffffffff;
+    let v: long = nx_hle_adler(MEM, MEM_BASE, MEM_SIZE, hle_r32(sp + 4), hle_r32(sp + 8), hle_r32(sp + 12));
+    if (v < 0) {
+        con_log("[hle] adler32 bad args " + hex((unsigned long)hle_r32(sp + 4)) + " " + hex((unsigned long)hle_r32(sp + 8)) + " " + hex((unsigned long)hle_r32(sp + 12)) + " base " + hex(MEM_BASE) + " size " + hex(MEM_SIZE) + "\n");
+        cpu_fault(RIP, false);
+    }
+    return (unsigned long)v;
+}
+
+fn hle_ck16(): unsigned long {
+    let sp = R[4] & 0xffffffff;
+    let v: long = nx_hle_ck16(MEM, MEM_BASE, MEM_SIZE, hle_r32(sp + 4), hle_r32(sp + 8));
+    if (v < 0) cpu_fault(RIP, false);
+    return (unsigned long)v;
+}
+
+fn hle_swz(): unsigned long {
+    let sp = R[4] & 0xffffffff;
+    let v: long = nx_hle_swz(MEM, MEM_BASE, MEM_SIZE, hle_r32(sp + 4), (int)hle_r32(sp + 8), (int)hle_r32(sp + 12),
+                       hle_r32(sp + 16), hle_r32(sp + 20), hle_r32(sp + 24));
+    if (v < 0) cpu_fault(RIP, false);
+    return (unsigned long)v;
+}
+
+fn hle_nib(c: int): int {
+    if (c >= 48 && c <= 57) return c - 48;
+    return c - 87;
+}
+
+fn hle_lz4(): unsigned long {
+    let sp = R[4] & 0xffffffff;
+    let v: long = nx_hle_lz4(MEM, MEM_BASE, MEM_SIZE, hle_r32(sp + 4), hle_r32(sp + 8), (int)hle_r32(sp + 12), (int)hle_r32(sp + 16));
+    return (unsigned long)v & 0xffffffff;
+}
+
+// Clickteam's whole-buffer zlib decode (stdcall dst, src, dst_len, src_len):
+// 0 when the stream ends inside dst, 0x40000009 otherwise.
+fn hle_unzlib(): unsigned long {
+    let sp = R[4] & 0xffffffff;
+    let dst = (unsigned long)hle_r32(sp + 4);
+    let src = (unsigned long)hle_r32(sp + 8);
+    let cap = (unsigned long)hle_r32(sp + 12);
+    let n = (unsigned long)hle_r32(sp + 16);
+    if (n < 3 || n > 0x10000000 || cap > 0x10000000) return 0x40000009;
+    let cmf = rd8(src);
+    let flg = rd8(src + 1);
+    if ((cmf & 15) != 8 || ((cmf << 8) | flg) % 31 != 0 || (flg & 0x20) != 0) return 0x40000009;
+    let ok = false;
+    let out = inflate_raw(mem_read_str(src + 2, n - 2), &ok);
+    if (!ok || (unsigned long)len(out) > cap) return 0x40000009;
+    mem_write_str(dst, out);
+    return 0;
+}
+
+fn hle_zinflate(): unsigned long {
+    let sp = R[4] & 0xffffffff;
+    let bad: unsigned int = 0;
+    for (k in HLE_INFLATE_MSGS.keys()) {
+        bad = (unsigned int)HLE_INFLATE_MSGS[k][0];
+    }
+    let v: int = nx_hle_inflate(MEM, MEM_BASE, MEM_SIZE, hle_r32(sp + 4), (int)hle_r32(sp + 8), bad);
+    return (unsigned long)(long)v & 0xffffffff;
+}
+
+fn hle_hex(h: string): string {
+    let o: string = "";
+    let i = 0;
+    while (i + 1 < len(h)) {
+        o += (char)(hle_nib((int)h[i]) * 16 + hle_nib((int)h[i + 1]));
+        i += 2;
+    }
+    return o;
+}
+
+// Patch every unique match of sig (hex) in module images whose name contains mod.
+fn hle_patch(mod: string, sig: string, api_name: string, kind: int, exit_off: int) {
+    let needle = hle_hex(sig);
+    for (mi, len(MODS)) {
+        let m = MODS[mi];
+        if (lower(m.name).index_of(mod) < 0) continue;
+        let s = mem_read_str(m.base, m.size);
+        let at = s.index_of(needle);
+        if (at < 0 || s.index_of(needle, at + 1) >= 0) continue;
+        let fa = m.base + (unsigned long)at;
+        let stub = new_stub("nxhle", api_name);
+        if (stub == 0) continue;
+        if (kind > 0) {
+            let k: []unsigned long;
+            k.push((unsigned long)kind);
+            k.push(fa + (unsigned long)exit_off);
+            HLE_LOOPS[stub] = k;
+        }
+        wr8(fa, 0xe9);
+        wr32(fa + 1, (stub - (fa + 5)) & 0xffffffff);
+        con_log("[hle] " + api_name + (kind > 0 ? "#" + hex((unsigned long)kind) : "") + " in " + m.name + " at 0x" + hex(fa) + "\n");
+    }
+}
+
+fn hle_install_clickteam() {
+    hle_patch("mmf2d3d9", "8bf08bcf0f1f008a028d49038841fd8d52048a42fd8841fe8a42fe8841ff83ee0175e4", "pxloop", 1, 0x23);
+    hle_patch("mmf2d3d9", "8b55bc8bf78b7db00f1f008a078d76048846fc8d7f048a47fd8846fd8a47fe8846fe8b45d08a04108846ff8b45d0408945d03bc17cd5", "pxloop", 2, 0x36);
+    hle_patch("mmf2d3d9", "2bfe8bf0897db08b7db4660f1f4400008b178d7f0481e2ffffff0033c08bca81c9000000ff3b55a00f45c18b4db0894439fc83ee0175d9", "pxloop", 3, 0x37);
+    hle_patch("mmf2d3d9", "8b4db48bf066908a018d52048842fc8d49048a41fd8842fd8a41fe8842fec642ffff83ee0175e0", "pxloop", 4, 0x27);
+    hle_patch("mmfs2", "558bec8b4508538b5d10578bf80fb7c8c1ef1083fb0175328b450c0fb60003c13df1ff00", "adler32", 0, 0);
+    hle_patch("mmfs2", "558bec565753518b75088b4d0c33d251c1e903744a33c0ac6603d066d1", "ck16", 0, 0);
+    hle_patch("mmfs2", "558bec8b4d18538b5d0c56578bfb0faf7d108d430383e0fc837d140089450c8b45088d34b8747c8b7d1085ff0f8ee100", "swz", 0, 0);
+    hle_patch("mmfs2", "558bec8b550883ec4053565785d20f84251100008b4a1c894df485c90f84171100008b420c8945dc", "zinflate", 0, 0);
+    hle_patch("mmfs2", "558bec83ec24538b5d0885db0f84c60500008b451485c00f88bb0500008b4d10", "lz4", 0, 0);
+    hle_patch("mmfs2", "558bec83ec388b450c8945c88b45148945cc8b4508568945d433f68b45106a388945d88d45c86810", "unzlib", 0, 0);
+}
+
+let HLE_INFLATE_MSGS: map[unsigned long][]unsigned long;
+let HLE_COUNT: int = 0;
+
+fn hle_inflate_fast(): unsigned long {
+    // cdecl (strm, start); entered by a jmp from the guest function's first byte
+    let strm = (unsigned int)rd32(R[4] + 4);
+    let start = (unsigned int)rd32(R[4] + 8);
+    if (!HLE_INFLATE_MSGS.has(RIP)) {
+        cpu_fault(RIP, false);
+        return 0;
+    }
+    let m = HLE_INFLATE_MSGS[RIP];
+    let rc = nx_inflate_fast(MEM, MEM_BASE, MEM_SIZE, strm, start, (unsigned int)m[0], (unsigned int)m[1], (unsigned int)m[2]);
+    if (rc != 0) cpu_fault((unsigned long)strm, false);
+    HLE_COUNT += 1;
+    return 0;
+}
+
+// inflate_fast prologue as built by MSVC for Clickteam's runtime (mmfs2.dll).
+fn hle_sig_inflate(): []int {
+    return [0x55, 0x8b, 0xec, 0x83, 0xec, 0x40, 0x8b, 0x55, 0x08, 0x53, 0x56, 0x57, 0x8b, 0x4a, 0x1c, 0x8b,
+            0x1a, 0x8b, 0x42, 0x04, 0x4b, 0x8b, 0x72, 0x0c, 0x83, 0xc0, 0xfb, 0x03, 0xc3, 0x8b, 0x79, 0x3c];
+}
+
+fn hle_match(a: unsigned long, sig: *[]int): bool {
+    for (i, len(*sig)) {
+        if ((int)rd8(a + (unsigned long)i) != (*sig)[i]) return false;
+    }
+    return true;
+}
+
+let HLE_OFF: bool = false;
+
+fn hle_install() {
+    if (PE64 || HLE_OFF) return;
+    hle_install_clickteam();
+    let sig = hle_sig_inflate();
+    let needle: string = "";
+    for (i, 15) needle += (char)sig[i];
+    for (mi, len(MODS)) {
+        let m = MODS[mi];
+        if (m.size < 0x1000) continue;
+        let s = mem_read_str(m.base, m.size);
+        let at = s.index_of(needle);
+        while (at >= 0) {
+            let fa = m.base + (unsigned long)at;
+            // the three error-message pointers are stored at fixed spots in the tail
+            if (hle_match(fa, &sig) && rd8(fa + 0x408) == 0xc7 && rd8(fa + 0x409) == 0x41 && rd8(fa + 0x40a) == 0x18 &&
+                rd8(fa + 0x420) == 0xc7 && rd8(fa + 0x438) == 0xc7) {
+                let msgs: []unsigned long;
+                msgs.push((unsigned long)rd32(fa + 0x40b));
+                msgs.push((unsigned long)rd32(fa + 0x423));
+                msgs.push((unsigned long)rd32(fa + 0x43b));
+                let stub = new_stub("nxhle", "inflate_fast");
+                if (stub != 0) {
+                    HLE_INFLATE_MSGS[stub] = msgs;
+                    wr8(fa, 0xe9);
+                    wr32(fa + 1, (stub - (fa + 5)) & 0xffffffff);
+                    con_log("[hle] inflate_fast in " + m.name + " at 0x" + hex(fa) + "\n");
+                }
+            }
+            at = s.index_of(needle, at + 1);
+        }
+    }
+}
+
+fn reg_hle() {
+    api("nxhle", "inflate_fast", 0, hle_inflate_fast);
+    api("nxhle", "pxloop", 0, hle_pxloop);
+    api("nxhle", "adler32", 0, hle_adler32);
+    api("nxhle", "ck16", 2, hle_ck16);
+    api("nxhle", "swz", 0, hle_swz);
+    api("nxhle", "lz4", 0, hle_lz4);
+    api("nxhle", "zinflate", 0, hle_zinflate);
+    api("nxhle", "unzlib", 4, hle_unzlib);
+}

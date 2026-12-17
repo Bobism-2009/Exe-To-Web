@@ -1,0 +1,1003 @@
+// x86 / x86-64 interpreter: one decoder for both modes.
+// Guest memory is one flat block; MEM[0] is guest address MEM_BASE.
+#include <std/inline>
+#include <string.h>
+
+inline_cpp! {
+#include <string>
+#include <stdlib.h>
+static void nx_copy_from(unsigned char* dst, const char* src, size_t n) { memcpy(dst, src, n); }
+static void nx_copy_from(unsigned char* dst, const std::string& src, size_t n) { memcpy(dst, src.data(), n); }
+static std::string nx_str_from(const unsigned char* p, size_t n) { return std::string((const char*)p, n); }
+static unsigned char* nx_calloc(size_t n) { return (unsigned char*)calloc(n, 1); }
+static unsigned char* nx_realloc(unsigned char* p, size_t n) { return (unsigned char*)realloc(p, n); }
+static void nx_free(unsigned char* p) { free(p); }
+static inline uint64_t nx_mulhu(uint64_t a, uint64_t b) { return (uint64_t)(((unsigned __int128)a * b) >> 64); }
+static inline int64_t nx_mulhs(int64_t a, int64_t b) { return (int64_t)(((__int128)a * b) >> 64); }
+static inline int nx_divu128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t* q, uint64_t* r) {
+    if (d == 0 || hi >= d) return 0;
+    unsigned __int128 n = ((unsigned __int128)hi << 64) | lo;
+    *q = (uint64_t)(n / d);
+    *r = (uint64_t)(n % d);
+    return 1;
+}
+static inline int nx_divs128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t* q, uint64_t* r) {
+    if (d == 0) return 0;
+    __int128 n = (__int128)(((unsigned __int128)hi << 64) | lo);
+    int64_t sd = (int64_t)d;
+    if (sd == -1 && n == (__int128)(((unsigned __int128)1) << 127)) return 0;
+    __int128 qq = n / sd;
+    if (qq > (__int128)INT64_MAX || qq < (__int128)INT64_MIN) return 0;
+    *q = (uint64_t)(int64_t)qq;
+    *r = (uint64_t)(int64_t)(n % sd);
+    return 1;
+}
+}
+
+let const F_CF: unsigned int = 0x1;
+let const F_PF: unsigned int = 0x4;
+let const F_AF: unsigned int = 0x10;
+let const F_ZF: unsigned int = 0x40;
+let const F_SF: unsigned int = 0x80;
+let const F_TF: unsigned int = 0x100;
+let const F_IF: unsigned int = 0x200;
+let const F_DF: unsigned int = 0x400;
+let const F_OF: unsigned int = 0x800;
+let const F_ARITH: unsigned int = 0x8d5;
+
+// stop reasons
+let const STOP_NONE: int = 0;
+let const STOP_EXIT: int = 1;
+let const STOP_FAULT: int = 2;
+let const STOP_BADOP: int = 3;
+let const STOP_HOST: int = 4;
+let const STOP_MARK: int = 5;
+
+let MEM: *unsigned char = null;
+let MEM_SIZE: unsigned long = 0;
+let MEM_BASE: unsigned long = 0;
+
+let R: unsigned long[16];
+let RIP: unsigned long = 0;
+let FL: unsigned int = 0x202;
+let FS_BASE: unsigned long = 0;
+let GS_BASE: unsigned long = 0;
+let X64: bool = false;
+let AMASK: unsigned long = 0xffffffff;
+let STEPS: long = 0;
+let CPU_STOP: int = 0;
+let CPU_MSG: string = "";
+let FAULT_ADDR: unsigned long = 0;
+let FAULT_WRITE: bool = false;
+let INSN_START: unsigned long = 0;
+let PAR: int[256];
+let MXCSR: unsigned int = 0x1f80;
+
+// decoder state for the instruction in flight
+let d_opsz: int = 4;
+let d_adsz: int = 4;
+let d_rex: int = 0;
+let d_rep: int = 0;
+let d_seg: int = 0;
+let d_66: bool = false;
+let m_mod: int = 0;
+let m_reg: int = 0;
+let m_rm: int = 0;
+let m_isreg: bool = false;
+let m_ea: unsigned long = 0;
+
+fn cpu_init_tables() {
+    for (i, 256) {
+        let v = i;
+        v ^= v >> 4;
+        v ^= v >> 2;
+        v ^= v >> 1;
+        PAR[i] = (v & 1) == 0 ? 1 : 0;
+    }
+}
+
+fn cpu_reset(mode64: bool) {
+    for (i, 16) R[i] = 0;
+    RIP = 0;
+    FL = 0x202;
+    FS_BASE = 0;
+    GS_BASE = 0;
+    X64 = mode64;
+    AMASK = mode64 ? 0xffffffffffffffff : 0xffffffff;
+    STEPS = 0;
+    CPU_STOP = STOP_NONE;
+    CPU_MSG = "";
+    MXCSR = 0x1f80;
+    cpu_init_tables();
+    vec_reset();
+    fpu_reset();
+    jit_reset();
+}
+
+fn cpu_fault(a: unsigned long, write: bool) {
+    if (CPU_STOP != STOP_NONE) return;
+    CPU_STOP = STOP_FAULT;
+    FAULT_ADDR = a;
+    FAULT_WRITE = write;
+    CPU_MSG = (write ? "write to" : "read from") + " unmapped address 0x" + hex(a) + " at 0x" + hex(INSN_START);
+}
+
+fn cpu_badop(what: string) {
+    if (CPU_STOP != STOP_NONE) return;
+    CPU_STOP = STOP_BADOP;
+    let hexs: string = "";
+    for (i, 8) {
+        let h = INSN_START + (unsigned long)i - MEM_BASE;
+        if (h < MEM_SIZE) hexs += " " + hex8((unsigned long)MEM[h]).substring(6, 2);
+    }
+    CPU_MSG = "unsupported instruction " + what + " at 0x" + hex(INSN_START) + ":" + hexs;
+}
+
+// ------------------------------------------------------------------ memory
+
+fn in_mem(a: unsigned long, n: unsigned long): bool {
+    let h = a - MEM_BASE;
+    return h < MEM_SIZE && n <= MEM_SIZE - h;
+}
+
+fn rd8(a: unsigned long): unsigned int {
+    let h = a - MEM_BASE;
+    if (h < MEM_SIZE) return (unsigned int)MEM[h];
+    cpu_fault(a, false);
+    return 0;
+}
+
+fn rd16(a: unsigned long): unsigned int {
+    let h = a - MEM_BASE;
+    if (h < MEM_SIZE - 1 && MEM_SIZE > 1) {
+        let v: unsigned short = 0;
+        memcpy(&v, &MEM[h], 2);
+        return (unsigned int)v;
+    }
+    cpu_fault(a, false);
+    return 0;
+}
+
+fn rd32(a: unsigned long): unsigned int {
+    let h = a - MEM_BASE;
+    if (h < MEM_SIZE - 3 && MEM_SIZE > 3) {
+        let v: unsigned int = 0;
+        memcpy(&v, &MEM[h], 4);
+        return v;
+    }
+    cpu_fault(a, false);
+    return 0;
+}
+
+fn rd64(a: unsigned long): unsigned long {
+    let h = a - MEM_BASE;
+    if (h < MEM_SIZE - 7 && MEM_SIZE > 7) {
+        let v: unsigned long = 0;
+        memcpy(&v, &MEM[h], 8);
+        return v;
+    }
+    cpu_fault(a, false);
+    return 0;
+}
+
+fn wr8(a: unsigned long, v: unsigned long) {
+    let h = a - MEM_BASE;
+    if (h < MEM_SIZE) {
+        MEM[h] = (unsigned char)v;
+        return;
+    }
+    cpu_fault(a, true);
+}
+
+fn wr16(a: unsigned long, v: unsigned long) {
+    let h = a - MEM_BASE;
+    if (h < MEM_SIZE - 1 && MEM_SIZE > 1) {
+        let x: unsigned short = (unsigned short)v;
+        memcpy(&MEM[h], &x, 2);
+        return;
+    }
+    cpu_fault(a, true);
+}
+
+let NULL_LOG: int = 0;
+let GLOG: int = 0;
+
+fn wr32(a: unsigned long, v: unsigned long) {
+    let h = a - MEM_BASE;
+    if (h < MEM_SIZE - 3 && MEM_SIZE > 3) {
+        let x: unsigned int = (unsigned int)v;
+        memcpy(&MEM[h], &x, 4);
+        return;
+    }
+    if (a < 0x1000) {
+        if (NULL_LOG < 8) {
+            NULL_LOG += 1;
+            con_log("[null] " + hex(a) + " val " + hex(v) + " rip " + hex(RIP) + "\n");
+        }
+        return;
+    }
+    cpu_fault(a, true);
+}
+
+fn wr64(a: unsigned long, v: unsigned long) {
+    let h = a - MEM_BASE;
+    if (h < MEM_SIZE - 7 && MEM_SIZE > 7) {
+        memcpy(&MEM[h], &v, 8);
+        return;
+    }
+    cpu_fault(a, true);
+}
+
+fn rdn(a: unsigned long, sz: int): unsigned long {
+    if (sz == 4) return (unsigned long)rd32(a);
+    if (sz == 8) return rd64(a);
+    if (sz == 1) return (unsigned long)rd8(a);
+    return (unsigned long)rd16(a);
+}
+
+fn wrn(a: unsigned long, sz: int, v: unsigned long) {
+    if (sz == 4) wr32(a, v);
+    else if (sz == 8) wr64(a, v);
+    else if (sz == 1) wr8(a, v);
+    else wr16(a, v);
+}
+
+fn rdptr(a: unsigned long): unsigned long {
+    if (X64) return rd64(a);
+    return (unsigned long)rd32(a);
+}
+
+fn wrptr(a: unsigned long, v: unsigned long) {
+    if (X64) wr64(a, v); else wr32(a, v);
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn szmask(sz: int): unsigned long {
+    if (sz == 4) return 0xffffffff;
+    if (sz == 8) return 0xffffffffffffffff;
+    if (sz == 1) return 0xff;
+    return 0xffff;
+}
+
+fn sbit(sz: int): unsigned long {
+    return (unsigned long)1 << (sz * 8 - 1);
+}
+
+fn sx8(v: unsigned long): unsigned long {
+    let x = v & 0xff;
+    if ((x & 0x80) != 0) return x | 0xffffffffffffff00;
+    return x;
+}
+
+fn sx16(v: unsigned long): unsigned long {
+    let x = v & 0xffff;
+    if ((x & 0x8000) != 0) return x | 0xffffffffffff0000;
+    return x;
+}
+
+fn sx32(v: unsigned long): unsigned long {
+    let x = v & 0xffffffff;
+    if ((x & 0x80000000) != 0) return x | 0xffffffff00000000;
+    return x;
+}
+
+fn sxn(v: unsigned long, sz: int): unsigned long {
+    if (sz == 1) return sx8(v);
+    if (sz == 2) return sx16(v);
+    if (sz == 4) return sx32(v);
+    return v;
+}
+
+fn f8(): unsigned long {
+    let v = rd8(RIP);
+    RIP += 1;
+    return (unsigned long)v;
+}
+
+fn f16(): unsigned long {
+    let v = rd16(RIP);
+    RIP += 2;
+    return (unsigned long)v;
+}
+
+fn f32(): unsigned long {
+    let v = rd32(RIP);
+    RIP += 4;
+    return (unsigned long)v;
+}
+
+fn f64(): unsigned long {
+    let v = rd64(RIP);
+    RIP += 8;
+    return v;
+}
+
+// immediate of operand size (imm32 sign-extended for 64-bit)
+fn fimm(sz: int): unsigned long {
+    if (sz == 1) return f8();
+    if (sz == 2) return f16();
+    if (sz == 4) return f32();
+    return sx32(f32());
+}
+
+fn fimm_len(sz: int): int {
+    if (sz == 8) return 4;
+    return sz;
+}
+
+// ------------------------------------------------------------------ registers
+
+fn rreg(i: int, sz: int): unsigned long {
+    if (sz == 4) return R[i] & 0xffffffff;
+    if (sz == 8) return R[i];
+    if (sz == 1) {
+        if (d_rex == 0 && i >= 4 && i < 8) return (R[i - 4] >> 8) & 0xff;
+        return R[i] & 0xff;
+    }
+    return R[i] & 0xffff;
+}
+
+fn wreg(i: int, sz: int, v: unsigned long) {
+    if (sz == 4) {
+        R[i] = v & 0xffffffff;
+    } else if (sz == 8) {
+        R[i] = v;
+    } else if (sz == 1) {
+        if (d_rex == 0 && i >= 4 && i < 8) {
+            R[i - 4] = (R[i - 4] & 0xffffffffffff00ff) | ((v & 0xff) << 8);
+        } else {
+            R[i] = (R[i] & 0xffffffffffffff00) | (v & 0xff);
+        }
+    } else {
+        R[i] = (R[i] & 0xffffffffffff0000) | (v & 0xffff);
+    }
+}
+
+// ------------------------------------------------------------------ ModRM
+
+// immlen = bytes of immediate that follow the ModRM/SIB/disp (for RIP-relative).
+fn modrm(immlen: int) {
+    let b = (int)f8();
+    m_mod = b >> 6;
+    m_reg = ((b >> 3) & 7) | ((d_rex & 4) << 1);
+    let rm = b & 7;
+    if (m_mod == 3) {
+        m_isreg = true;
+        m_rm = rm | ((d_rex & 1) << 3);
+        return;
+    }
+    m_isreg = false;
+    m_rm = rm;
+    if (d_adsz == 2) {
+        modrm16(rm);
+        return;
+    }
+    let ea: unsigned long = 0;
+    if (rm == 4) {
+        let sib = (int)f8();
+        let scale = sib >> 6;
+        let idx = ((sib >> 3) & 7) | ((d_rex & 2) << 2);
+        let base = (sib & 7) | ((d_rex & 1) << 3);
+        if ((sib & 7) == 5 && m_mod == 0) {
+            ea = sx32(f32());
+        } else {
+            ea = R[base];
+        }
+        if (idx != 4) ea += R[idx] << scale;
+    } else if (rm == 5 && m_mod == 0) {
+        let disp = sx32(f32());
+        if (X64) ea = RIP + disp + (unsigned long)immlen; else ea = disp;
+    } else {
+        ea = R[rm | ((d_rex & 1) << 3)];
+    }
+    if (m_mod == 1) ea += sx8(f8());
+    else if (m_mod == 2) ea += sx32(f32());
+    if (d_adsz == 4) ea &= 0xffffffff;
+    if (d_seg == 4) ea += FS_BASE;
+    else if (d_seg == 5) ea += GS_BASE;
+    if (!X64) ea &= 0xffffffff;
+    m_ea = ea;
+}
+
+fn modrm16(rm: int) {
+    let ea: unsigned long = 0;
+    if (rm == 0) ea = R[3] + R[6];
+    else if (rm == 1) ea = R[3] + R[7];
+    else if (rm == 2) ea = R[5] + R[6];
+    else if (rm == 3) ea = R[5] + R[7];
+    else if (rm == 4) ea = R[6];
+    else if (rm == 5) ea = R[7];
+    else if (rm == 6) {
+        if (m_mod == 0) ea = f16(); else ea = R[5];
+    } else ea = R[3];
+    if (m_mod == 1) ea += sx8(f8());
+    else if (m_mod == 2) ea += sx16(f16());
+    ea &= 0xffff;
+    if (d_seg == 4) ea += FS_BASE;
+    else if (d_seg == 5) ea += GS_BASE;
+    m_ea = ea & AMASK;
+}
+
+fn rrm(sz: int): unsigned long {
+    if (m_isreg) return rreg(m_rm, sz);
+    return rdn(m_ea, sz);
+}
+
+fn wrm(sz: int, v: unsigned long) {
+    if (m_isreg) wreg(m_rm, sz, v); else wrn(m_ea, sz, v);
+}
+
+// ------------------------------------------------------------------ flags
+
+fn setf(r: unsigned long, sz: int, cf: bool, of: bool, af: unsigned long) {
+    let f = FL & ~(unsigned int)F_ARITH;
+    if (cf) f |= F_CF;
+    if (PAR[(int)(r & 0xff)] != 0) f |= F_PF;
+    if ((af & 0x10) != 0) f |= F_AF;
+    if ((r & szmask(sz)) == 0) f |= F_ZF;
+    if ((r & sbit(sz)) != 0) f |= F_SF;
+    if (of) f |= F_OF;
+    FL = f;
+}
+
+fn setszp(r: unsigned long, sz: int) {
+    let f = FL & ~(unsigned int)(F_PF | F_ZF | F_SF);
+    if (PAR[(int)(r & 0xff)] != 0) f |= F_PF;
+    if ((r & szmask(sz)) == 0) f |= F_ZF;
+    if ((r & sbit(sz)) != 0) f |= F_SF;
+    FL = f;
+}
+
+fn setflag(bit: unsigned int, on: bool) {
+    if (on) FL |= bit; else FL &= ~bit;
+}
+
+fn cf(): unsigned long {
+    return (unsigned long)(FL & 1);
+}
+
+fn cond(c: int): bool {
+    let f = FL;
+    switch (c) {
+        case 0: return (f & F_OF) != 0;
+        case 1: return (f & F_OF) == 0;
+        case 2: return (f & F_CF) != 0;
+        case 3: return (f & F_CF) == 0;
+        case 4: return (f & F_ZF) != 0;
+        case 5: return (f & F_ZF) == 0;
+        case 6: return (f & (F_CF | F_ZF)) != 0;
+        case 7: return (f & (F_CF | F_ZF)) == 0;
+        case 8: return (f & F_SF) != 0;
+        case 9: return (f & F_SF) == 0;
+        case 10: return (f & F_PF) != 0;
+        case 11: return (f & F_PF) == 0;
+        case 12: return ((f & F_SF) != 0) != ((f & F_OF) != 0);
+        case 13: return ((f & F_SF) != 0) == ((f & F_OF) != 0);
+        case 14: return (f & F_ZF) != 0 || (((f & F_SF) != 0) != ((f & F_OF) != 0));
+        default: return (f & F_ZF) == 0 && (((f & F_SF) != 0) == ((f & F_OF) != 0));
+    }
+    return false;
+}
+
+// op: 0 add 1 or 2 adc 3 sbb 4 and 5 sub 6 xor 7 cmp
+fn alu(op: int, a0: unsigned long, b0: unsigned long, sz: int): unsigned long {
+    let m = szmask(sz);
+    let sb = sbit(sz);
+    let a = a0 & m;
+    let b = b0 & m;
+    let r: unsigned long = 0;
+    switch (op) {
+        case 0:
+            r = (a + b) & m;
+            setf(r, sz, r < a, ((a ^ r) & (b ^ r) & sb) != 0, a ^ b ^ r);
+            break;
+        
+        case 2:
+            let c = cf();
+            r = (a + b + c) & m;
+            setf(r, sz, r < a || (c != 0 && r == a), ((a ^ r) & (b ^ r) & sb) != 0, a ^ b ^ r);
+            break;
+        
+        case 3:
+            let c = cf();
+            r = (a - b - c) & m;
+            setf(r, sz, a < b || (c != 0 && a == b), ((a ^ b) & (a ^ r) & sb) != 0, a ^ b ^ r);
+            break;
+        
+        case 5:
+        case 7:
+            r = (a - b) & m;
+            setf(r, sz, a < b, ((a ^ b) & (a ^ r) & sb) != 0, a ^ b ^ r);
+            break;
+        
+        case 1:
+            r = a | b;
+            setf(r, sz, false, false, 0);
+            break;
+        
+        case 4:
+            r = a & b;
+            setf(r, sz, false, false, 0);
+            break;
+        
+        default:
+            r = a ^ b;
+            setf(r, sz, false, false, 0);
+        
+    }
+    return r;
+}
+
+fn inc_dec(a0: unsigned long, sz: int, dec: bool): unsigned long {
+    let m = szmask(sz);
+    let a = a0 & m;
+    let c = (FL & F_CF) != 0;
+    let r: unsigned long = 0;
+    if (dec) {
+        r = (a - 1) & m;
+        setf(r, sz, c, a == sbit(sz), a ^ 1 ^ r);
+    } else {
+        r = (a + 1) & m;
+        setf(r, sz, c, r == sbit(sz), a ^ 1 ^ r);
+    }
+    return r;
+}
+
+// ------------------------------------------------------------------ stack
+
+fn stack_sz(): int {
+    if (d_66) return 2;
+    return X64 ? 8 : 4;
+}
+
+fn push(v: unsigned long, sz: int) {
+    let sp = (R[4] - (unsigned long)sz) & AMASK;
+    wrn(sp, sz, v);
+    R[4] = sp;
+}
+
+fn pop(sz: int): unsigned long {
+    let v = rdn(R[4], sz);
+    R[4] = (R[4] + (unsigned long)sz) & AMASK;
+    return v;
+}
+
+fn push_ptr(v: unsigned long) {
+    push(v, X64 ? 8 : 4);
+}
+
+fn pop_ptr(): unsigned long {
+    return pop(X64 ? 8 : 4);
+}
+
+// ------------------------------------------------------------------ shifts
+
+// kind: 0 rol 1 ror 2 rcl 3 rcr 4 shl 5 shr 6 sal 7 sar
+fn shift_op(kind: int, v0: unsigned long, cnt0: unsigned long, sz: int): unsigned long {
+    let bits = sz * 8;
+    let m = szmask(sz);
+    let sb = sbit(sz);
+    let cnt = (int)(cnt0 & (sz == 8 ? 0x3f : 0x1f));
+    let v = v0 & m;
+    if (cnt == 0) return v;
+    let r: unsigned long = v;
+    switch (kind) {
+        case 0:
+            let c = cnt % bits;
+            if (c != 0) r = ((v << c) | (v >> (bits - c))) & m;
+            let cfv = (r & 1) != 0;
+            setflag(F_CF, cfv);
+            setflag(F_OF, (((r & sb) != 0) != cfv));
+            return r;
+        
+        case 1:
+            let c = cnt % bits;
+            if (c != 0) r = ((v >> c) | (v << (bits - c))) & m;
+            let cfv = (r & sb) != 0;
+            setflag(F_CF, cfv);
+            setflag(F_OF, ((r & sb) != 0) != ((r & (sb >> 1)) != 0));
+            return r;
+        
+        case 2:
+            let c = cnt;
+            if (sz < 4) c = cnt % (bits + 1);
+            let carry = cf();
+            for (i, c) {
+                let out = (r & sb) != 0 ? (unsigned long)1 : (unsigned long)0;
+                r = ((r << 1) | carry) & m;
+                carry = out;
+            }
+            setflag(F_CF, carry != 0);
+            setflag(F_OF, ((r & sb) != 0) != (carry != 0));
+            return r;
+        
+        case 3:
+            let c = cnt;
+            if (sz < 4) c = cnt % (bits + 1);
+            let carry = cf();
+            setflag(F_OF, ((v & sb) != 0) != (carry != 0));
+            for (i, c) {
+                let out = r & 1;
+                r = (r >> 1) | (carry != 0 ? sb : (unsigned long)0);
+                carry = out;
+            }
+            setflag(F_CF, carry != 0);
+            return r;
+        
+        case 4:
+        case 6:
+            let cfv = false;
+            if (cnt <= bits) cfv = ((v >> (bits - cnt)) & 1) != 0;
+            if (cnt >= bits) r = 0; else r = (v << cnt) & m;
+            setf(r, sz, cfv, ((r & sb) != 0) != cfv, 0);
+            return r;
+        
+        case 5:
+            let cfv = false;
+            if (cnt <= bits) cfv = ((v >> (cnt - 1)) & 1) != 0;
+            if (cnt >= bits) r = 0; else r = v >> cnt;
+            setf(r, sz, cfv, (v & sb) != 0, 0);
+            return r;
+        
+        default:
+            let sv = sxn(v, sz);
+            let c = cnt;
+            if (c >= bits) c = bits - 1;
+            let cfv = ((long)sv >> (c - 1) & 1) != 0;
+            if (cnt >= bits) cfv = (v & sb) != 0;
+            r = (unsigned long)((long)sv >> c) & m;
+            setf(r, sz, cfv, false, 0);
+            return r;
+        
+    }
+    return r;
+}
+
+// SHLD / SHRD
+fn shxd(left: bool, dst0: unsigned long, src0: unsigned long, cnt0: unsigned long, sz: int): unsigned long {
+    let bits = sz * 8;
+    let m = szmask(sz);
+    let cnt = (int)(cnt0 & (sz == 8 ? 0x3f : 0x1f));
+    let dst = dst0 & m;
+    let src = src0 & m;
+    if (cnt == 0) return dst;
+    if (cnt > bits) cnt = cnt % bits;
+    if (cnt == 0) return dst;
+    let r: unsigned long = 0;
+    let cfv = false;
+    if (left) {
+        r = ((dst << cnt) | (cnt == bits ? src : (src >> (bits - cnt)))) & m;
+        if (cnt == bits) r = src;
+        cfv = ((dst >> (bits - cnt)) & 1) != 0;
+    } else {
+        r = ((dst >> cnt) | (src << (bits - cnt))) & m;
+        if (cnt == bits) r = src;
+        cfv = ((dst >> (cnt - 1)) & 1) != 0;
+    }
+    setf(r, sz, cfv, ((r ^ dst) & sbit(sz)) != 0, 0);
+    return r;
+}
+
+// ------------------------------------------------------------------ mul / div
+
+fn do_mul(sz: int, src: unsigned long) {
+    if (sz == 1) {
+        let r = (R[0] & 0xff) * (src & 0xff);
+        wreg(0, 2, r);
+        let hi = (r & 0xff00) != 0;
+        setf(r, 1, hi, hi, 0);
+    } else if (sz == 2) {
+        let r = (R[0] & 0xffff) * (src & 0xffff);
+        wreg(0, 2, r);
+        wreg(2, 2, r >> 16);
+        let hi = (r >> 16) != 0;
+        setf(r, 2, hi, hi, 0);
+    } else if (sz == 4) {
+        let r = (R[0] & 0xffffffff) * (src & 0xffffffff);
+        wreg(0, 4, r);
+        wreg(2, 4, r >> 32);
+        let hi = (r >> 32) != 0;
+        setf(r, 4, hi, hi, 0);
+    } else {
+        let lo = R[0] * src;
+        let hi: unsigned long = nx_mulhu(R[0], src);
+        R[0] = lo;
+        R[2] = hi;
+        setf(lo, 8, hi != 0, hi != 0, 0);
+    }
+}
+
+fn do_imul1(sz: int, src: unsigned long) {
+    if (sz == 8) {
+        let a = (long)R[0];
+        let b = (long)src;
+        let lo = (unsigned long)(a * b);
+        let hi = (unsigned long)nx_mulhs(a, b);
+        R[0] = lo;
+        R[2] = hi;
+        let ext = ((lo & sbit(8)) != 0) ? 0xffffffffffffffff : (unsigned long)0;
+        setf(lo, 8, hi != ext, hi != ext, 0);
+        return;
+    }
+    let a = (long)sxn(R[0], sz);
+    let b = (long)sxn(src, sz);
+    let p = a * b;
+    let up = (unsigned long)p;
+    if (sz == 1) {
+        wreg(0, 2, up);
+    } else if (sz == 2) {
+        wreg(0, 2, up);
+        wreg(2, 2, up >> 16);
+    } else {
+        wreg(0, 4, up);
+        wreg(2, 4, up >> 32);
+    }
+    let fits = (long)sxn(up, sz) == p;
+    setf(up, sz, !fits, !fits, 0);
+}
+
+// two/three operand imul; returns truncated product
+fn imul2(a0: unsigned long, b0: unsigned long, sz: int): unsigned long {
+    if (sz == 8) {
+        let a = (long)a0;
+        let b = (long)b0;
+        let lo = (unsigned long)(a * b);
+        let hi = (unsigned long)nx_mulhs(a, b);
+        let ext = ((lo & sbit(8)) != 0) ? 0xffffffffffffffff : (unsigned long)0;
+        setf(lo, 8, hi != ext, hi != ext, 0);
+        return lo;
+    }
+    let p = (long)sxn(a0, sz) * (long)sxn(b0, sz);
+    let up = (unsigned long)p & szmask(sz);
+    let fits = (long)sxn(up, sz) == p;
+    setf(up, sz, !fits, !fits, 0);
+    return up;
+}
+
+// returns false on divide error
+fn do_div(sz: int, src0: unsigned long, signed: bool): bool {
+    let src = src0 & szmask(sz);
+    if (src == 0) return false;
+    if (sz == 8) {
+        let q: unsigned long = 0;
+        let r: unsigned long = 0;
+        let ok = signed ? nx_divs128(R[2], R[0], src, &q, &r) : nx_divu128(R[2], R[0], src, &q, &r);
+        if (ok == 0) return false;
+        R[0] = q;
+        R[2] = r;
+        return true;
+    }
+    let bits = sz * 8;
+    let hi: unsigned long = 0;
+    let lo: unsigned long = 0;
+    if (sz == 1) {
+        hi = (R[0] >> 8) & 0xff;
+        lo = R[0] & 0xff;
+    } else {
+        hi = R[2] & szmask(sz);
+        lo = R[0] & szmask(sz);
+    }
+    let n = (hi << bits) | lo;
+    let q: unsigned long = 0;
+    let r: unsigned long = 0;
+    if (signed) {
+        let sn = (long)sxn(n, sz * 2);
+        let sd = (long)sxn(src, sz);
+        let sq = sn / sd;
+        let sr = sn % sd;
+        if ((long)sxn((unsigned long)sq & szmask(sz), sz) != sq) return false;
+        q = (unsigned long)sq;
+        r = (unsigned long)sr;
+    } else {
+        q = n / src;
+        r = n % src;
+        if (q > szmask(sz)) return false;
+    }
+    if (sz == 1) {
+        wreg(0, 2, (q & 0xff) | ((r & 0xff) << 8));
+    } else {
+        wreg(0, sz, q);
+        wreg(2, sz, r);
+    }
+    return true;
+}
+
+// ------------------------------------------------------------------ string ops
+
+fn str_step(sz: int): unsigned long {
+    if ((FL & F_DF) != 0) return (unsigned long)0 - (unsigned long)sz;
+    return (unsigned long)sz;
+}
+
+fn areg(i: int): unsigned long {
+    if (d_adsz == 8) return R[i];
+    if (d_adsz == 4) return R[i] & 0xffffffff;
+    return R[i] & 0xffff;
+}
+
+fn set_areg(i: int, v: unsigned long) {
+    if (d_adsz == 8) R[i] = v;
+    else if (d_adsz == 4) R[i] = v & 0xffffffff;
+    else R[i] = (R[i] & 0xffffffffffff0000) | (v & 0xffff);
+}
+
+fn src_seg_base(): unsigned long {
+    if (d_seg == 4) return FS_BASE;
+    if (d_seg == 5) return GS_BASE;
+    return 0;
+}
+
+// kind: 0 movs 1 cmps 2 stos 3 lods 4 scas
+fn string_op(kind: int, sz: int) {
+    let st = str_step(sz);
+    let rep = d_rep != 0;
+    if (rep && areg(1) == 0) return;
+    while (true) {
+        if (kind == 0) {
+            let v = rdn((areg(6) + src_seg_base()) & AMASK, sz);
+            wrn(areg(7), sz, v);
+            set_areg(6, areg(6) + st);
+            set_areg(7, areg(7) + st);
+        } else if (kind == 1) {
+            let a = rdn((areg(6) + src_seg_base()) & AMASK, sz);
+            let b = rdn(areg(7), sz);
+            alu(7, a, b, sz);
+            set_areg(6, areg(6) + st);
+            set_areg(7, areg(7) + st);
+        } else if (kind == 2) {
+            wrn(areg(7), sz, R[0]);
+            set_areg(7, areg(7) + st);
+        } else if (kind == 3) {
+            wreg(0, sz, rdn((areg(6) + src_seg_base()) & AMASK, sz));
+            set_areg(6, areg(6) + st);
+        } else {
+            let b = rdn(areg(7), sz);
+            alu(7, R[0], b, sz);
+            set_areg(7, areg(7) + st);
+        }
+        if (CPU_STOP != STOP_NONE) return;
+        if (!rep) return;
+        let c = areg(1) - 1;
+        set_areg(1, c);
+        if ((c & szmask(d_adsz)) == 0) return;
+        if (kind == 1 || kind == 4) {
+            let z = (FL & F_ZF) != 0;
+            if (d_rep == 0xf3 && !z) return;
+            if (d_rep == 0xf2 && z) return;
+        }
+    }
+}
+
+// ------------------------------------------------------------------ bit ops
+
+fn bsf(v: unsigned long): int {
+    for (i, 64) {
+        if (((v >> i) & 1) != 0) return i;
+    }
+    return -1;
+}
+
+fn bsr(v: unsigned long): int {
+    let i = 63;
+    while (i >= 0) {
+        if (((v >> i) & 1) != 0) return i;
+        i -= 1;
+    }
+    return -1;
+}
+
+fn popcnt(v0: unsigned long): unsigned long {
+    let v = v0;
+    let n: unsigned long = 0;
+    while (v != 0) {
+        v &= v - 1;
+        n += 1;
+    }
+    return n;
+}
+
+fn bswap(v: unsigned long, sz: int): unsigned long {
+    let r: unsigned long = 0;
+    for (i, sz) r |= ((v >> (i * 8)) & 0xff) << ((sz - 1 - i) * 8);
+    return r;
+}
+
+// BT family on reg/mem operand; kind: 0 bt 1 bts 2 btr 3 btc
+fn bit_op(kind: int, sz: int, bitoff: unsigned long, from_reg: bool) {
+    let bits = (unsigned long)(sz * 8);
+    if (m_isreg) {
+        let v = rreg(m_rm, sz);
+        let b = bitoff % bits;
+        let mask = (unsigned long)1 << b;
+        setflag(F_CF, (v & mask) != 0);
+        if (kind == 1) wreg(m_rm, sz, v | mask);
+        else if (kind == 2) wreg(m_rm, sz, v & ~mask);
+        else if (kind == 3) wreg(m_rm, sz, v ^ mask);
+        return;
+    }
+    let addr = m_ea;
+    let off = bitoff;
+    if (from_reg) {
+        let s = (long)sxn(bitoff, sz);
+        addr = (unsigned long)((long)m_ea + (s >> 3)) & AMASK;
+        off = (unsigned long)(s & 7);
+    } else {
+        off = bitoff % bits;
+        addr = m_ea + (off >> 3);
+        off = off & 7;
+    }
+    let v = (unsigned long)rd8(addr);
+    let mask = (unsigned long)1 << off;
+    setflag(F_CF, (v & mask) != 0);
+    if (kind == 1) wr8(addr, v | mask);
+    else if (kind == 2) wr8(addr, v & ~mask);
+    else if (kind == 3) wr8(addr, v ^ mask);
+}
+
+// ------------------------------------------------------------------ flags image
+
+fn get_eflags(): unsigned long {
+    return (unsigned long)((FL & 0x00244fd5) | 0x2);
+}
+
+fn set_eflags(v: unsigned long, sz: int) {
+    let keep: unsigned int = 0x00244fd5;
+    let nv = (unsigned int)v & keep;
+    if (sz == 2) {
+        FL = (FL & 0xffff0000) | (nv & 0xffff) | 2;
+    } else {
+        FL = nv | 2;
+    }
+}
+
+// ------------------------------------------------------------------ CPUID
+
+let CPU_BRAND: string = "NXW Virtual x86-64 Processor                    ";
+
+fn brand_dword(i: int): unsigned long {
+    let v: unsigned long = 0;
+    for (k, 4) {
+        if (i + k < len(CPU_BRAND)) v |= (unsigned long)b8(CPU_BRAND, i + k) << (k * 8);
+        else v |= (unsigned long)0x20 << (k * 8);
+    }
+    return v;
+}
+
+fn do_cpuid() {
+    let leaf = R[0] & 0xffffffff;
+    let sub = R[1] & 0xffffffff;
+    let a: unsigned long = 0;
+    let b: unsigned long = 0;
+    let c: unsigned long = 0;
+    let d: unsigned long = 0;
+    if (leaf == 0) {
+        a = 7;
+        b = 0x756e6547;
+        d = 0x49656e69;
+        c = 0x6c65746e;
+    } else if (leaf == 1) {
+        a = 0x106a2;
+        b = 0x00010800;
+        d = 0x0f8bfbff;
+        c = 0x1 | (1 << 9) | (1 << 13) | (1 << 19) | (1 << 20) | (1 << 23) | (1 << 25);
+    } else if (leaf == 7) {
+        a = 0;
+    } else if (leaf == 0x80000000) {
+        a = 0x80000004;
+    } else if (leaf == 0x80000001) {
+        c = 0x1;
+        d = 0x20100800;
+        if (X64) d |= 1 << 29;
+    } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
+        let base = (int)(leaf - 0x80000002) * 16;
+        a = brand_dword(base);
+        b = brand_dword(base + 4);
+        c = brand_dword(base + 8);
+        d = brand_dword(base + 12);
+    }
+    R[0] = a;
+    R[3] = b;
+    R[1] = c;
+    R[2] = d;
+}

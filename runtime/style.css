@@ -90,61 +90,6 @@ code {
 .status.warn { color: var(--warn); }
 .status.err { color: var(--err); }
 
-.load-progress {
-  margin: 0 0 1rem;
-  padding: 0.85rem 1rem;
-  border: 1px solid var(--border, #2a3344);
-  border-radius: 10px;
-  background: linear-gradient(180deg, rgba(40, 52, 72, 0.95), rgba(24, 32, 48, 0.98));
-}
-
-.load-progress.hidden {
-  display: none;
-}
-
-.load-progress-head,
-.load-progress-meta {
-  display: flex;
-  justify-content: space-between;
-  gap: 1rem;
-  align-items: baseline;
-}
-
-.load-progress-label {
-  font-weight: 700;
-  color: var(--text, #e8eef7);
-}
-
-.load-progress-counts {
-  font-family: Consolas, "Cascadia Mono", monospace;
-  font-size: 0.95rem;
-  color: #c5d4ea;
-}
-
-.load-progress-track,
-.screen-load-track {
-  margin: 0.55rem 0 0.4rem;
-  height: 10px;
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.35);
-  overflow: hidden;
-}
-
-.load-progress-bar,
-.screen-load-bar {
-  height: 100%;
-  width: 0%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, #3d8bfd, #6ee7b7);
-  transition: width 0.15s linear;
-}
-
-.load-progress-meta {
-  font-size: 0.85rem;
-  color: var(--muted, #9aa8bc);
-  font-family: Consolas, "Cascadia Mono", monospace;
-}
-
 .screen-stage {
   position: relative;
   display: block;
@@ -156,27 +101,6 @@ code {
 .screen-stage canvas {
   width: 100%;
   margin: 0;
-}
-
-.screen-load-overlay {
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 12px;
-  padding: 0.65rem 0.8rem;
-  border-radius: 8px;
-  background: rgba(10, 14, 22, 0.82);
-  color: #e8eef7;
-  pointer-events: none;
-}
-
-.screen-load-overlay.hidden {
-  display: none;
-}
-
-.screen-load-text {
-  font-size: 0.85rem;
-  font-weight: 600;
 }
 
 .graphics-warn {
@@ -518,7 +442,7 @@ footer a {
   }
 }
 
-/* Arcade embed: fullscreen player chrome */
+/* Embed mode (?embed=1): fullscreen player chrome */
 body.embed header,
 body.embed footer,
 body.embed #drop-zone,

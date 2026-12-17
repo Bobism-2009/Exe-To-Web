@@ -1,0 +1,660 @@
+// Windows x64 hot-loop compiler. Included only from nxrun.nxa.
+#include <std/inline>
+
+inline_cpp! {
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+struct JitArgs {
+    uint64_t* R;
+    uint64_t* io;
+    uint8_t* mem;
+    uint64_t mem_base;
+    uint64_t mem_size;
+};
+static_assert(sizeof(void*) == 8, "jit is 64-bit");
+static_assert(offsetof(JitArgs, io) == 8, "io");
+static_assert(offsetof(JitArgs, mem) == 16, "mem");
+static_assert(offsetof(JitArgs, mem_base) == 24, "base");
+static_assert(offsetof(JitArgs, mem_size) == 32, "size");
+
+using JitFn = void (*)(JitArgs*);
+
+struct Buf {
+    std::vector<uint8_t> c;
+    void u8(uint8_t v) { c.push_back(v); }
+    void u32(uint32_t v) { for (int i = 0; i < 4; i++) c.push_back((uint8_t)(v >> (8 * i))); }
+    void u64(uint64_t v) { for (int i = 0; i < 8; i++) c.push_back((uint8_t)(v >> (8 * i))); }
+    template <typename... B>
+    void b(B... xs) { uint8_t a[] = { (uint8_t)xs... }; for (uint8_t x : a) c.push_back(x); }
+    int pos() const { return (int)c.size(); }
+    void rel32(int at, int target) {
+        int32_t r = (int32_t)(target - (at + 4));
+        memcpy(&c[at], &r, 4);
+    }
+};
+
+static void ld_rax(Buf& b, int g) { b.b(0x49, 0x8B, 0x43, g * 8); }
+static void st_rax(Buf& b, int g) { b.b(0x49, 0x89, 0x43, g * 8); }
+static void ld_rcx(Buf& b, int g) { b.b(0x49, 0x8B, 0x4B, g * 8); }
+static void step(Buf& b) { b.b(0x4D, 0x8D, 0x64, 0x24, 0x01); }
+static void save_fl(Buf& b) { b.b(0x9C, 0x41, 0x5E); }
+static void rest_fl(Buf& b) { b.b(0x41, 0x56, 0x9D); }
+
+struct Fix { int at; int kind; uint64_t guest; int cc; };
+enum { FX_BACK = 1, FX_EXIT, FX_EPI, FX_FAULT, FX_BODY, FX_LIMIT, FX_BUDGET };
+
+static void emit_ea(Buf& b, const EA& ea, int is64) {
+    if (ea.rip) { b.b(0x48, 0xB8); b.u64(ea.abs); return; }
+    if (ea.base >= 0) ld_rax(b, ea.base);
+    else b.b(0x48, 0xC7, 0xC0, 0, 0, 0, 0);
+    if (!is64 && ea.base >= 0) b.b(0x89, 0xC0);
+    if (ea.index >= 0) {
+        ld_rcx(b, ea.index);
+        if (!is64) b.b(0x89, 0xC9);
+        uint8_t sib = (uint8_t)(((ea.scale == 8 ? 3 : ea.scale == 4 ? 2 : ea.scale == 2 ? 1 : 0) << 6) | (1 << 3));
+        b.b(0x48, 0x8D, 0x04, sib);
+    }
+    if (ea.disp) { b.b(0x48, 0x8D, 0x80); b.u32((uint32_t)ea.disp); }
+    if (!is64) b.b(0x89, 0xC0);
+}
+
+static void emit_host(Buf& b, int sz, std::vector<Fix>& fx, uint64_t fault_ip) {
+    b.b(0x48, 0x2B, 0x43, 0x18);
+    int jc = b.pos();
+    b.b(0x0F, 0x82, 0, 0, 0, 0);
+    fx.push_back({ jc + 2, FX_FAULT, fault_ip, 0 });
+    b.b(0x48, 0x89, 0xC1);
+    b.b(0x48, 0x83, 0xC1, (uint8_t)sz);
+    int jc2 = b.pos();
+    b.b(0x0F, 0x82, 0, 0, 0, 0);
+    fx.push_back({ jc2 + 2, FX_FAULT, fault_ip, 0 });
+    b.b(0x48, 0x3B, 0x4B, 0x20);
+    int ja = b.pos();
+    b.b(0x0F, 0x87, 0, 0, 0, 0);
+    fx.push_back({ ja + 2, FX_FAULT, fault_ip, 0 });
+    b.b(0x48, 0x8B, 0x53, 0x10);
+    b.b(0x48, 0x01, 0xC2);
+}
+
+static void emit_guest_ptr(Buf& b, const EA& ea, int is64, int sz, std::vector<Fix>& fx, uint64_t fault_ip) {
+    save_fl(b);
+    emit_ea(b, ea, is64);
+    emit_host(b, sz, fx, fault_ip);
+    rest_fl(b);
+}
+
+static void alu_rr(Buf& b, int alu, int sz) {
+    int opc = 0x01 + alu * 8;
+    if (sz == 8) b.u8(0x48);
+    b.u8((uint8_t)opc);
+    b.u8(0xC8);
+}
+
+static void place_jcc(Buf& b, int cc, std::vector<Fix>& fx, int kind, uint64_t guest) {
+    int at = b.pos();
+    b.b(0x0F, (uint8_t)(0x80 + cc), 0, 0, 0, 0);
+    fx.push_back({ at + 2, kind, guest, cc });
+}
+
+static void place_jmp(Buf& b, std::vector<Fix>& fx, int kind, uint64_t guest) {
+    int at = b.pos();
+    b.b(0xE9, 0, 0, 0, 0);
+    fx.push_back({ at + 1, kind, guest, -1 });
+}
+
+static void emit_mov_r13(Buf& b, uint64_t v) { b.b(0x49, 0xBD); b.u64(v); }
+
+static void emit_one(Buf& b, const Ins& ins, int is64, uint64_t entry, std::vector<Fix>& fx) {
+    int sz = ins.sz;
+    if (ins.kind == K_NOP) { step(b); return; }
+    if (ins.kind == K_JCC) {
+        step(b);
+        int kind = (ins.target == entry) ? FX_BACK : FX_EXIT;
+        place_jcc(b, ins.cc, fx, kind, ins.target);
+        return;
+    }
+    if (ins.kind == K_JMP) {
+        step(b);
+        if (ins.target == entry) place_jmp(b, fx, FX_BACK, entry);
+        else { emit_mov_r13(b, ins.target); place_jmp(b, fx, FX_EPI, 0); }
+        return;
+    }
+    if (ins.kind == K_PUSH || ins.kind == K_POP) {
+        save_fl(b);
+        if (ins.kind == K_PUSH) {
+            ld_rax(b, 4);
+            if (!is64) b.b(0x89, 0xC0);
+            b.b(0x48, 0x8D, 0x80); b.u32((uint32_t)(-ins.sz));
+            if (!is64) b.b(0x89, 0xC0);
+            st_rax(b, 4);
+            emit_host(b, ins.sz, fx, ins.ip);
+            ld_rcx(b, ins.rd);
+            if (ins.sz == 8) b.b(0x48, 0x89, 0x0A);
+            else b.b(0x89, 0x0A);
+        } else {
+            ld_rax(b, 4);
+            if (!is64) b.b(0x89, 0xC0);
+            emit_host(b, ins.sz, fx, ins.ip);
+            if (ins.sz == 8) b.b(0x48, 0x8B, 0x0A);
+            else b.b(0x8B, 0x0A);
+            ld_rax(b, 4);
+            if (ins.sz == 8) b.b(0x48, 0x83, 0xC0, 0x08);
+            else b.b(0x83, 0xC0, 0x04);
+            if (!is64) b.b(0x89, 0xC0);
+            st_rax(b, 4);
+            b.b(0x48, 0x89, 0xC8);
+            if (ins.sz == 4) b.b(0x89, 0xC0);
+            st_rax(b, ins.rd);
+        }
+        rest_fl(b);
+        step(b);
+        return;
+    }
+    if (ins.kind == K_SHIFT) {
+        ld_rax(b, ins.rd);
+        if (ins.rd != 1 && ins.val == 0x100) ld_rcx(b, 1);
+        int opc = (ins.val == 1) ? 0xD1 : (ins.val == 0x100 ? 0xD3 : 0xC1);
+        if (sz == 8) b.u8(0x48);
+        b.u8((uint8_t)opc);
+        int regf = ins.alu;
+        b.u8((uint8_t)(0xC0 | (regf << 3)));
+        if (opc == 0xC1) b.u8((uint8_t)ins.val);
+        st_rax(b, ins.rd);
+        step(b);
+        return;
+    }
+    if (ins.kind == K_LEA) {
+        emit_ea(b, ins.ea, is64);
+        if (sz == 4) b.b(0x89, 0xC0);
+        st_rax(b, ins.rd);
+        step(b);
+        return;
+    }
+    if (ins.kind == K_MOVI && !ins.memdst) {
+        if (sz == 8) { b.b(0x48, 0xB8); b.u64(ins.val); }
+        else { b.b(0xB8); b.u32((uint32_t)ins.val); }
+        st_rax(b, ins.rd);
+        step(b);
+        return;
+    }
+    bool mem = ins.memdst || ins.memsrc;
+    bool defines = ins.kind == K_ALU && ins.alu != 8;
+    bool inc = ins.kind == K_INC || ins.kind == K_DEC || ins.kind == K_TEST;
+    if (defines) defines = true;
+    if (mem) {
+        save_fl(b);
+        emit_ea(b, ins.ea, is64);
+        emit_host(b, sz, fx, ins.ip);
+        if (!defines || inc) rest_fl(b);
+    }
+    if (ins.kind == K_MOVI && ins.memdst) {
+        if (sz == 8) { b.b(0x48, 0xB8); b.u64(ins.val); b.b(0x48, 0x89, 0x02); }
+        else { b.b(0xB8); b.u32((uint32_t)ins.val); b.b(0x89, 0x02); }
+        rest_fl(b);
+        step(b);
+        return;
+    }
+    if (ins.kind == K_INC || ins.kind == K_DEC) {
+        int opc = ins.kind == K_INC ? 0xC0 : 0xC8;
+        if (!ins.memdst) ld_rax(b, ins.rd);
+        if (sz == 8) b.u8(0x48);
+        b.b(0xFF, (uint8_t)(ins.memdst ? (ins.kind == K_INC ? 0x02 : 0x0A) : opc));
+        if (!ins.memdst) st_rax(b, ins.rd);
+        step(b);
+        return;
+    }
+    if (ins.kind == K_TEST) {
+        if (ins.memdst) {
+            ld_rcx(b, ins.rs);
+            if (sz == 8) b.b(0x48, 0x85, 0x0A);
+            else b.b(0x85, 0x0A);
+        } else {
+            ld_rax(b, ins.rd);
+            ld_rcx(b, ins.rs);
+            if (sz == 8) b.b(0x48, 0x85, 0xC8);
+            else b.b(0x85, 0xC8);
+        }
+        step(b);
+        return;
+    }
+    if (ins.kind == K_ALU && ins.alu == 8) {
+        if (ins.memdst) {
+            ld_rcx(b, ins.rs);
+            if (sz == 8) b.b(0x48, 0x89, 0x0A);
+            else b.b(0x89, 0x0A);
+            rest_fl(b);
+        } else if (ins.memsrc) {
+            if (sz == 8) b.b(0x48, 0x8B, 0x02);
+            else b.b(0x8B, 0x02);
+            st_rax(b, ins.rd);
+            rest_fl(b);
+        } else {
+            ld_rax(b, ins.rs);
+            st_rax(b, ins.rd);
+        }
+        step(b);
+        return;
+    }
+    if (ins.kind == K_ALU) {
+        if (ins.imm && ins.memdst) {
+            int fit8 = ins.val == (uint64_t)(int64_t)(int8_t)ins.val;
+            if (sz == 8) b.u8(0x48);
+            b.u8(fit8 ? 0x83 : 0x81);
+            b.u8((uint8_t)((ins.alu << 3) | 0x02));
+            if (fit8) b.u8((uint8_t)ins.val);
+            else b.u32((uint32_t)ins.val);
+        } else if (ins.imm) {
+            ld_rax(b, ins.rd);
+            int fit8 = ins.val == (uint64_t)(int64_t)(int8_t)ins.val;
+            if (sz == 8) b.u8(0x48);
+            b.u8(fit8 ? 0x83 : 0x81);
+            b.u8((uint8_t)(0xC0 | (ins.alu << 3)));
+            if (fit8) b.u8((uint8_t)ins.val);
+            else b.u32((uint32_t)ins.val);
+            if (ins.alu != 7) st_rax(b, ins.rd);
+        } else if (ins.memdst) {
+            ld_rcx(b, ins.rs);
+            int opc = 0x01 + ins.alu * 8;
+            if (sz == 8) b.u8(0x48);
+            b.u8((uint8_t)opc);
+            b.u8(0x0A);
+        } else if (ins.memsrc) {
+            ld_rax(b, ins.rd);
+            int opc = 0x03 + ins.alu * 8;
+            if (sz == 8) b.u8(0x48);
+            b.u8((uint8_t)opc);
+            b.u8(0x02);
+            if (ins.alu != 7) st_rax(b, ins.rd);
+        } else {
+            ld_rax(b, ins.rd);
+            ld_rcx(b, ins.rs);
+            alu_rr(b, ins.alu, sz);
+            if (ins.alu != 7) st_rax(b, ins.rd);
+        }
+        step(b);
+        return;
+    }
+    step(b);
+}
+
+static void emit_open(Buf& b) {
+    b.b(0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56);
+    b.b(0x48, 0x89, 0xCB);
+    b.b(0x4C, 0x8B, 0x1B);
+    b.b(0x4D, 0x31, 0xE4);
+    b.b(0x48, 0x8B, 0x4B, 0x08);
+    b.b(0x8B, 0x41, 0x08);
+    b.b(0x25); b.u32(0xCD5);
+    b.b(0x0D); b.u32(0x202);
+    b.b(0x50, 0x9D);
+}
+
+static void emit_close(Buf& b, int is64) {
+    b.b(0x9C, 0x58);
+    b.b(0x25); b.u32(0xCD5);
+    b.b(0x48, 0x8B, 0x4B, 0x08);
+    b.b(0x8B, 0x51, 0x08);
+    b.b(0x81, 0xE2); b.u32(~(uint32_t)0xCD5);
+    b.b(0x09, 0xC2);
+    b.b(0x89, 0x51, 0x08);
+    b.b(0x4C, 0x01, 0x61, 0x10);
+    if (!is64) b.b(0x45, 0x89, 0xED);
+    b.b(0x4C, 0x89, 0x29);
+    b.b(0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5B, 0x5D, 0xC3);
+}
+
+static uint8_t* code_base = nullptr;
+static size_t code_used = 0;
+static const size_t kCap = 8u * 1024u * 1024u;
+
+struct Ent { uint64_t rip; JitFn fn; uint8_t hits; uint8_t never; };
+static Ent tab[16384];
+
+static uint8_t* code_alloc(size_t n) {
+    if (!code_base) code_base = (uint8_t*)VirtualAlloc(nullptr, kCap, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!code_base) return nullptr;
+    n = (n + 15) & ~15u;
+    if (code_used + n > kCap) return nullptr;
+    uint8_t* p = code_base + code_used;
+    code_used += n;
+    return p;
+}
+
+static int uses_reg(const Ins& ins, int r) {
+    if (ins.rd == r || ins.rs == r) return 1;
+    if (ins.ea.base == r || ins.ea.index == r) return 1;
+    return 0;
+}
+
+static int fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
+    if (ins.empty() || (ins.back().kind != K_JCC && ins.back().kind != K_JMP) || ins.back().target != entry) return 0;
+    for (size_t i = 0; i + 1 < ins.size(); i++) if (ins[i].kind == K_JCC || ins[i].kind == K_JMP) return 0;
+    for (auto& it : ins) {
+        if (uses_reg(it, 3) || uses_reg(it, 4) || uses_reg(it, 10) || uses_reg(it, 11)) return 0;
+        if (it.kind == K_PUSH || it.kind == K_POP) return 0;
+        if (it.memdst || it.memsrc || it.kind == K_LEA) {
+            if (it.ea.rip || it.ea.index >= 0 || it.ea.base < 0) return 0;
+        }
+    }
+    return 1;
+}
+
+static void rex_of(Buf& b, int w, int r, int x, int base) {
+    int v = 0x40 | (w ? 8 : 0) | (r ? 4 : 0) | (x ? 2 : 0) | (base ? 1 : 0);
+    if (v != 0x40) b.u8((uint8_t)v);
+}
+
+static void emit_fast_rm(Buf& b, int opc, int reg, int base, int disp, int sz) {
+    int mod = (disp == 0 && (base & 7) != 5) ? 0 : ((disp >= -128 && disp <= 127) ? 1 : 2);
+    rex_of(b, sz == 8, reg >= 8, 1, base >= 8);
+    b.u8((uint8_t)opc);
+    b.u8((uint8_t)((mod << 6) | ((reg & 7) << 3) | 4));
+    b.u8((uint8_t)(((0) << 6) | (3 << 3) | (base & 7)));
+    if (mod == 1) b.u8((uint8_t)disp);
+    else if (mod == 2) b.u32((uint32_t)disp);
+}
+
+static void emit_fast_rr(Buf& b, int opc, int reg, int rm, int sz) {
+    rex_of(b, sz == 8, reg >= 8, 0, rm >= 8);
+    b.u8((uint8_t)opc);
+    b.u8((uint8_t)(0xC0 | ((reg & 7) << 3) | (rm & 7)));
+}
+
+static void emit_fast_spill(Buf& b, uint64_t rip) {
+    b.u8(0x9C);
+    b.b(0x4C, 0x8B, 0x1B);
+    int regs[] = { 0, 1, 2, 5, 6, 7, 8, 9, 12, 13, 14, 15 };
+    uint8_t host[] = { 0, 1, 2, 5, 6, 7, 8, 9, 12, 13, 14, 15 };
+    for (int i = 0; i < 12; i++) {
+        int h = host[i];
+        rex_of(b, 1, h >= 8, 0, 1);
+        b.u8(0x89);
+        int mod = (regs[i] * 8 == 0) ? 0 : 1;
+        if (regs[i] * 8 >= 128) mod = 2;
+        int disp = regs[i] * 8;
+        if (mod == 0) b.u8((uint8_t)(0x00 | ((h & 7) << 3) | 3));
+        else if (mod == 1) { b.u8((uint8_t)(0x40 | ((h & 7) << 3) | 3)); b.u8((uint8_t)disp); }
+        else { b.u8((uint8_t)(0x80 | ((h & 7) << 3) | 3)); b.u32((uint32_t)disp); }
+    }
+    b.u8(0x58);
+    b.b(0x48, 0x8B, 0x4B, 0x08);
+    b.b(0x25); b.u32(0xCD5);
+    b.b(0x8B, 0x51, 0x08);
+    b.b(0x81, 0xE2); b.u32(~(uint32_t)0xCD5);
+    b.b(0x09, 0xC2);
+    b.b(0x89, 0x51, 0x08);
+    b.b(0x4C, 0x01, 0x51, 0x10);
+    b.b(0x49, 0xBD); b.u64(rip);
+    b.b(0x4C, 0x89, 0x29);
+    b.b(0x48, 0x83, 0xC4, 0x08);
+    b.b(0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5F, 0x5E, 0x5D, 0x5B, 0xC3);
+}
+
+static bool emit_fast_ins(Buf& b, const Ins& ins) {
+    int sz = ins.sz;
+    if (ins.kind == K_NOP) return true;
+    if (ins.kind == K_MOVI && !ins.memdst) {
+        int rd = ins.rd;
+        if (sz == 8) { rex_of(b, 1, 0, 0, rd >= 8); b.u8((uint8_t)(0xB8 + (rd & 7))); b.u64(ins.val); }
+        else { if (rd >= 8) b.u8(0x41); b.u8((uint8_t)(0xB8 + (rd & 7))); b.u32((uint32_t)ins.val); }
+        return true;
+    }
+    if (ins.kind == K_INC || ins.kind == K_DEC) {
+        if (!ins.memdst) {
+            rex_of(b, sz == 8, 0, 0, ins.rd >= 8);
+            b.u8(0xFF);
+            b.u8((uint8_t)(0xC0 | ((ins.kind == K_DEC) ? 8 : 0) | (ins.rd & 7)));
+        } else {
+            emit_fast_rm(b, 0xFF, ins.kind == K_DEC ? 1 : 0, ins.ea.base, ins.ea.disp, sz);
+        }
+        return true;
+    }
+    if (ins.kind == K_SHIFT && !ins.memdst) {
+        int opc = (ins.val == 1) ? 0xD1 : (ins.val == 0x100 ? 0xD3 : 0xC1);
+        rex_of(b, sz == 8, 0, 0, ins.rd >= 8);
+        b.u8((uint8_t)opc);
+        b.u8((uint8_t)(0xC0 | (ins.alu << 3) | (ins.rd & 7)));
+        if (opc == 0xC1) b.u8((uint8_t)ins.val);
+        return true;
+    }
+    if (ins.kind == K_TEST) {
+        if (ins.memdst) emit_fast_rm(b, 0x85, ins.rs, ins.ea.base, ins.ea.disp, sz);
+        else emit_fast_rr(b, 0x85, ins.rs, ins.rd, sz);
+        return true;
+    }
+    if (ins.kind == K_ALU && (ins.alu < 0 || ins.alu > 8)) return false;
+    if (ins.kind == K_ALU && ins.alu == 8) {
+        if (ins.memdst) emit_fast_rm(b, 0x89, ins.rs, ins.ea.base, ins.ea.disp, sz);
+        else if (ins.memsrc) emit_fast_rm(b, 0x8B, ins.rd, ins.ea.base, ins.ea.disp, sz);
+        else emit_fast_rr(b, 0x89, ins.rs, ins.rd, sz);
+        return true;
+    }
+    if (ins.kind == K_ALU && ins.imm && ins.memdst) {
+        int fit8 = ins.val == (uint64_t)(int64_t)(int8_t)ins.val;
+        emit_fast_rm(b, fit8 ? 0x83 : 0x81, ins.alu, ins.ea.base, ins.ea.disp, sz);
+        if (fit8) b.u8((uint8_t)ins.val); else b.u32((uint32_t)ins.val);
+        return true;
+    }
+    if (ins.kind == K_ALU && ins.imm) {
+        int fit8 = ins.val == (uint64_t)(int64_t)(int8_t)ins.val;
+        rex_of(b, sz == 8, 0, 0, ins.rd >= 8);
+        b.u8(fit8 ? 0x83 : 0x81);
+        b.u8((uint8_t)(0xC0 | (ins.alu << 3) | (ins.rd & 7)));
+        if (fit8) b.u8((uint8_t)ins.val); else b.u32((uint32_t)ins.val);
+        return true;
+    }
+    if (ins.kind == K_ALU && ins.memdst) { emit_fast_rm(b, 0x01 + ins.alu * 8, ins.rs, ins.ea.base, ins.ea.disp, sz); return true; }
+    if (ins.kind == K_ALU && ins.memsrc) { emit_fast_rm(b, 0x03 + ins.alu * 8, ins.rd, ins.ea.base, ins.ea.disp, sz); return true; }
+    if (ins.kind == K_ALU) { emit_fast_rr(b, 0x01 + ins.alu * 8, ins.rs, ins.rd, sz); return true; }
+    return false;
+}
+
+static JitFn compile_fast(const uint8_t* mem, uint64_t base, uint64_t size, uint64_t entry, int is64) {
+    if (!is64) return nullptr;
+    Dec d{ mem, base, size, entry, is64, 0, true };
+    std::vector<Ins> ins;
+    uint64_t ip = entry;
+    for (int n = 0; n < 24; n++) {
+        Dec cur = d; cur.ip = ip;
+        Ins one;
+        if (!decode_one(cur, one)) break;
+        ins.push_back(one);
+        ip = one.next;
+        if (one.kind == K_JMP || one.kind == K_JCC) break;
+    }
+    if (!fast_ok(ins, entry)) return nullptr;
+    Buf b;
+    b.b(0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57);
+    b.b(0x48, 0x83, 0xEC, 0x08);
+    b.b(0x48, 0x89, 0xCB);
+    b.b(0x4D, 0x31, 0xD2);
+    b.b(0x4C, 0x8B, 0x5B, 0x10);
+    b.b(0x4C, 0x2B, 0x5B, 0x18);
+    b.b(0x48, 0x8B, 0x4B, 0x08);
+    b.b(0x48, 0x8B, 0x41, 0x18);
+    b.b(0x48, 0x2B, 0x41, 0x10);
+    b.b(0x48, 0x89, 0x04, 0x24);
+    b.b(0x48, 0x8B, 0x4B, 0x08);
+    b.b(0x8B, 0x41, 0x08);
+    b.b(0x25); b.u32(0xCD5);
+    b.b(0x0D); b.u32(0x202);
+    b.b(0x50, 0x9D);
+    b.b(0x48, 0x8B, 0x03);
+    int ldregs[] = { 1, 2, 5, 6, 7, 8, 9, 12, 13, 14, 15 };
+    for (int g : ldregs) {
+        rex_of(b, 1, g >= 8, 0, 0);
+        b.u8(0x8B);
+        int disp = g * 8;
+        if (disp < 128) { b.u8((uint8_t)(0x40 | ((g & 7) << 3))); b.u8((uint8_t)disp); }
+        else { b.u8((uint8_t)(0x80 | ((g & 7) << 3))); b.u32((uint32_t)disp); }
+    }
+    b.b(0x48, 0x8B, 0x00);
+    int jmp_at = b.pos();
+    b.b(0xEB, 0x00);
+    int taken = b.pos();
+    b.u8(0x50);
+    b.u8(0x9F);
+    b.b(0x0F, 0x90, 0xC0);
+    b.b(0x4C, 0x3B, 0x54, 0x24, 0x08);
+    int jae_at = b.pos();
+    b.b(0x0F, 0x83, 0, 0, 0, 0);
+    b.b(0x80, 0xC0, 0x7F);
+    b.u8(0x9E);
+    b.u8(0x58);
+    int body = b.pos();
+    int skip = body - (jmp_at + 2);
+    if (skip < 0 || skip > 127) return nullptr;
+    b.c[jmp_at + 1] = (uint8_t)skip;
+    for (size_t i = 0; i + 1 < ins.size(); i++) if (!emit_fast_ins(b, ins[i])) return nullptr;
+    int nins = (int)ins.size();
+    if (nins < 128) b.b(0x4D, 0x8D, 0x52, (uint8_t)nins);
+    else { b.b(0x4D, 0x8D, 0x92); b.u32((uint32_t)nins); }
+    int cc = ins.back().kind == K_JMP ? -1 : ins.back().cc;
+    if (cc < 0) b.u8(0xE9);
+    else b.b(0x0F, (uint8_t)(0x80 + cc));
+    int rel_at = b.pos();
+    b.u32(0);
+    emit_fast_spill(b, ins.back().next);
+    int budget = b.pos();
+    b.b(0x80, 0xC0, 0x7F);
+    b.u8(0x9E);
+    b.u8(0x58);
+    emit_fast_spill(b, entry);
+    b.rel32(jae_at + 2, budget);
+    b.rel32(rel_at, taken);
+    uint8_t* p = code_alloc(b.c.size() + 1);
+    if (!p) return nullptr;
+    memcpy(p, b.c.data(), b.c.size());
+    p[b.c.size()] = 0xCC;
+    FlushInstructionCache(GetCurrentProcess(), p, b.c.size() + 1);
+    return (JitFn)p;
+}
+
+static JitFn compile_block(const uint8_t* mem, uint64_t base, uint64_t size, uint64_t entry, int is64, int* drop) {
+    Dec d{ mem, base, size, entry, is64, 0, true };
+    std::vector<Ins> ins;
+    uint64_t ip = entry;
+    for (int n = 0; n < 32; n++) {
+        Dec cur = d; cur.ip = ip;
+        Ins one;
+        if (!decode_one(cur, one)) break;
+        ins.push_back(one);
+        ip = one.next;
+        if (one.kind == K_JMP) break;
+    }
+    if (ins.empty()) { *drop = 1; return nullptr; }
+    bool back = false;
+    for (auto& it : ins) if ((it.kind == K_JMP || it.kind == K_JCC) && it.target == entry) back = true;
+    if (!back && (int)ins.size() < 4) { *drop = 1; return nullptr; }
+    Buf b;
+    std::vector<Fix> fx;
+    emit_open(b);
+    int body = b.pos();
+    for (auto& it : ins) emit_one(b, it, is64, entry, fx);
+    if (ins.back().kind != K_JMP) {
+        emit_mov_r13(b, ins.back().next);
+        place_jmp(b, fx, FX_EPI, 0);
+    }
+    int back_at = b.pos();
+    save_fl(b);
+    b.b(0x48, 0x8B, 0x4B, 0x08);
+    b.b(0x4C, 0x01, 0x61, 0x10);
+    b.b(0x4D, 0x31, 0xE4);
+    b.b(0x48, 0x8B, 0x41, 0x10);
+    b.b(0x48, 0x3B, 0x41, 0x18);
+    place_jcc(b, 3, fx, FX_BUDGET, entry);
+    rest_fl(b);
+    place_jmp(b, fx, FX_BODY, 0);
+    int budget_at = b.pos();
+    rest_fl(b);
+    place_jmp(b, fx, FX_LIMIT, 0);
+    std::vector<Fix> pending = fx;
+    std::vector<std::pair<uint64_t, int>> exits;
+    std::vector<std::pair<uint64_t, int>> faults;
+    for (auto& f : pending) {
+        if (f.kind == FX_EXIT) {
+            bool seen = false;
+            for (auto& e : exits) if (e.first == f.guest) seen = true;
+            if (seen) continue;
+            int at = b.pos();
+            emit_mov_r13(b, f.guest);
+            place_jmp(b, fx, FX_EPI, 0);
+            exits.push_back({ f.guest, at });
+        } else if (f.kind == FX_FAULT) {
+            bool seen = false;
+            for (auto& e : faults) if (e.first == f.guest) seen = true;
+            if (seen) continue;
+            int at = b.pos();
+            rest_fl(b);
+            emit_mov_r13(b, f.guest);
+            place_jmp(b, fx, FX_EPI, 0);
+            faults.push_back({ f.guest, at });
+        }
+    }
+    int limit_at = b.pos();
+    emit_mov_r13(b, entry);
+    int epi_flags = b.pos();
+    emit_close(b, is64);
+    for (auto& f : fx) {
+        int target = epi_flags;
+        if (f.kind == FX_BACK) target = back_at;
+        else if (f.kind == FX_BODY) target = body;
+        else if (f.kind == FX_BUDGET) target = budget_at;
+        else if (f.kind == FX_LIMIT) target = limit_at;
+        else if (f.kind == FX_EPI) target = epi_flags;
+        else if (f.kind == FX_EXIT) {
+            for (auto& e : exits) if (e.first == f.guest) target = e.second;
+        } else if (f.kind == FX_FAULT) {
+            for (auto& e : faults) if (e.first == f.guest) target = e.second;
+        }
+        b.rel32(f.at, target);
+    }
+    uint8_t* p = code_alloc(b.c.size() + 1);
+    if (!p) { *drop = 0; return nullptr; }
+    memcpy(p, b.c.data(), b.c.size());
+    p[b.c.size()] = 0xCC;
+    FlushInstructionCache(GetCurrentProcess(), p, b.c.size() + 1);
+    return (JitFn)p;
+}
+
+static Ent* slot_of(uint64_t rip) {
+    uint32_t i = (uint32_t)((rip >> 2) & 16383u);
+    for (int n = 0; n < 8; n++) {
+        Ent* e = &tab[(i + n) & 16383u];
+        if (e->rip == rip || e->rip == 0) return e;
+    }
+    return nullptr;
+}
+
+extern "C" int nx_jit_exec(uint64_t* R, uint64_t* io, uint8_t* mem, uint64_t mem_base, uint64_t mem_size, int is64) {
+    if (!R || !io || !mem || mem_size < 16) return 0;
+    uint64_t rip = io[0];
+    if (rip < mem_base || rip - mem_base >= mem_size) return 0;
+    if (io[2] >= io[3]) return 0;
+    Ent* e = slot_of(rip);
+    if (!e) return 0;
+    if (e->rip == 0) { e->rip = rip; e->hits = 0; e->never = 0; e->fn = nullptr; }
+    if (e->never) return 0;
+    if (!e->fn) {
+        if (e->hits < 4) { e->hits++; return 0; }
+        int drop = 1;
+        JitFn fn = compile_fast(mem, mem_base, mem_size, rip, is64);
+        if (!fn) fn = compile_block(mem, mem_base, mem_size, rip, is64, &drop);
+        else drop = 0;
+        if (!fn) { if (drop) e->never = 1; return 0; }
+        e->fn = fn;
+    }
+    JitArgs a{ R, io, mem, mem_base, mem_size };
+    uint64_t before = io[2];
+    e->fn(&a);
+    return io[2] != before;
+}
+
+extern "C" void nx_jit_reset() {
+    memset(tab, 0, sizeof(tab));
+    code_used = 0;
+}
+}

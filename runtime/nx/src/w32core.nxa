@@ -1,0 +1,1040 @@
+// Win32 emulation core: API table and dispatch, guest heap, kernel object
+// handles, cooperative threads, calls back into guest code, exceptions.
+#include <std/time>
+
+// ------------------------------------------------------------ console
+
+let HOST_STOP: bool = false;
+let CON_BUF: string = "";
+let CON_DIRTY: bool = false;
+let CON_MAX: int = 1500000;
+
+fn con_write(s: string) {
+    if (len(s) == 0) return;
+    CON_BUF += s;
+    CON_DIRTY = true;
+    if (len(CON_BUF) > CON_MAX) CON_BUF = CON_BUF.substring(len(CON_BUF) - CON_MAX / 2, -1);
+    host_print(s);
+}
+
+fn con_log(s: string) {
+    con_write(s + "\n");
+}
+
+// ------------------------------------------------------------ API table
+
+struct ApiFn {
+    key: string;
+    nargs: int;
+    p: int;
+    f: fn(): unsigned long;
+}
+
+// Closures capture by reference, so handlers registered in a loop read the
+// called name and the registration parameter from these instead.
+let API_FN: string = "";
+let API_P: int = 0;
+
+let API_LIST: []ApiFn;
+let API_INDEX: map[string]int;
+let API_DATA: map[string]unsigned long;
+// lower-cased keys, for imports whose case differs (C++ mangled names)
+let API_INDEX_LC: map[string]int;
+let API_DATA_LC: map[string]unsigned long;
+let API_ACTION: int = 0;
+let API_HI: unsigned long = 0;
+let API_SET_HI: bool = false;
+let API_WARNED: map[string]bool;
+let API_TRACE: bool = false;
+
+let const ACT_RET: int = 0;
+let const ACT_BLOCK: int = 1;
+let const ACT_JUMP: int = 2;
+let const ACT_STOP: int = 3;
+
+// DLL family used for lookup: api sets and CRT variants collapse together.
+fn dll_family(dll: string): string {
+    let b = dll_bare(dll);
+    if (b.starts_with("api-ms-win-crt-") || b == "msvcrt" || b == "ucrtbase" || b.starts_with("msvcr") || b.starts_with("vcruntime") || b == "crtdll") return "crt";
+    if (b.starts_with("api-ms-win-core-") || b == "kernelbase" || b.starts_with("api-ms-win-security-")) return "kernel32";
+    if (b == "msvcp140" || b.starts_with("msvcp")) return "msvcp";
+    if (b.starts_with("d3dx9")) return "d3dx9";
+    return b;
+}
+
+fn api(dll: string, name: string, nargs: int, f: fn(): unsigned long) {
+    api_p(dll, name, nargs, 0, f);
+}
+
+fn api_p(dll: string, name: string, nargs: int, p: int, f: fn(): unsigned long) {
+    let a: ApiFn;
+    a.key = dll + "!" + name;
+    a.nargs = nargs;
+    a.p = p;
+    a.f = f;
+    API_LIST.push(a);
+    API_INDEX[a.key] = len(API_LIST) - 1;
+    API_INDEX_LC[lower(a.key)] = len(API_LIST) - 1;
+}
+
+// A data export (e.g. _iob, __argc): its guest address.
+fn api_data(dll: string, name: string, addr: unsigned long) {
+    API_DATA[dll + "!" + name] = addr;
+    API_DATA_LC[lower(dll + "!" + name)] = addr;
+}
+
+// An import we have no body for. A C++ method gets its own object back so a
+// chain does not crash on a null this. Other calls still return 0.
+fn stub_success(name: string): unsigned long {
+    let cpp = (len(name) > 0 && name[0] == '?') || name.starts_with("_ZN");
+    if (cpp) {
+        let self = arg(0);
+        if (self >= 0x10000 && (self < STUB_BASE || self >= STUB_END)) return self;
+    }
+    return 0;
+}
+
+fn api_lookup(dll: string, name: string): int {
+    let fam = dll_family(dll);
+    let k = fam + "!" + name;
+    if (API_INDEX.has(k)) return API_INDEX[k];
+    // kernel32 functions are also reached through ntdll / kernelbase forwarding
+    if (fam == "ntdll" && API_INDEX.has("kernel32!" + name)) return API_INDEX["kernel32!" + name];
+    if (fam == "kernel32" && API_INDEX.has("ntdll!" + name)) return API_INDEX["ntdll!" + name];
+    if (fam == "kernel32" && API_INDEX.has("user32!" + name)) return API_INDEX["user32!" + name];
+    if (fam == "kernel32" && API_INDEX.has("advapi32!" + name)) return API_INDEX["advapi32!" + name];
+    if (fam == "advapi32" && API_INDEX.has("kernel32!" + name)) return API_INDEX["kernel32!" + name];
+    let lk = lower(k);
+    if (API_INDEX_LC.has(lk)) return API_INDEX_LC[lk];
+    return -1;
+}
+
+fn api_data_import(dll: string, name: string): unsigned long {
+    let k = dll_family(dll) + "!" + name;
+    if (API_DATA.has(k)) return API_DATA[k];
+    let lk = lower(k);
+    if (API_DATA_LC.has(lk)) return API_DATA_LC[lk];
+    return 0;
+}
+
+// ------------------------------------------------------------ arguments
+
+fn arg(i: int): unsigned long {
+    if (PE64) {
+        if (i == 0) return R[1];
+        if (i == 1) return R[2];
+        if (i == 2) return R[8];
+        if (i == 3) return R[9];
+        return rd64(R[4] + 0x28 + (unsigned long)((i - 4) * 8));
+    }
+    return (unsigned long)rd32(R[4] + 4 + (unsigned long)(i * 4));
+}
+
+fn arg32(i: int): unsigned long {
+    return arg(i) & 0xffffffff;
+}
+
+fn argi(i: int): long {
+    return (long)sx32(arg(i));
+}
+
+// float argument (cdecl double on 32-bit uses two slots: index is the slot)
+fn argf(i: int): float {
+    if (PE64) {
+        if (i < 4) return vg(xreg(i));
+        return from_bits64(arg(i));
+    }
+    return from_bits64(arg32(i) | (arg32(i + 1) << 32));
+}
+
+fn arg_str(i: int): string {
+    let p = arg(i);
+    if (p == 0) return "";
+    return read_cstr(p, 65536);
+}
+
+fn arg_wstr(i: int): string {
+    let p = arg(i);
+    if (p == 0) return "";
+    return read_wstr(p, 32768);
+}
+
+fn ptr_size(): unsigned long {
+    return PE64 ? 8 : 4;
+}
+
+fn write_cstr(a: unsigned long, s: string) {
+    mem_write_str(a, s);
+    wr8(a + (unsigned long)len(s), 0);
+}
+
+// UTF-8 -> UTF-16 into guest memory (with terminator); returns code units written (no NUL)
+fn write_wstr(a: unsigned long, s: string): int {
+    let codes = utf8_codes(s);
+    let n = 0;
+    for (c in codes) {
+        if (c >= 0x10000) {
+            let v = c - 0x10000;
+            wr16(a + (unsigned long)(n * 2), (unsigned long)(0xd800 + (v >> 10)));
+            wr16(a + (unsigned long)(n * 2 + 2), (unsigned long)(0xdc00 + (v & 0x3ff)));
+            n += 2;
+        } else {
+            wr16(a + (unsigned long)(n * 2), (unsigned long)c);
+            n += 1;
+        }
+    }
+    wr16(a + (unsigned long)(n * 2), 0);
+    return n;
+}
+
+fn wlen(s: string): int {
+    let n = 0;
+    for (c in utf8_codes(s)) n += c >= 0x10000 ? 2 : 1;
+    return n;
+}
+
+// Copy text into a caller buffer of `cap` chars; returns chars written or needed.
+fn put_cstr_buf(buf: unsigned long, cap: unsigned long, s: string): unsigned long {
+    let n = (unsigned long)len(s);
+    if (buf == 0 || cap == 0) return n + 1;
+    if (n + 1 > cap) {
+        mem_write_str(buf, s.substring(0, (int)cap - 1));
+        wr8(buf + cap - 1, 0);
+        return n + 1;
+    }
+    write_cstr(buf, s);
+    return n;
+}
+
+fn put_wstr_buf(buf: unsigned long, cap: unsigned long, s: string): unsigned long {
+    let n = (unsigned long)wlen(s);
+    if (buf == 0 || cap == 0) return n + 1;
+    if (n + 1 > cap) {
+        let codes = utf8_codes(s);
+        let i: unsigned long = 0;
+        while (i + 1 < cap && i < (unsigned long)len(codes)) {
+            wr16(buf + i * 2, (unsigned long)codes[(int)i] & 0xffff);
+            i += 1;
+        }
+        wr16(buf + i * 2, 0);
+        return n + 1;
+    }
+    write_wstr(buf, s);
+    return n;
+}
+
+// ------------------------------------------------------------ last error
+
+let LAST_ERROR: unsigned long = 0;
+
+fn set_last_error(e: unsigned long) {
+    LAST_ERROR = e;
+    if (CUR_THREAD >= 0 && CUR_THREAD < len(THREADS)) THREADS[CUR_THREAD].last_error = e;
+}
+
+fn get_last_error(): unsigned long {
+    if (CUR_THREAD >= 0 && CUR_THREAD < len(THREADS)) return THREADS[CUR_THREAD].last_error;
+    return LAST_ERROR;
+}
+
+// ------------------------------------------------------------ guest heap
+
+let HEAP_TOP: unsigned long = 0;
+let HEAP_SIZES: map[unsigned long]unsigned long;
+let HEAP_FREE: map[unsigned long][]unsigned long;
+let HEAP_USED: unsigned long = 0;
+
+fn heap_init(start: unsigned long) {
+    HEAP_TOP = align_up(start, 0x10000);
+    HEAP_SIZES.clear();
+    HEAP_FREE.clear();
+    HEAP_USED = 0;
+}
+
+fn heap_class(n: unsigned long): unsigned long {
+    if (n <= 16) return 16;
+    if (n <= 0x10000) {
+        // round up to a power-of-two-ish class: multiples of 1/4 of the next power of two
+        let p: unsigned long = 16;
+        while (p < n) p = p * 2;
+        let q = p / 4;
+        return align_up(n, q < 16 ? (unsigned long)16 : q);
+    }
+    return align_up(n, 0x1000);
+}
+
+fn heap_alloc(n0: unsigned long, zero: bool): unsigned long {
+    let n = heap_class(n0 == 0 ? (unsigned long)1 : n0);
+    if (HEAP_FREE.has(n) && len(HEAP_FREE[n]) > 0) {
+        let a = HEAP_FREE[n].pop();
+        HEAP_SIZES[a] = n;
+        HEAP_USED += n;
+        if (zero) mem_fill(a, 0, n);
+        return a;
+    }
+    let align: unsigned long = n >= 0x10000 ? 0x1000 : 16;
+    let a = align_up(HEAP_TOP, align);
+    if (!mem_ensure(a + n + 0x10000)) {
+        con_log("[heap] out of guest memory allocating " + (string)n + " bytes");
+        return 0;
+    }
+    HEAP_TOP = a + n;
+    HEAP_SIZES[a] = n;
+    HEAP_USED += n;
+    if (zero) mem_fill(a, 0, n);
+    return a;
+}
+
+fn heap_alloc_aligned(n: unsigned long, align: unsigned long): unsigned long {
+    if (align <= 16) return heap_alloc(n, true);
+    let a = align_up(HEAP_TOP, align);
+    let size = align_up(n == 0 ? (unsigned long)1 : n, 16);
+    if (!mem_ensure(a + size + 0x10000)) return 0;
+    HEAP_TOP = a + size;
+    HEAP_SIZES[a] = size;
+    HEAP_USED += size;
+    mem_fill(a, 0, size);
+    return a;
+}
+
+fn heap_size(a: unsigned long): unsigned long {
+    if (HEAP_SIZES.has(a)) return HEAP_SIZES[a];
+    return 0;
+}
+
+fn heap_free(a: unsigned long): bool {
+    if (a == 0 || !HEAP_SIZES.has(a)) return false;
+    let n = HEAP_SIZES[a];
+    HEAP_SIZES.remove(a);
+    HEAP_USED -= n;
+    HEAP_FREE[n].push(a);
+    return true;
+}
+
+fn heap_realloc(a: unsigned long, n: unsigned long): unsigned long {
+    if (a == 0) return heap_alloc(n, false);
+    if (n == 0) {
+        heap_free(a);
+        return 0;
+    }
+    let old = heap_size(a);
+    if (old >= n && old > 0) return a;
+    let b = heap_alloc(n, false);
+    if (b == 0) return 0;
+    let copy = old;
+    if (copy == 0) copy = n;
+    if (copy > n) copy = n;
+    mem_copy(b, a, copy);
+    heap_free(a);
+    return b;
+}
+
+// ------------------------------------------------------------ kernel handles
+
+let const KO_FILE: int = 1;
+let const KO_EVENT: int = 2;
+let const KO_MUTEX: int = 3;
+let const KO_SEM: int = 4;
+let const KO_THREAD: int = 5;
+let const KO_MAPPING: int = 6;
+let const KO_FIND: int = 7;
+let const KO_CONSOLE: int = 8;
+let const KO_REGKEY: int = 9;
+let const KO_PROCESS: int = 10;
+let const KO_OTHER: int = 11;
+
+struct KObj {
+    kind: int;
+    signaled: bool;
+    manual: bool;
+    count: long;
+    max: long;
+    owner: int;
+    recursion: int;
+    target: int;
+    addr: unsigned long;
+    size: unsigned long;
+    name: string;
+    refs: int;
+}
+
+let KOBJ: map[unsigned long]KObj;
+let NEXT_HANDLE: unsigned long = 0x1000;
+let NAMED_OBJ: map[string]unsigned long;
+
+fn new_handle(kind: int): unsigned long {
+    let h = NEXT_HANDLE;
+    NEXT_HANDLE += 4;
+    let o: KObj;
+    o.kind = kind;
+    o.owner = -1;
+    o.target = -1;
+    o.refs = 1;
+    KOBJ[h] = o;
+    return h;
+}
+
+fn handle_kind(h: unsigned long): int {
+    if (KOBJ.has(h)) return KOBJ[h].kind;
+    return 0;
+}
+
+fn close_handle(h: unsigned long): bool {
+    if (!KOBJ.has(h)) return false;
+    let o = KOBJ[h];
+    if (o.kind == KO_FILE) fs_close(o.target);
+    else if (o.kind == KO_FIND) fs_find_close(o.target);
+    if (len(o.name) > 0 && NAMED_OBJ.has(o.name) && NAMED_OBJ[o.name] == h) NAMED_OBJ.remove(o.name);
+    KOBJ.remove(h);
+    return true;
+}
+
+// ------------------------------------------------------------ threads
+
+struct GThread {
+    tid: unsigned long;
+    handle: unsigned long;
+    state: int;
+    regs: []unsigned long;
+    rip: unsigned long;
+    fl: unsigned int;
+    fs: unsigned long;
+    gs: unsigned long;
+    vec: string;
+    fpr: []float;
+    ftag: []int;
+    ftop: int;
+    fcw: int;
+    fsw: int;
+    mxcsr: unsigned int;
+    teb: unsigned long;
+    stack_top: unsigned long;
+    exit_code: unsigned long;
+    last_error: unsigned long;
+    wait_started: bool;
+    wait_deadline: float;
+    nested: int;
+    suspended: int;
+}
+
+let THREADS: []GThread;
+let CUR_THREAD: int = 0;
+let SWITCH_REQ: bool = false;
+let NEXT_TID: unsigned long = 0x1004;
+let const TH_RUN: int = 0;
+let const TH_BLOCKED: int = 1;
+let const TH_DONE: int = 2;
+
+fn now_ms(): float {
+    return time.now_ms();
+}
+
+fn ctx_save(t: int) {
+    let th = &THREADS[t];
+    for (i, 16) th.regs[i] = R[i];
+    th.rip = RIP;
+    th.fl = FL;
+    th.fs = FS_BASE;
+    th.gs = GS_BASE;
+    th.vec = nx_str_from(&V[0], 320);
+    for (i, 8) {
+        th.fpr[i] = FPU_R[i];
+        th.ftag[i] = FPU_TAG[i];
+    }
+    th.ftop = FPU_TOP;
+    th.fcw = FPU_CW;
+    th.fsw = FPU_SW;
+    th.mxcsr = MXCSR;
+}
+
+fn ctx_load(t: int) {
+    let th = &THREADS[t];
+    for (i, 16) R[i] = th.regs[i];
+    RIP = th.rip;
+    FL = th.fl;
+    FS_BASE = th.fs;
+    GS_BASE = th.gs;
+    nx_copy_from(&V[0], th.vec, 320);
+    for (i, 8) {
+        FPU_R[i] = th.fpr[i];
+        FPU_TAG[i] = th.ftag[i];
+    }
+    FPU_TOP = th.ftop;
+    FPU_CW = th.fcw;
+    FPU_SW = th.fsw;
+    MXCSR = th.mxcsr;
+}
+
+fn new_thread_record(): GThread {
+    let t: GThread;
+    for (i, 16) t.regs.push(0);
+    for (i, 8) {
+        t.fpr.push(0.0);
+        t.ftag.push(1);
+    }
+    t.fl = 0x202;
+    t.fcw = 0x37f;
+    t.mxcsr = 0x1f80;
+    t.state = TH_RUN;
+    return t;
+}
+
+fn sched_init_main(teb: unsigned long, stack_top: unsigned long, stack_size: unsigned long) {
+    THREADS.clear();
+    let t = new_thread_record();
+    t.tid = 0x1004;
+    t.handle = new_handle(KO_THREAD);
+    t.teb = teb;
+    t.stack_top = stack_top;
+    THREADS.push(t);
+    KOBJ[t.handle].target = 0;
+    CUR_THREAD = 0;
+    NEXT_TID = 0x1008;
+    ctx_save(0);
+}
+
+fn thread_index_by_handle(h: unsigned long): int {
+    if (KOBJ.has(h) && KOBJ[h].kind == KO_THREAD) return KOBJ[h].target;
+    return -1;
+}
+
+fn thread_index_by_tid(tid: unsigned long): int {
+    for (i, t in THREADS) {
+        if (t.tid == tid) return i;
+    }
+    return -1;
+}
+
+// Create a guest thread that starts at `start(param)`. Returns the thread index.
+fn spawn_thread(start: unsigned long, param: unsigned long, stack_size0: unsigned long, suspended: bool): int {
+    let stack_size = stack_size0 < 0x40000 ? (unsigned long)0x100000 : align_up(stack_size0, 0x10000);
+    if (stack_size > 0x800000) stack_size = 0x800000;
+    let base = heap_alloc_aligned(stack_size, 0x10000);
+    if (base == 0) return -1;
+    let top = base + stack_size;
+    let t = new_thread_record();
+    t.tid = NEXT_TID;
+    NEXT_TID += 4;
+    t.teb = make_teb(top, stack_size, t.tid);
+    t.stack_top = top;
+    t.fs = t.teb;
+    t.gs = t.teb;
+    t.suspended = suspended ? 1 : 0;
+    // stack: return into the thread-exit marker
+    let sp = top - 0x100;
+    if (PE64) {
+        sp = sp & ~(unsigned long)15;
+        sp -= 8;
+        wr64(sp, THREAD_EXIT_STUB);
+        t.regs[1] = param;
+    } else {
+        sp -= 4;
+        wr32(sp, param);
+        sp -= 4;
+        wr32(sp, THREAD_EXIT_STUB);
+    }
+    t.regs[4] = sp;
+    t.rip = start;
+    t.handle = new_handle(KO_THREAD);
+    THREADS.push(t);
+    let idx = len(THREADS) - 1;
+    KOBJ[t.handle].target = idx;
+    return idx;
+}
+
+fn thread_finish(t: int, code: unsigned long) {
+    THREADS[t].state = TH_DONE;
+    THREADS[t].exit_code = code;
+    let h = THREADS[t].handle;
+    if (KOBJ.has(h)) KOBJ[h].signaled = true;
+    // release mutexes it held
+    for (k, o in KOBJ) {
+        if (o.kind == KO_MUTEX && o.owner == t) {
+            KOBJ[k].owner = -1;
+            KOBJ[k].recursion = 0;
+            KOBJ[k].signaled = true;
+        }
+    }
+}
+
+fn switch_to(t: int) {
+    if (t == CUR_THREAD) return;
+    ctx_save(CUR_THREAD);
+    CUR_THREAD = t;
+    ctx_load(t);
+}
+
+fn runnable(i: int): bool {
+    let t = THREADS[i];
+    return t.state != TH_DONE && t.suspended == 0 && t.nested == 0;
+}
+
+// ------------------------------------------------------------ dispatch
+
+let STUB_EXIT_SEEN: bool = false;
+let POST_API: int = 0;
+let THREAD_EXIT_STUB: unsigned long = 0;
+
+// Returns after one API call has been handled (or blocked).
+fn dispatch_stub() {
+    let a = RIP;
+    if (a == THREAD_EXIT_STUB) {
+        thread_finish(CUR_THREAD, R[0] & 0xffffffff);
+        SWITCH_REQ = true;
+        return;
+    }
+    if (!STUBS.has(a)) {
+        CPU_STOP = STOP_BADOP;
+        CPU_MSG = "jump into the import stub area at 0x" + hex(a) + " (return address 0x" + hex(rdptr(R[4])) + ")";
+        return;
+    }
+    let st = STUBS[a];
+    API_ACTION = ACT_RET;
+    API_SET_HI = false;
+    let v: unsigned long = 0;
+    let nargs = 0;
+    if (st.api >= 0) {
+        if (API_TRACE) con_log("[api] " + st.dll + "!" + st.name);
+        API_FN = st.name;
+        API_P = API_LIST[st.api].p;
+        v = API_LIST[st.api].f();
+        nargs = API_LIST[st.api].nargs;
+    } else {
+        let k = lower(st.dll) + "!" + st.name;
+        if (!API_WARNED.has(k)) {
+            API_WARNED[k] = true;
+            con_log("[stub] " + st.dll + "!" + st.name + " is not implemented");
+        }
+        v = stub_success(st.name);
+    }
+    if (API_ACTION == ACT_BLOCK) {
+        THREADS[CUR_THREAD].wait_started = true;
+        SWITCH_REQ = true;
+        return;
+    }
+    THREADS[CUR_THREAD].wait_started = false;
+    if (API_ACTION == ACT_JUMP || API_ACTION == ACT_STOP) return;
+    if (PE64) {
+        R[0] = v;
+    } else {
+        R[0] = v & 0xffffffff;
+        if (API_SET_HI) R[2] = API_HI & 0xffffffff;
+    }
+    RIP = pop_ptr();
+    if (!PE64 && nargs > 0) R[4] = (R[4] + (unsigned long)(nargs * 4)) & 0xffffffff;
+}
+
+fn api_block(): unsigned long {
+    API_ACTION = ACT_BLOCK;
+    return 0;
+}
+
+// first call of a blocking API on this thread? (false on retries)
+fn api_first_try(): bool {
+    return !THREADS[CUR_THREAD].wait_started;
+}
+
+// remaining wait time; sets the deadline on the first try
+fn api_wait_expired(timeout_ms: unsigned long): bool {
+    if (timeout_ms == 0xffffffff) return false;
+    if (api_first_try()) {
+        THREADS[CUR_THREAD].wait_deadline = now_ms() + (float)timeout_ms;
+        return timeout_ms == 0;
+    }
+    return now_ms() >= THREADS[CUR_THREAD].wait_deadline;
+}
+
+// Execute up to `budget` instructions on the current thread.
+fn run_slice(budget: long) {
+    let end = STEPS + budget;
+    while (STEPS < end && CPU_STOP == STOP_NONE && !SWITCH_REQ) {
+        if (RIP >= STUB_BASE && RIP < STUB_END) {
+            if (RIP == RET_MARK) return;
+            dispatch_stub();
+            STEPS += 1;
+        } else if (jit_exec(end) != 0) {
+        } else {
+            cpu_step_guarded();
+        }
+    }
+}
+
+// ------------------------------------------------------------ scheduler
+
+let SLICE: long = 200000;
+let FRAME_EVERY_MS: float = 16.0;
+let LAST_FRAME: float = 0.0;
+let EXITING: bool = false;
+let EXIT_CODE: unsigned long = 0;
+
+fn all_threads_done(): bool {
+    for (t in THREADS) {
+        if (t.state != TH_DONE) return false;
+    }
+    return true;
+}
+
+fn next_runnable(after: int): int {
+    let n = len(THREADS);
+    for (k, n) {
+        let i = (after + 1 + k) % n;
+        if (runnable(i)) return i;
+    }
+    return -1;
+}
+
+fn maybe_host_frame() {
+    let t = now_ms();
+    if (t - LAST_FRAME >= FRAME_EVERY_MS) {
+        LAST_FRAME = t;
+        host_frame();
+    }
+}
+
+// Run the scheduler for one round over all threads. Returns false when the
+// process is over (exit, fault, stop request).
+fn sched_round(): bool {
+    let progressed = false;
+    let n = len(THREADS);
+    let start = CUR_THREAD;
+    for (k, n) {
+        let i = (start + k) % n;
+        if (!runnable(i)) continue;
+        switch_to(i);
+        SWITCH_REQ = false;
+        let before = STEPS;
+        run_slice(SLICE);
+        if (CPU_STOP != STOP_NONE) return false;
+        if (THREADS[CUR_THREAD].state == TH_DONE && CUR_THREAD == 0) {
+            // main thread returned from entry: process exits
+            EXIT_CODE = THREADS[0].exit_code;
+            return false;
+        }
+        if (!THREADS[CUR_THREAD].wait_started || STEPS - before > 1) progressed = true;
+        if (HOST_STOP) return false;
+        maybe_host_frame();
+    }
+    if (!progressed) {
+        host_idle(next_wake_ms());
+    }
+    return !HOST_STOP;
+}
+
+fn next_wake_ms(): int {
+    let best = 16.0;
+    let t = now_ms();
+    for (th in THREADS) {
+        if (th.state == TH_DONE || !th.wait_started) continue;
+        let d = th.wait_deadline - t;
+        if (d < best) best = d;
+    }
+    if (best < 1.0) return 1;
+    return (int)best;
+}
+
+// ------------------------------------------------------------ calling guest code
+
+let NEST_DEPTH: int = 0;
+
+// Call guest function `fn` with integer args; returns RAX/EAX.
+// stdcall: callee pops args (32-bit). Volatile registers are clobbered.
+fn call_guest(fn_addr: unsigned long, args: []unsigned long): unsigned long {
+    if (fn_addr == 0) return 0;
+    let saved_sp = R[4];
+    let saved_rip = RIP;
+    let saved_action = API_ACTION;
+    let saved_hi = API_SET_HI;
+    let saved_hival = API_HI;
+    let me = CUR_THREAD;
+    THREADS[me].nested += 1;
+    NEST_DEPTH += 1;
+    let n = len(args);
+    if (PE64) {
+        let sp = (R[4] - 0x80) & ~(unsigned long)15;
+        let stack_args = n > 4 ? n - 4 : 0;
+        if ((stack_args & 1) != 0) sp -= 8;
+        let i = n - 1;
+        while (i >= 4) {
+            sp -= 8;
+            wr64(sp, args[i]);
+            i -= 1;
+        }
+        sp -= 0x20;
+        sp -= 8;
+        wr64(sp, RET_MARK);
+        R[4] = sp;
+        if (n > 0) R[1] = args[0];
+        if (n > 1) R[2] = args[1];
+        if (n > 2) R[8] = args[2];
+        if (n > 3) R[9] = args[3];
+        let nreg = n < 4 ? n : 4;
+        for (k, nreg) vsq(xreg(k), args[k]);
+    } else {
+        let sp = (R[4] - 0x40) & 0xfffffff0;
+        let i = n - 1;
+        while (i >= 0) {
+            sp -= 4;
+            wr32(sp, args[i]);
+            i -= 1;
+        }
+        sp -= 4;
+        wr32(sp, RET_MARK);
+        R[4] = sp;
+    }
+    RIP = fn_addr;
+    while (CPU_STOP == STOP_NONE && !HOST_STOP) {
+        if (RIP == RET_MARK) break;
+        if (RIP >= STUB_BASE && RIP < STUB_END) {
+            dispatch_stub();
+            STEPS += 1;
+            if (SWITCH_REQ) {
+                SWITCH_REQ = false;
+                if (THREADS[me].state == TH_DONE) break;
+                // blocked inside a callback: let other threads run, then retry
+                nested_yield(me);
+            }
+        } else {
+            cpu_step_guarded();
+        }
+        if ((STEPS & 0xffff) == 0) maybe_host_frame();
+    }
+    let rv = R[0];
+    R[4] = saved_sp;
+    RIP = saved_rip;
+    API_ACTION = saved_action;
+    API_SET_HI = saved_hi;
+    API_HI = saved_hival;
+    THREADS[me].nested -= 1;
+    NEST_DEPTH -= 1;
+    return rv;
+}
+
+fn call_guest0(f: unsigned long): unsigned long {
+    let a: []unsigned long;
+    return call_guest(f, a);
+}
+
+fn call_guest1(f: unsigned long, a0: unsigned long): unsigned long {
+    let a: []unsigned long = [a0];
+    return call_guest(f, a);
+}
+
+fn call_guest2(f: unsigned long, a0: unsigned long, a1: unsigned long): unsigned long {
+    let a: []unsigned long = [a0, a1];
+    return call_guest(f, a);
+}
+
+fn call_guest3(f: unsigned long, a0: unsigned long, a1: unsigned long, a2: unsigned long): unsigned long {
+    let a: []unsigned long = [a0, a1, a2];
+    return call_guest(f, a);
+}
+
+fn call_guest4(f: unsigned long, a0: unsigned long, a1: unsigned long, a2: unsigned long, a3: unsigned long): unsigned long {
+    let a: []unsigned long = [a0, a1, a2, a3];
+    return call_guest(f, a);
+}
+
+fn nested_yield(me: int) {
+    let others = false;
+    let n = len(THREADS);
+    for (k, n) {
+        if (k == me || !runnable(k)) continue;
+        others = true;
+        ctx_save(me);
+        CUR_THREAD = k;
+        ctx_load(k);
+        SWITCH_REQ = false;
+        run_slice(SLICE / 4);
+        ctx_save(k);
+        CUR_THREAD = me;
+        ctx_load(me);
+        SWITCH_REQ = false;
+        if (CPU_STOP != STOP_NONE) return;
+    }
+    if (!others) host_idle(next_wake_ms());
+    else maybe_host_frame();
+}
+
+// ------------------------------------------------------------ exceptions
+
+let VEH_LIST: []unsigned long;
+let UNHANDLED_FILTER: unsigned long = 0;
+let IN_EXCEPTION: int = 0;
+
+// Build EXCEPTION_RECORD + CONTEXT on the guest stack area (heap) and run
+// vectored handlers, then the 32-bit SEH chain. Unhandled: stop the CPU.
+// one instruction; a memory fault becomes an access violation the guest's
+// handlers (VEH, SEH, the unhandled filter) can catch
+fn cpu_step_guarded() {
+    cpu_step();
+    if (CPU_STOP == STOP_FAULT && IN_EXCEPTION == 0) raise_exception(0xc0000005, 0, RIP, 0, 0);
+}
+
+fn cpu_raise(code: unsigned long, at: unsigned long) {
+    raise_exception(code, 0, at, 0, 0);
+}
+
+fn exception_name(code: unsigned long): string {
+    if (code == 0xc0000005) return "access violation";
+    if (code == 0xc0000094) return "integer divide by zero";
+    if (code == 0xc0000095) return "integer overflow";
+    if (code == 0xc000001d) return "illegal instruction";
+    if (code == 0x80000003) return "breakpoint";
+    if (code == 0xe06d7363) return "C++ exception";
+    if (code == 0xc0000409) return "stack buffer overrun";
+    return "exception 0x" + hex(code);
+}
+
+let CTX_SIZE32: unsigned long = 0x2cc;
+let CTX_SIZE64: unsigned long = 0x4d0;
+
+fn write_context(c: unsigned long, pc: unsigned long) {
+    if (PE64) {
+        mem_fill(c, 0, CTX_SIZE64);
+        wr32(c + 0x30, 0x10001f);
+        wr32(c + 0x44, (unsigned long)get_eflags());
+        let regs: []int = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        for (i in regs) wr64(c + 0x78 + (unsigned long)(i * 8), R[i]);
+        wr64(c + 0xf8, pc);
+        wr32(c + 0x34, (unsigned long)MXCSR);
+        for (i, 16) vmem_store(c + 0x1a0 + (unsigned long)(i * 16), xreg(i), 16);
+    } else {
+        mem_fill(c, 0, CTX_SIZE32);
+        wr32(c, 0x1003f);
+        wr32(c + 0x9c, R[7]);
+        wr32(c + 0xa0, R[6]);
+        wr32(c + 0xa4, R[3]);
+        wr32(c + 0xa8, R[2]);
+        wr32(c + 0xac, R[1]);
+        wr32(c + 0xb0, R[0]);
+        wr32(c + 0xb4, R[5]);
+        wr32(c + 0xb8, pc);
+        wr32(c + 0xbc, 0x23);
+        wr32(c + 0xc0, get_eflags());
+        wr32(c + 0xc4, R[4]);
+        wr32(c + 0xc8, 0x2b);
+        wr32(c + 0x8c, 0x2b);
+        wr32(c + 0x90, 0x53);
+        wr32(c + 0x94, 0x2b);
+        wr32(c + 0x98, 0x2b);
+    }
+}
+
+fn read_context(c: unsigned long) {
+    if (PE64) {
+        for (i, 16) R[i] = rd64(c + 0x78 + (unsigned long)(i * 8));
+        RIP = rd64(c + 0xf8);
+        set_eflags((unsigned long)rd32(c + 0x44), 4);
+        for (i, 16) vmem_load(c + 0x1a0 + (unsigned long)(i * 16), xreg(i), 16);
+    } else {
+        R[7] = (unsigned long)rd32(c + 0x9c);
+        R[6] = (unsigned long)rd32(c + 0xa0);
+        R[3] = (unsigned long)rd32(c + 0xa4);
+        R[2] = (unsigned long)rd32(c + 0xa8);
+        R[1] = (unsigned long)rd32(c + 0xac);
+        R[0] = (unsigned long)rd32(c + 0xb0);
+        R[5] = (unsigned long)rd32(c + 0xb4);
+        RIP = (unsigned long)rd32(c + 0xb8);
+        set_eflags((unsigned long)rd32(c + 0xc0), 4);
+        R[4] = (unsigned long)rd32(c + 0xc4);
+    }
+}
+
+// flags: EXCEPTION_NONCONTINUABLE = 1. Returns true if a handler resumed execution
+// (CPU state already loaded from the CONTEXT).
+fn raise_exception(code: unsigned long, flags: unsigned long, at: unsigned long, nparams: unsigned long, params: unsigned long): bool {
+    if (IN_EXCEPTION > 4) {
+        CPU_STOP = STOP_FAULT;
+        CPU_MSG = "nested " + exception_name(code) + " at 0x" + hex(at);
+        return false;
+    }
+    let fault_info = CPU_STOP == STOP_FAULT ? FAULT_ADDR : (unsigned long)0;
+    let fault_w = FAULT_WRITE;
+    let was_fault = CPU_STOP == STOP_FAULT;
+    let msg = CPU_MSG;
+    CPU_STOP = STOP_NONE;
+    IN_EXCEPTION += 1;
+    let rec = heap_alloc(0x100, true);
+    let ctx = heap_alloc(PE64 ? CTX_SIZE64 : CTX_SIZE32, true);
+    let ptrs = heap_alloc(0x20, true);
+    let ps = ptr_size();
+    wr32(rec, code);
+    wr32(rec + 4, flags);
+    if (PE64) {
+        wr64(rec + 0x10, at);
+    } else {
+        wr32(rec + 0xc, at);
+    }
+    let np = nparams > 15 ? (unsigned long)15 : nparams;
+    let poff = PE64 ? (unsigned long)0x20 : (unsigned long)0x14;
+    if (was_fault && code == 0xc0000005) {
+        np = 2;
+        if (PE64) {
+            wr64(rec + poff, fault_w ? 1 : 0);
+            wr64(rec + poff + 8, fault_info);
+        } else {
+            wr32(rec + poff, fault_w ? 1 : 0);
+            wr32(rec + poff + 4, fault_info);
+        }
+    } else {
+        for (i, (int)np) {
+            let v = rdptr(params + (unsigned long)i * ps);
+            if (PE64) wr64(rec + poff + (unsigned long)(i * 8), v); else wr32(rec + poff + (unsigned long)(i * 4), v);
+        }
+    }
+    wr32(rec + (PE64 ? 0x18 : 0x10), np);
+    write_context(ctx, at);
+    wrptr(ptrs, rec);
+    wrptr(ptrs + ps, ctx);
+    let resumed = false;
+    // vectored handlers
+    for (h in VEH_LIST) {
+        let r = call_guest1(h, ptrs);
+        if ((r & 0xffffffff) == 0xffffffff) {
+            resumed = true;
+            break;
+        }
+        if (CPU_STOP != STOP_NONE) break;
+    }
+    if (!resumed && !PE64 && CPU_STOP == STOP_NONE) resumed = seh32_dispatch(rec, ctx);
+    if (!resumed && PE64 && CPU_STOP == STOP_NONE) resumed = seh64_dispatch(rec, ctx, at);
+    if (!resumed && UNHANDLED_FILTER != 0 && CPU_STOP == STOP_NONE) {
+        let r = call_guest1(UNHANDLED_FILTER, ptrs);
+        if ((r & 0xffffffff) == 0xffffffff) resumed = true;
+    }
+    IN_EXCEPTION -= 1;
+    if (resumed && CPU_STOP == STOP_NONE) {
+        read_context(ctx);
+        return true;
+    }
+    if (CPU_STOP == STOP_NONE) {
+        CPU_STOP = STOP_FAULT;
+        if (was_fault) CPU_MSG = "unhandled " + exception_name(code) + ": " + msg + " ret=" + hex(rd32(R[4]));
+        else CPU_MSG = "unhandled " + exception_name(code) + " at 0x" + hex(at);
+    }
+    return false;
+}
+
+let SEH_UNWIND_TARGET: unsigned long = 0;
+
+// 32-bit frame-based SEH: walk fs:[0]
+fn seh32_dispatch(rec: unsigned long, ctx: unsigned long): bool {
+    let frame = (unsigned long)rd32(FS_BASE);
+    let guard = 0;
+    while (frame != 0xffffffff && frame != 0 && guard < 256) {
+        let handler = (unsigned long)rd32(frame + 4);
+        let disp = heap_alloc(16, true);
+        let a: []unsigned long = [rec, frame, ctx, disp];
+        let r = call_guest(handler, a) & 0xffffffff;
+        if (CPU_STOP != STOP_NONE) return false;
+        if (r == 0) return true;
+        frame = (unsigned long)rd32(frame);
+        guard += 1;
+    }
+    return false;
+}
+
+// 64-bit table-based SEH is not implemented yet: only vectored handlers run.
+fn seh64_dispatch(rec: unsigned long, ctx: unsigned long, at: unsigned long): bool {
+    return false;
+}

@@ -4,8 +4,7 @@ import { createWin32Stubs } from "./win32-stubs.js";
 import { createBassStubs } from "./gpu/bass-stubs.js";
 import { DisplaySurface, isGuiPackage } from "./display.js";
 import { detectUnsupportedGraphics } from "./graphics-detect.js";
-import { GuestFS, seedDungeonSaveData } from "./guest-fs.js";
-import { decodeGifRgbaSync } from "./png-tga.js";
+import { GuestFS } from "./guest-fs.js";
 
 function readU16(mem, addr) {
   return mem[addr] | (mem[addr + 1] << 8);
@@ -37,25 +36,6 @@ function basename(p) {
 
 function normalizeDllName(name) {
   return basename(name).toLowerCase();
-}
-
-function isLoadAssetPath(path) {
-  const p = String(path).replace(/\\/g, "/").toLowerCase();
-  if (/\.(sig|dll|exe|pak)$/i.test(p)) return false;
-  return (
-    /\.(gif|wav|png|jpg|jpeg|ogg|compiled|txt|xml|csv)$/i.test(p) ||
-    /(^|\/)(images|reanim|particles|sounds|compiled|properties)\//i.test(p)
-  );
-}
-
-function countFsLoadAssets(fs) {
-  if (!fs?.files) return 0;
-  let n = 0;
-  for (const k of fs.files.keys()) {
-    if (k.endsWith("/.")) continue;
-    if (/\.(gif|wav|png|jpg|jpeg|compiled)$/i.test(k)) n++;
-  }
-  return n;
 }
 
 export class NXWRunner {
@@ -96,29 +76,6 @@ export class NXWRunner {
     }
 
     this.fs = new GuestFS(this.assets);
-    // Seed default SaveData when package ships without installer-generated files.
-    if (!this.fs.exists("SaveData/GameData.config")) seedDungeonSaveData(this.fs);
-    // PopCap: expand main.pak so ResourceManager can open loose paths when
-    // in-guest PakInterface catalog parsing fails under the interpreter.
-    if (this.fs.exists("main.pak") && !this.fs.exists("properties/resources.xml")) {
-      const n = this.fs.extractPopCapPak("main.pak");
-      if (n) this._pakExtracted = n;
-    }
-    // Bake SetDefaults idprefix into resource ids (XML idprefix attr is skipped
-    // by the in-guest parser under this CPU — otherwise IMAGE_BLANK ≠ IMAGES/BLANK).
-    if (this.fs.exists("properties/resources.xml")) {
-      this.fs.expandPopCapResourceIds("properties/resources.xml");
-    }
-    // Host PNG→GIF (async — awaited in runAsync). Browser uses createImageBitmap;
-    // Node uses zlib. In-guest libpng inflate is still broken.
-    if (this._pakExtracted) {
-      this._pngGifReady = this.fs.synthesizePngTgaFallbacks().then(async (n) => {
-        this._pngTgaFallbacks = n;
-        // Host-converted BASS music (MO3 → OGG) for Web Audio playback.
-        await this.fs.seedHostMusicFallbacks?.();
-        return n;
-      });
-    }
 
     let totalImage = 0;
     for (const m of this.modules) totalImage += alignUp(m.nxw.sizeOfImage, 0x10000);
@@ -131,13 +88,11 @@ export class NXWRunner {
     this.memory = new Uint8Array(this.memorySize);
 
     const jit = options.jit !== false;
-    // pe32 PopCap: defer JIT until DirectSound (jitReady). After that, main and
-    // workers both JIT — workers-only made the pre-loader phase crawl.
     this.cpu = this.pe64
       ? new X64CPU(this.memory, this.guestBase, { jit })
       : new X86CPU(this.memory, this.memorySize, {
           jit,
-          jitReady: options.jitReady === true,
+          jitReady: options.jitReady !== false,
           jitWorkersOnly: options.jitWorkersOnly === true,
         });
     this.cpu.onMemorySwap = (view) => {
@@ -319,24 +274,12 @@ export class NXWRunner {
 
     this.refreshExecRanges();
     this.patchMsvcLocaleNames();
-    this.patchPopCapSignatureCheck();
-    this.patchPopCapEmptyListLoops();
-    this.patchPopCapSoundLoadForceOk();
-    this.patchPopCapSkipZombatarDelayLoad();
-    if (this._pakExtracted) {
-      this.writeConsole(`[fs] extracted ${this._pakExtracted} files from main.pak\n`);
-    }
-    if (this._pngTgaFallbacks) {
-      this.writeConsole(`[fs] synthesized ${this._pngTgaFallbacks} image/sound fallbacks (GIF/WAV)\n`);
-    } else if (this._pakExtracted && this._pngGifReady) {
-      this.writeConsole(`[fs] PNG→GIF still pending or produced 0 files\n`);
-    }
 
     for (const mod of this.modules) {
       this.patchImports(mod);
     }
 
-    // PopCap audio: real bass.dll dies on OGG/DSound under emulation — host stubs.
+    // bass.dll: real code can't drive audio under emulation — host stubs via Web Audio.
     this.installBassHostStubs();
 
     this.cpu.setImportHandler({
@@ -364,7 +307,7 @@ export class NXWRunner {
   /**
    * Replace bass.dll exports with host handlers.
    * Register the real export VAs in importMap so both GetProcAddress and direct
-   * calls into the EAT hit the stub (PvZ resolves BASS by name then CALL eax).
+   * calls into the EAT hit the stub (apps often GetProcAddress BASS then CALL eax).
    */
   installBassHostStubs() {
     if (this.pe64) return;
@@ -392,7 +335,7 @@ export class NXWRunner {
       install(name, handler, exportVa);
       if (exp.ordinal != null) mod.exportsByOrd.set(exp.ordinal, exportVa);
     }
-    // Aliases not in this bass.dll EAT but still GetProcAddress'd by PopCap.
+    // Aliases missing from some bass.dll EATs but still GetProcAddress'd.
     for (const name of ["BASS_SetGlobalVolumes", "BASS_GetGlobalVolumes"]) {
       if (mod.exports.has(name)) continue;
       const handler = bass.handlers[name] || (() => ({ value: 1, stdcall: 3 }));
@@ -422,191 +365,6 @@ export class NXWRunner {
       mem[i] = 0x43; // 'C'
       mem[i + 1] = 0;
     }
-  }
-
-  /** PopCap SexyApp RSA property signatures don't verify under emulation — force OK. */
-  patchPopCapSignatureCheck() {
-    const mem = this.memory;
-    const needle = "Signature check failed";
-    for (const mod of this.modules) {
-      const start = mod.host;
-      const end = Math.min(mem.length, start + (mod.nxw.sizeOfImage >>> 0));
-      let strHost = -1;
-      for (let i = start; i < end - needle.length; i++) {
-        let ok = true;
-        for (let j = 0; j < needle.length; j++) {
-          if (mem[i + j] !== needle.charCodeAt(j)) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) {
-          strHost = i;
-          break;
-        }
-      }
-      if (strHost < 0) continue;
-      const guestStr = (mod.base + (strHost - mod.host)) >>> 0;
-      for (let a = start; a < end - 8; a++) {
-        if (mem[a] !== 0x68) continue;
-        const imm = (mem[a + 1] | (mem[a + 2] << 8) | (mem[a + 3] << 16) | (mem[a + 4] << 24)) >>> 0;
-        if (imm !== guestStr) continue;
-        // movzx ecx,al / test ecx,ecx / jnz skip_error / push str
-        // Force the success path: jnz → jmp (same rel32 target; jmp is 1 byte shorter).
-        if (mem[a - 8] === 0x85 && mem[a - 7] === 0xc9 && mem[a - 6] === 0x0f && mem[a - 5] === 0x85) {
-          const rel =
-            (mem[a - 4] | (mem[a - 3] << 8) | (mem[a - 2] << 16) | (mem[a - 1] << 24)) | 0;
-          mem[a - 6] = 0xe9; // jmp rel32
-          const newRel = (rel + 1) | 0; // account for 5-byte jmp vs 6-byte jnz
-          mem[a - 5] = newRel & 0xff;
-          mem[a - 4] = (newRel >>> 8) & 0xff;
-          mem[a - 3] = (newRel >>> 16) & 0xff;
-          mem[a - 2] = (newRel >>> 24) & 0xff;
-          mem[a - 1] = 0x90; // nop
-          return;
-        }
-      }
-    }
-  }
-
-  /**
-   * SexyApp iterates std::list nodes during DD init. Under emulation those lists
-   * are often still empty; the "not equal" path then hits checked-iterator aborts
-   * forever and never reaches DirectDrawCreateEx. Force the empty-list skip (jz→jmp)
-   * only for call sites of the known node-value helper (unique prolog).
-   *
-   * MUST be restored before LoadingThreadProc — the same pattern is used when
-   * defining font CharList/WidthList; leaving jz→jmp makes Define CharList a no-op
-   * and fatal "Unable to Dereference CharList".
-   */
-  patchPopCapEmptyListLoops() {
-    if (this.pe64) return;
-    const mem = this.memory;
-    this._emptyListPatchSites = [];
-    // 5c5430-style helper: 55 8B EC 51 89 4D FC 8B 4D FC E8
-    const prolog = [0x55, 0x8b, 0xec, 0x51, 0x89, 0x4d, 0xfc, 0x8b, 0x4d, 0xfc, 0xe8];
-    let patched = 0;
-    for (const mod of this.modules) {
-      const start = mod.host;
-      const end = Math.min(mem.length, start + (mod.nxw.sizeOfImage >>> 0));
-      const helpers = [];
-      for (let i = start; i < end - prolog.length; i++) {
-        let ok = true;
-        for (let j = 0; j < prolog.length; j++) {
-          if (mem[i + j] !== prolog[j]) {
-            ok = false;
-            break;
-          }
-        }
-        if (!ok) continue;
-        // Next bytes after first call: 0F B6 C0 85 C0 75 05 E8 … (bool then assert)
-        if (mem[i + 15] === 0x0f && mem[i + 16] === 0xb6 && mem[i + 17] === 0xc0) {
-          helpers.push((mod.base + (i - mod.host)) >>> 0);
-        }
-      }
-      if (!helpers.length) continue;
-      const helperSet = new Set(helpers);
-      for (let i = start; i < end - 12; i++) {
-        if (mem[i] !== 0xe8) continue;
-        const rel = (mem[i + 1] | (mem[i + 2] << 8) | (mem[i + 3] << 16) | (mem[i + 4] << 24)) | 0;
-        const tgt = (mod.base + (i - mod.host) + 5 + rel) >>> 0;
-        if (!helperSet.has(tgt)) continue;
-        // Look back ≤12 bytes for: test r32,r32 / jz rel8 / lea ecx,[ebp-?]
-        for (let b = 5; b <= 12; b++) {
-          const jz = i - b;
-          if (jz < start) break;
-          if (mem[jz] === 0x74 && mem[jz - 2] === 0x85 && mem[jz + 2] === 0x8d && mem[jz + 3] === 0x4d) {
-            this._emptyListPatchSites.push(jz);
-            mem[jz] = 0xeb;
-            patched++;
-            break;
-          }
-        }
-      }
-    }
-    if (patched) {
-      this.writeConsole(`[patch] PopCap empty-list skips: ${patched}\n`);
-    }
-  }
-
-  /**
-   * SFX load (vtable +0x0c) crashes with GS cookie failure under emulation after
-   * opening WAV/OGG. Skip the virtual call and force AL=1 so LoadingThreadProc
-   * can continue (BASS stubs still handle music streams).
-   */
-  patchPopCapSoundLoadForceOk() {
-    if (this.pe64) return;
-    const mem = this.memory;
-    // mov eax,[edx+0xc] / call eax / movzx ecx,al / test ecx,ecx / jnz
-    const pat = [0x8b, 0x42, 0x0c, 0xff, 0xd0, 0x0f, 0xb6, 0xc8, 0x85, 0xc9, 0x75];
-    let n = 0;
-    for (let i = 0x400000; i < Math.min(mem.length, 0x780000) - 12; i++) {
-      let ok = true;
-      for (let j = 0; j < pat.length; j++) {
-        if (mem[i + j] !== pat[j]) {
-          ok = false;
-          break;
-        }
-      }
-      if (!ok) continue;
-      const rel = mem[i + 11];
-      // mov al,1 / nops / jmp <same success target>
-      mem[i + 3] = 0xb0;
-      mem[i + 4] = 0x01;
-      mem[i + 5] = 0x90;
-      mem[i + 6] = 0x90;
-      mem[i + 7] = 0x90;
-      mem[i + 8] = 0x90;
-      mem[i + 9] = 0x90;
-      mem[i + 10] = 0xeb;
-      mem[i + 11] = rel;
-      n++;
-    }
-    if (n) this.writeConsole(`[patch] PopCap sound-load force-OK: ${n}\n`);
-  }
-
-  /**
-   * DelayLoad_Zombatar → ResourceManager::LoadGroup. ImageLib FATAL-fails on
-   * zombatar_widget_* under emulation and aborts GameSelector before Adventure
-   * exists. Zombatar UI is optional for gameplay — skip every LoadGroup site.
-   */
-  patchPopCapSkipZombatarDelayLoad() {
-    if (this.pe64) return;
-    const mem = this.memory;
-    // push "DelayLoad_Zombatar" (0x6ee8cc) then later call 0x5215c0.
-    const sites = [0x44d26a, 0x535b35, 0x5361e0];
-    let n = 0;
-    for (const callAt of sites) {
-      if (mem[callAt] !== 0xe8) continue;
-      const rel = mem[callAt + 1] | (mem[callAt + 2] << 8) | (mem[callAt + 3] << 16) | (mem[callAt + 4] << 24);
-      const target = (callAt + 5 + rel) >>> 0;
-      if (target !== 0x5215c0) continue;
-      // xor eax,eax / inc eax / nop nop  (success, no load)
-      mem[callAt] = 0x31;
-      mem[callAt + 1] = 0xc0;
-      mem[callAt + 2] = 0x40;
-      mem[callAt + 3] = 0x90;
-      mem[callAt + 4] = 0x90;
-      n++;
-    }
-    if (n) this.writeConsole(`[patch] skip DelayLoad_Zombatar LoadGroup x${n}\n`);
-  }
-
-  /** Re-enable real list iteration after DD/DSound init (fonts, resources). */
-  restorePopCapEmptyListLoops() {
-    if (this.pe64 || !this._emptyListPatchSites?.length) return;
-    const mem = this.cpu?.mem || this.memory;
-    let n = 0;
-    for (const jz of this._emptyListPatchSites) {
-      if (mem[jz] === 0xeb) {
-        mem[jz] = 0x74;
-        n++;
-      }
-    }
-    this._emptyListPatchSites = [];
-    // Patched bytes may be inside JIT blocks — drop them.
-    if (this.cpu?.jit?.cache) this.cpu.jit.cache.clear();
-    if (n) this.writeConsole(`[patch] restored ${n} empty-list sites (fonts/resources)\n`);
   }
 
   /**
@@ -1216,649 +974,6 @@ export class NXWRunner {
     return result;
   }
 
-  initLoadProgress() {
-    const total = countFsLoadAssets(this.fs);
-    this.loadProgress = {
-      done: 0,
-      total,
-      left: total,
-      opened: new Set(),
-      complete: false,
-    };
-    if (total > 0) {
-      this.writeConsole(`[fs] load progress tracking ${total} asset files\n`);
-    }
-  }
-
-  noteAssetOpen(path) {
-    const lp = this.loadProgress;
-    if (!lp || lp.complete) return;
-    if (!isLoadAssetPath(path)) return;
-    const key = String(path).replace(/\\/g, "/").toLowerCase();
-    if (lp.opened.has(key)) return;
-    lp.opened.add(key);
-    lp.done = lp.opened.size;
-    if (lp.done > lp.total) lp.total = lp.done;
-    lp.left = Math.max(0, lp.total - lp.done);
-    if (typeof this.onLoadProgress === "function") this.onLoadProgress(lp);
-  }
-
-  markLoadComplete() {
-    const lp = this.loadProgress;
-    if (!lp) return;
-    lp.complete = true;
-    lp.left = 0;
-    if (lp.done < lp.total) lp.done = lp.total;
-    if (typeof this.onLoadProgress === "function") this.onLoadProgress(lp);
-  }
-
-  /**
-   * When DD Unlock sees an empty surface, copy host-decoded package GIF pixels
-   * of the same size (ARGB 0xAARRGGBB) into the guest surface buffer.
-   * Fixes black presents when ImageLib→DD CommitBits writes nothing.
-   */
-  fillsSurfaceFromHostGif(surf) {
-    if (!surf?.pixels || !surf.width || !surf.height || !this.fs?.files || !this.cpu) return false;
-    if (!this._hostGifBySize) this._hostGifBySize = new Map();
-    const key = `${surf.width}x${surf.height}`;
-    // Full-color JPEG host stash only — never present quantized GIF re-decodes.
-    const preferTitle = !this._pvzLoadingCompletedCalled;
-    const preferBoard = !!this._pvzAdventureStarted;
-    const preferPaths = preferBoard
-      ? [
-          "images/background1@800x600.jpg",
-          "images/background1unsodded@800x600",
-          "images/background1.jpg",
-          "images/background1unsodded.jpg",
-          "images/background1.gif",
-        ]
-      : preferTitle
-        ? ["images/titlescreen.jpg", "images/titlescreen.gif"]
-        : [
-            "images/selector_morewaystoplay_background.gif",
-            "reanim/selectorscreen_bg.gif",
-            "images/titlescreen.jpg",
-            "images/titlescreen.gif",
-          ];
-    let img = null;
-    let imgPath = "";
-    const accept = (hit, p, minQ = 2) => {
-      if (!hit?.rgba || hit.width !== surf.width || hit.height !== surf.height) return false;
-      if ((hit.quality | 0) < minQ) return false;
-      img = hit;
-      imgPath = p || hit.path || key;
-      return true;
-    };
-    // Full-color only (JPEG / quality≥2). Quantized GIF re-decodes look posterized.
-    for (const p of preferPaths) {
-      if (accept(this.fs.getHostRgba?.(p) || this.fs.hostRgbaByPath?.get(p), p, 2)) break;
-    }
-    if (!img && preferBoard) {
-      accept(this.fs.getHostRgba?.("images/background1@800x600.jpg"), "images/background1@800x600.jpg", 2);
-    }
-    if (!img) {
-      const sized = this.fs.hostRgbaBySize?.get(key);
-      if (sized && (sized.quality | 0) >= 2) accept(sized, sized.path, 2);
-    }
-    // Last resort: titlescreen JPEG so we never show teal/magenta GIF garbage.
-    if (!img) {
-      accept(
-        this.fs.getHostRgba?.("images/titlescreen.jpg") ||
-          this.fs.getHostRgba?.("images/titlescreen.gif"),
-        "images/titlescreen.jpg",
-        2
-      );
-    }
-    if (!img?.rgba) return false;
-    if (!imgPath) imgPath = img.path || key;
-    const cpu = this.cpu;
-    const pitch = surf.pitch || surf.width * 4;
-    for (let y = 0; y < surf.height; y++) {
-      for (let x = 0; x < surf.width; x++) {
-        const si = (y * surf.width + x) * 4;
-        const di = surf.pixels + y * pitch + x * 4;
-        cpu.writeU8(di + 0, img.rgba[si + 2]);
-        cpu.writeU8(di + 1, img.rgba[si + 1]);
-        cpu.writeU8(di + 2, img.rgba[si + 0]);
-        cpu.writeU8(di + 3, img.rgba[si + 3] || 0xff);
-      }
-    }
-    // Composite selector wood-sign buttons from package art (ImageLib→DD is empty).
-    if (!preferTitle && !preferBoard && surf.width === 800 && surf.height === 600) {
-      const overlays = [
-        ["reanim/selectorscreen_startadventure_button1.gif", 438, 62],
-        ["reanim/selectorscreen_adventure_button.gif", 438, 62],
-        ["reanim/selectorscreen_survival_button.gif", 438, 178],
-        ["reanim/selectorscreen_challenges_button.gif", 438, 282],
-        ["reanim/selectorscreen_woodsign1.gif", 20, 380],
-      ];
-      const used = new Set();
-      for (const [path, ox, oy] of overlays) {
-        if (path.includes("adventure") && used.has("adventure")) continue;
-        try {
-          const data = this.fs.files.get(path);
-          if (!data) continue;
-          const ov = decodeGifRgbaSync(data);
-          if (!ov?.rgba) continue;
-          for (let y = 0; y < ov.height; y++) {
-            const dy = oy + y;
-            if (dy < 0 || dy >= surf.height) continue;
-            for (let x = 0; x < ov.width; x++) {
-              const dx = ox + x;
-              if (dx < 0 || dx >= surf.width) continue;
-              const si = (y * ov.width + x) * 4;
-              const a = ov.rgba[si + 3];
-              const r = ov.rgba[si];
-              const g = ov.rgba[si + 1];
-              const b = ov.rgba[si + 2];
-              // Re-encoded GIFs often lose transparency; treat near-black as key.
-              if (a < 16 || (r < 12 && g < 12 && b < 12)) continue;
-              const di = surf.pixels + dy * pitch + dx * 4;
-              cpu.writeU8(di + 0, ov.rgba[si + 2]);
-              cpu.writeU8(di + 1, ov.rgba[si + 1]);
-              cpu.writeU8(di + 2, ov.rgba[si + 0]);
-              cpu.writeU8(di + 3, a || 0xff);
-            }
-          }
-          if (path.includes("adventure") || path.includes("startadventure")) used.add("adventure");
-        } catch {
-          /* skip */
-        }
-      }
-    }
-    if (!this._hostGifFillLogged || this._hostGifFillPath !== imgPath) {
-      this._hostGifFillLogged = true;
-      this._hostGifFillPath = imgPath;
-      this.writeConsole?.(`[ddraw] filled empty surface from host image ${imgPath}\n`);
-    }
-    return true;
-  }
-
-  /**
-   * PVZ: after LoadingThreadProc finishes, main often spins in UpdateFrames
-   * (CS enter/leave) and never reaches Process → DrawDirtyStuff → Redraw.
-   * Drive the real SexyApp draw path from the host so frames hit the canvas.
-   */
-
-  /**
-   * GameSelector buttons spawn at x=800 and slide in via Update(). Host draw
-   * pump rarely advances that animation, so clicks miss. Snap buttons on-screen
-   * and size the selector to 800×600.
-   */
-  /** Guest pointer in mapped RAM (heap grows past the old 0x0c000000 ceiling). */
-  _pvzPtrOk(p) {
-    const lim = (this.cpu?.mem?.length || this.memorySize || 0) >>> 0;
-    return (p >>> 0) >= 0x10000 && (p >>> 0) + 4 <= lim;
-  }
-
-  finishPvzGameSelectorIntro(sel) {
-    const cpu = this.cpu;
-    if (!sel || !cpu || !this._pvzPtrOk(sel)) return;
-    // Widget mX/mY/mWidth/mHeight for this Sexy build live at +0x40..+0x4c.
-    cpu.writeU32(sel + 0x40, 0);
-    cpu.writeU32(sel + 0x44, 0);
-    cpu.writeU32(sel + 0x48, 800);
-    cpu.writeU32(sel + 0x4c, 600);
-    // Buttons spawn at x=800 for a slide-in that never finishes under the host
-    // draw pump. Force final on-screen positions (no Update — it resets X).
-    const finals = [
-      [0xa8, 438, 62],
-      [0xac, 438, 178],
-      [0xb0, 438, 282],
-      [0xb4, 438, 390],
-      [0xb8, 20, 380],
-      [0xbc, 20, 480],
-      [0xc0, 600, 480],
-      [0xc4, 700, 500],
-      [0xc8, 50, 50],
-      [0xcc, 150, 50],
-      [0xd0, 250, 50],
-      [0xd4, 350, 50],
-      [0xd8, 450, 50],
-      [0xdc, 550, 50],
-      [0xe0, 650, 50],
-    ];
-    let moved = 0;
-    for (const [off, x, y] of finals) {
-      const btn = cpu.readU32(sel + off) >>> 0;
-      if (!this._pvzPtrOk(btn)) continue;
-      cpu.writeU32(btn + 0x40, x);
-      cpu.writeU32(btn + 0x44, y);
-      if ((cpu.readU32(btn + 0x48) | 0) < 20) cpu.writeU32(btn + 0x48, 330);
-      if ((cpu.readU32(btn + 0x4c) | 0) < 20) cpu.writeU32(btn + 0x4c, 120);
-      // Intro leaves mMouseVisible=0 and polygon hits; enable rect hits.
-      cpu.writeU8(btn + 0x50, 1); // mVisible
-      cpu.writeU8(btn + 0x51, 1); // mMouseVisible
-      cpu.writeU8(btn + 0x13c, 0); // mUsePolygonShape
-      moved++;
-    }
-    const adv = cpu.readU32(sel + 0xa8) >>> 0;
-    const advX = this._pvzPtrOk(adv) ? cpu.readU32(adv + 0x40) | 0 : -1;
-    if (!this._pvzSelectorIntroLogged || advX !== 438) {
-      this._pvzSelectorIntroLogged = true;
-      this.writeConsole?.(`[pvz] GameSelector intro snap moved=${moved} advX=${advX}\n`);
-    }
-  }
-
-  /** LawnApp methods in this PE often keep `this` in esi as well as ecx. */
-  callPvzLawnApp(fn, args = [], maxSteps = 100_000_000) {
-    const cpu = this.cpu;
-    const app = cpu.readU32(0x731cdc) >>> 0;
-    if (!this._pvzPtrOk(app)) return null;
-    const saved = {
-      eax: cpu.eax,
-      ebx: cpu.ebx,
-      ecx: cpu.ecx,
-      edx: cpu.edx,
-      esi: cpu.esi,
-      edi: cpu.edi,
-      esp: cpu.esp,
-      ebp: cpu.ebp,
-      eip: cpu.eip,
-      eflags: cpu.eflags,
-    };
-    const sync = this.threadSync;
-    const prevIgnore = !!sync?._pvzIgnoreExitProcess;
-    try {
-      if (sync) sync._pvzIgnoreExitProcess = true;
-      cpu.ecx = app;
-      cpu.esi = app;
-      for (let i = args.length - 1; i >= 0; i--) cpu.push32(args[i] | 0);
-      return this.callEmulated(fn, maxSteps);
-    } finally {
-      if (sync) sync._pvzIgnoreExitProcess = prevIgnore;
-      Object.assign(cpu, saved);
-    }
-  }
-
-  /**
-   * Start Adventure: KillGameSelector + PreNewGame(ADVENTURE, no-save).
-   * Host Update rarely finishes the zombie-hand intro, so skip straight in.
-   */
-  startPvzAdventure() {
-    if (this.pe64 || this._pvzAdventureStarted) return false;
-    const cpu = this.cpu;
-    if (!cpu || cpu.halted) return false;
-    const app = cpu.readU32(0x731cdc) >>> 0;
-    if (!this._pvzPtrOk(app)) return false;
-    this._pvzAdventureStarted = true;
-    const sync = this.threadSync;
-    try {
-      if (sync) sync._pvzIgnoreExitProcess = true;
-      const sel = cpu.readU32(app + 0x870) >>> 0;
-      if (sel) {
-        // GameSelector::ButtonDepress(Adventure) — this = ButtonListener at +0xa0.
-        const saved = {
-          eax: cpu.eax,
-          ebx: cpu.ebx,
-          ecx: cpu.ecx,
-          edx: cpu.edx,
-          esi: cpu.esi,
-          edi: cpu.edi,
-          esp: cpu.esp,
-          ebp: cpu.ebp,
-          eip: cpu.eip,
-          eflags: cpu.eflags,
-        };
-        try {
-          cpu.ecx = (sel + 0xa0) >>> 0;
-          cpu.push32(100);
-          this.callEmulated(0x450ee0, 50_000_000);
-        } catch (e) {
-          this.writeConsole?.(`[pvz] ButtonDepress: ${e?.message || e}\n`);
-        } finally {
-          Object.assign(cpu, saved);
-        }
-      }
-      // 0x454720 KillGameSelector (esi/ecx = app); 0x4541d0 PreNewGame(mode, lookForSave)
-      this.callPvzLawnApp(0x454720, [], 50_000_000);
-      this.callPvzLawnApp(0x4541d0, [0, 0], 800_000_000);
-      const board = cpu.readU32(app + 0x874) >>> 0;
-      const selAfter = cpu.readU32(app + 0x870) >>> 0;
-      this.writeConsole?.(
-        `[pvz] Adventure started board@+0x874=0x${board.toString(16)} sel@+0x870=0x${selAfter.toString(16)}\n`
-      );
-      return board !== 0 || selAfter === 0;
-    } catch (e) {
-      this.writeConsole?.(`[pvz] startPvzAdventure: ${e?.message || e}\n`);
-      this._pvzAdventureStarted = false;
-      return false;
-    } finally {
-      if (sync) sync._pvzIgnoreExitProcess = false;
-    }
-  }
-
-  /**
-   * Deliver mouse input via WidgetManager (app+0x320) thiscall mouse slots,
-   * plus HWND WndProc, then SexyAppBase::Process.
-   */
-  injectPvzMouse(x, y, down) {
-    if (this.pe64 || !this.threadSync?._pvzLoadDoneLog) return false;
-    const cpu = this.cpu;
-    const display = this.display;
-    if (!cpu || cpu.halted) return false;
-    const app = cpu.readU32(0x731cdc) >>> 0;
-    if (!this._pvzPtrOk(app)) return false;
-    const sel = cpu.readU32(app + 0x870) >>> 0;
-    if (sel) NXWRunner.prototype.finishPvzGameSelectorIntro.call(this, sel);
-    // Any click after load starts Adventure — menu hit-testing is unreliable
-    // under the host pump (buttons offscreen / polygon / no real selector art).
-    if (!down && !this._pvzAdventureStarted && sel) {
-      return this.startPvzAdventure();
-    }
-    if (display) {
-      display._mouseX = x | 0;
-      display._mouseY = y | 0;
-      display._mouseButtons = down
-        ? (display._mouseButtons | 0) | 1
-        : (display._mouseButtons | 0) & ~1;
-    }
-    const sync = this.threadSync;
-    if (sync?.crit) {
-      for (const c of sync.crit.values()) {
-        if (c.owner === sync.mainThread || (c.count | 0) > 0) {
-          c.owner = null;
-          c.count = 0;
-          if (c.waiters?.length) c.waiters.length = 0;
-        }
-      }
-    }
-    const wm = cpu.readU32((app + 0x320) >>> 0) >>> 0;
-    const saved = {
-      eax: cpu.eax,
-      ebx: cpu.ebx,
-      ecx: cpu.ecx,
-      edx: cpu.edx,
-      esi: cpu.esi,
-      edi: cpu.edi,
-      esp: cpu.esp,
-      ebp: cpu.ebp,
-      eip: cpu.eip,
-      eflags: cpu.eflags,
-    };
-    try {
-      if (this._pvzPtrOk(wm)) {
-        const wvt = cpu.readU32(wm) >>> 0;
-        // WidgetManager: slot9 MouseDown, slot10 MouseUp, slot11 MouseMove (this PE).
-        const mouseMove = cpu.readU32(wvt + 11 * 4) >>> 0;
-        const mouseDown = cpu.readU32(wvt + 9 * 4) >>> 0;
-        const mouseUp = cpu.readU32(wvt + 10 * 4) >>> 0;
-        cpu.ecx = wm;
-        cpu.push32(y | 0);
-        cpu.push32(x | 0);
-        this.callEmulated(mouseMove, 500_000);
-        cpu.ecx = wm;
-        if (down) {
-          cpu.push32(1);
-          cpu.push32(y | 0);
-          cpu.push32(x | 0);
-          this.callEmulated(mouseDown, 2_000_000);
-        } else {
-          cpu.push32(1);
-          cpu.push32(y | 0);
-          cpu.push32(x | 0);
-          this.callEmulated(mouseUp, 2_000_000);
-        }
-      }
-      if (display?.hwnd && display?.wndProc) {
-        const hwnd = display.hwnd >>> 0;
-        const proc = display.wndProc >>> 0;
-        const lp = ((y & 0xffff) << 16) | (x & 0xffff);
-        const savedEsp = cpu.esp >>> 0;
-        cpu.push32(lp >>> 0);
-        cpu.push32(down ? 1 : 0);
-        cpu.push32(down ? 0x0201 : 0x0202);
-        cpu.push32(hwnd >>> 0);
-        this.callEmulated(proc, 1_000_000);
-        cpu.esp = savedEsp;
-      }
-      // Process clears mBoard after PreNewGame under this host; skip once in-game.
-      if (!this._pvzAdventureStarted) {
-        cpu.ecx = app;
-        this.callEmulated(0x5dca10, 2_000_000);
-      }
-      if (!this._pvzMouseLogged) {
-        this._pvzMouseLogged = true;
-        this.writeConsole?.(
-          "[pvz] mouse wm " + x + "," + y + " down=" + !!down + " wm=0x" + (wm >>> 0).toString(16) + "\n"
-        );
-      }
-      return true;
-    } catch (e) {
-      this.writeConsole?.("[pvz] mouse inject: " + (e?.message || e) + "\n");
-      return false;
-    } finally {
-      Object.assign(cpu, saved);
-    }
-  }
-
-  pumpPvzPresent() {
-    if (this.pe64 || !this.threadSync?._pvzLoadDoneLog) return false;
-    const cpu = this.cpu;
-    if (!cpu || cpu.halted) return false;
-    // gSexyAppBase (PVZ 1.2.0.1073 PE)
-    const app = cpu.readU32(0x731cdc) >>> 0;
-    if (!this._pvzPtrOk(app)) return false;
-    // Unstick draw gates: Process 1s throttle, DrawDirtyStuff tick/cursor checks.
-    cpu.writeU32(0x7e4f2c, 0);
-    cpu.writeU32((app + 0x504) >>> 0, 0); // mLastDrawTick
-    cpu.writeU32((app + 0x508) >>> 0, 0); // mNextDrawTick
-    cpu.writeU8((app + 0x501) >>> 0, 1);
-    cpu.writeU8((app + 0x571) >>> 0, 1); // mCustomCursorDirty
-    cpu.writeU8(0x731cf4, 1); // DrawDirtyStuff enable gate
-    // Main UpdateFrames holds SexyApp CS (often nested). Drop ownership so
-    // host-driven DrawDirtyStuff/Redraw can take AutoCrit without list spins.
-    const sync = this.threadSync;
-    if (sync?.crit) {
-      for (const c of sync.crit.values()) {
-        if (c.owner === sync.mainThread || (c.count | 0) > 0) {
-          c.owner = null;
-          c.count = 0;
-          if (c.waiters?.length) c.waiters.length = 0;
-        }
-      }
-    }
-    const saved = {
-      eax: cpu.eax,
-      ebx: cpu.ebx,
-      ecx: cpu.ecx,
-      edx: cpu.edx,
-      esi: cpu.esi,
-      edi: cpu.edi,
-      ebp: cpu.ebp,
-      esp: cpu.esp,
-      eip: cpu.eip,
-      eflags: cpu.eflags,
-    };
-    const before = this.display?.contentDraws | 0;
-    try {
-      // Once: tear down title + ShowGameSelector.
-      // vtable LoadingCompleted (0x453e80) no-ops when [app+0x365]!=0.
-      // Full body 0x457f20 clears title then crashes into the PE DOS stub while
-      // deleting IMAGE_TITLESCREEN (before ShowGameSelector @ 0x457fcd). Do the
-      // safe parts here and call ShowGameSelector (0x454630) directly.
-      if (!this._pvzLoadingCompletedCalled) {
-        this._pvzLoadingCompletedCalled = true;
-        const vt = cpu.readU32(app) >>> 0;
-        if (vt !== 0x6f19e0) {
-          cpu.writeU32(app, 0x6f19e0);
-          this.writeConsole?.(`[pvz] restored LawnApp vtable (was 0x${vt.toString(16)})\n`);
-        }
-        cpu.writeU8((app + 0x56a) >>> 0, 1);
-        cpu.writeU8((app + 0x56c) >>> 0, 1);
-        cpu.writeU8((app + 0x56d) >>> 0, 1);
-        cpu.writeU32((app + 0x360) >>> 0, 0);
-        const titleBefore = cpu.readU32(app + 0x86c) >>> 0;
-        const wm = cpu.readU32(app + 0x320) >>> 0;
-        if (titleBefore && wm > 0x10000) {
-          try {
-            const wvt = cpu.readU32(wm) >>> 0;
-            const remove = cpu.readU32(wvt + 0x10) >>> 0;
-            if (remove > 0x401000 && remove < 0x780000) {
-              cpu.ecx = wm;
-              cpu.push32(titleBefore);
-              this.callEmulated(remove, 2_000_000);
-            }
-          } catch (e) {
-            this.writeConsole?.(`[pvz] title RemoveWidget: ${e?.message || e}\n`);
-          }
-          cpu.writeU32((app + 0x86c) >>> 0, 0);
-        }
-        const sync = this.threadSync;
-        if (sync) sync._pvzIgnoreExitProcess = true;
-        const stepsBefore = cpu.steps;
-        try {
-          cpu.ecx = app;
-          // Ctor clones many Images (memset-heavy); needs a large budget.
-          this.callEmulated(0x454630, 800_000_000); // LawnApp::ShowGameSelector
-        } finally {
-          if (sync) sync._pvzIgnoreExitProcess = false;
-        }
-        const sel = cpu.readU32(app + 0x870) >>> 0;
-        this.writeConsole?.(
-          `[pvz] ShowGameSelector — title@+0x86c 0x${titleBefore.toString(16)}→0x${(
-            cpu.readU32(app + 0x86c) >>> 0
-          ).toString(16)} sel@+0x870=0x${sel.toString(16)} steps=${cpu.steps - stepsBefore}\n`
-        );
-        // Ctor can exceed one budget on image clones — retry a few pumps.
-        if (!sel) {
-          this._pvzShowGsAttempts = (this._pvzShowGsAttempts | 0) + 1;
-          if (this._pvzShowGsAttempts < 8) this._pvzLoadingCompletedCalled = false;
-        } else {
-          NXWRunner.prototype.finishPvzGameSelectorIntro.call(this, sel);
-        }
-      }
-      // Menu widgets never finish their intro under the host pump, and host fill
-      // cannot show a real selector — jump straight into Adventure once ready.
-      {
-        const sel = cpu.readU32(app + 0x870) >>> 0;
-        const board = cpu.readU32(app + 0x874) >>> 0;
-        if (!this._pvzAdventureStarted && !board) {
-          if (sel) {
-            this._pvzMenuReadyPumps = (this._pvzMenuReadyPumps | 0) + 1;
-            if (this._pvzMenuReadyPumps >= 1) {
-              this.writeConsole?.("[pvz] auto-starting Adventure (menu ready)\n");
-              NXWRunner.prototype.startPvzAdventure.call(this);
-            }
-          } else if ((this._pvzShowGsAttempts | 0) >= 3) {
-            this.writeConsole?.("[pvz] auto-starting Adventure (ShowGS failed)\n");
-            NXWRunner.prototype.startPvzAdventure.call(this);
-          }
-        }
-      }
-      // Draw widgets into the DD draw surface, then flip/Blt to primary.
-      cpu.ecx = app;
-      this.callEmulated(0x5d5660, 20_000_000); // SexyAppBase::DrawDirtyStuff
-      cpu.ecx = app;
-      cpu.push32(0);
-      this.callEmulated(0x5d4950, 2_000_000); // SexyAppBase::Redraw
-      // Draw/Update re-applies the x=800 slide lane — snap after draw so hits work.
-      {
-        const sel = cpu.readU32(app + 0x870) >>> 0;
-        if (sel) NXWRunner.prototype.finishPvzGameSelectorIntro.call(this, sel);
-      }
-      // Do NOT call SexyAppBase::Process here after PreNewGame — it currently
-      // zeros mBoard (@+0x874). Drive Board::Update directly when present.
-      if (this._pvzAdventureStarted) {
-        const board = cpu.readU32(app + 0x874) >>> 0;
-        if (this._pvzPtrOk(board)) {
-          try {
-            const bvt = cpu.readU32(board) >>> 0;
-            // Widget::Update slot — same index as GameSelector (svt 22 → often +0x58).
-            const upd = cpu.readU32(bvt + 22 * 4) >>> 0;
-            if (upd > 0x401000 && upd < 0x780000) {
-              cpu.ecx = board;
-              this.callEmulated(upd, 5_000_000);
-            }
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-      // ImageLib→DD often leaves surfaces empty; stamp host-decoded package art
-      // onto the primary and present so the Screen tab shows real pixels.
-      const prim = typeof this._ddPrimary === "function" ? this._ddPrimary() : null;
-      if (prim?.pixels) {
-        const pitch = prim.pitch || prim.width * 4;
-        let nz = 0;
-        const n = Math.min(pitch * prim.height, 800 * 600 * 4);
-        for (let i = 0; i < n; i += 64) {
-          if (cpu.readU8(prim.pixels + i)) {
-            nz++;
-            if (nz > 8) break;
-          }
-        }
-        let filled = false;
-        // Always host-fill for title/menu/board scenes — guest DD stays empty/wrong.
-        const needHost =
-          nz === 0 ||
-          !this._pvzLoadingCompletedCalled ||
-          !!this._pvzAdventureStarted ||
-          !!(cpu.readU32(app + 0x874) >>> 0);
-        if (needHost) {
-          filled = NXWRunner.prototype.fillsSurfaceFromHostGif.call(this, prim);
-        }
-        if (typeof this._ddPresentPrimary === "function") {
-          this._ddPresentPrimary(prim);
-        } else if ((filled || nz > 0) && this.display?._soft) {
-          const w = prim.width;
-          const h = prim.height;
-          if (this.display.width !== w || this.display.height !== h) this.display.resize(w, h);
-          for (let y = 0; y < h; y++) {
-            for (let x = 0; x < w; x++) {
-              const si = prim.pixels + y * pitch + x * 4;
-              const di = (y * w + x) * 4;
-              this.display._soft[di] = cpu.readU8(si + 2);
-              this.display._soft[di + 1] = cpu.readU8(si + 1);
-              this.display._soft[di + 2] = cpu.readU8(si + 0);
-              this.display._soft[di + 3] = 255;
-            }
-          }
-          this.display.contentDraws = (this.display.contentDraws | 0) + 1;
-          this.display.present?.();
-        }
-        if (!this._pvzHostFillLogged) {
-          this._pvzHostFillLogged = true;
-          this.writeConsole?.(
-            "[pvz] host fill filled=" +
-              filled +
-              " nzSample=" +
-              nz +
-              " present=" +
-              typeof this._ddPresentPrimary +
-              " draws=" +
-              this.display?.contentDraws +
-              "\n"
-          );
-        }
-      }
-      if (!this._pvzPresentLogged && (this.display?.contentDraws | 0) > before) {
-        this._pvzPresentLogged = true;
-        this.writeConsole?.(
-          `[pvz] presented via host draw pump (draws=${this.display.contentDraws})\n`
-        );
-      }
-      return (this.display?.contentDraws | 0) > before;
-    } catch (e) {
-      if (!this._pvzPresentErrLogged) {
-        this._pvzPresentErrLogged = true;
-        this.writeConsole?.(`[pvz] present pump: ${e?.message || e}\n`);
-      }
-      return false;
-    } finally {
-      Object.assign(cpu, saved);
-    }
-  }
-
-  /** Status line for UI: "847 / 3200 loaded (2353 left)". */
-  formatLoadProgress() {
-    const lp = this.loadProgress;
-    if (!lp || lp.total <= 0) return null;
-    if (lp.complete) return `${lp.total} / ${lp.total} loaded (done)`;
-    const pct = Math.min(100, Math.floor((lp.done * 100) / lp.total));
-    return `${lp.done} / ${lp.total} loaded (${lp.left} left, ${pct}%)`;
-  }
-
   run() {
     this.load();
     const entryMod = this.modules[this.entryIndex];
@@ -1878,23 +993,8 @@ export class NXWRunner {
    * @param {{ onFrame?: () => Promise<void>|void, maxFrames?: number, sliceSteps?: number, maxWallMs?: number }} [opts]
    */
   async runAsync(opts = {}) {
-    if (this._pngGifReady) {
-      try {
-        await this._pngGifReady;
-      } catch (e) {
-        this.writeConsole(`[fs] PNG→GIF failed: ${e?.message || e}\n`);
-      }
-    }
-    if (this._pakExtracted || this._pngTgaFallbacks) this.initLoadProgress();
-    if (this.loadProgress && typeof this.onLoadProgress === "function") {
-      this.onLoadProgress(this.loadProgress);
-    }
     this.load();
-    // Soft-stop was 60M (before PVZ Init images ~129M). Allow long GUI sessions.
-    if (this.cpu && (opts.maxSteps != null || this._pakExtracted || this._pngTgaFallbacks)) {
-      // PVZ full resource catalog needs multi-billion steps under JIT.
-      this.cpu.maxSteps = opts.maxSteps ?? 10_000_000_000;
-    }
+    if (this.cpu && opts.maxSteps != null) this.cpu.maxSteps = opts.maxSteps;
     this.stopRequested = false;
     const entryMod = this.modules[this.entryIndex];
     const entry = entryMod.base + entryMod.nxw.entryPoint;
@@ -1913,8 +1013,7 @@ export class NXWRunner {
     while (!result.halted && !this.stopRequested && frames < maxFrames) {
       const wall = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
       if (!interactive && wall >= maxWallMs) break;
-      // PVZ post-load: main may busy-spin without GUI yield; keep pumping presents.
-      if (!result.yielded && !this.threadSync?._pvzLoadDoneLog) break;
+      if (!result.yielded) break;
 
       frames++;
       const stdinWait = !!this.stdinWaiting && !result.sliceYield;
@@ -1922,7 +1021,6 @@ export class NXWRunner {
       if (guiIdle) idleFrames++;
       else idleFrames = 0;
 
-      const loadLine = this.formatLoadProgress();
       const consoleDirty = !!this._consoleDirty;
       // Keep Screen informative while Godot is still in ClassDB / pre-window init.
       if (
@@ -1938,16 +1036,12 @@ export class NXWRunner {
           .filter((l) => /ERROR:|WARNING:|MessageBox|ud2|SSE4/.test(l))
           .slice(-6);
         this.display.showInitStatus(
-          loadLine
-            ? `Loading… ${loadLine}`
-            : `Emulating… ${(this.cpu.steps / 1e6).toFixed(1)}M steps`,
+          `Emulating… ${(this.cpu.steps / 1e6).toFixed(1)}M steps`,
           errs.length
             ? errs
             : [
                 `${(this.cpu.steps / 1e6).toFixed(1)}M steps · frames=${frames}`,
-                loadLine
-                  ? "Opening pak assets (images / reanim / sounds)…"
-                  : "Waiting for CreateWindow / HostGL SwapBuffers",
+                "Waiting for CreateWindow / HostGL SwapBuffers",
               ]
         );
       } else {
@@ -1978,38 +1072,6 @@ export class NXWRunner {
         if (wall >= maxWallMs * 3) break;
       }
 
-      // PVZ main busy-waits for LoadingThreadProc without Sleep — schedule the
-      // loader between host slices or asset load stalls after ~20 CreateFiles.
-      // Browser rAF slices are tiny; give the load thread a large quantum or
-      // the titlescreen never advances past the first frame.
-      if (
-        !this.stopRequested &&
-        this.threadSync?._pvzLoadForced &&
-        !this.threadSync?._pvzLoadDoneLog &&
-        typeof this.pumpWorkers === "function"
-      ) {
-        this.pumpWorkers(Math.max(sliceSteps * 40, 8_000_000));
-      }
-      if (!this.stopRequested && this.threadSync?._pvzLoadDoneLog) {
-        const q = this._pvzPendingMouse;
-        if (Array.isArray(q) && q.length) {
-          this._pvzPendingMouse = [];
-          for (const ev of q) this.injectPvzMouse(ev.x, ev.y, ev.down);
-        }
-        if (typeof this.pumpPvzPresent === "function") this.pumpPvzPresent();
-      } else if (
-        !this.stopRequested &&
-        !this.threadSync?._pvzLoadDoneLog &&
-        typeof this._ddPresentPrimary === "function"
-      ) {
-        // Keep titlescreen visible with correct colors while assets load.
-        const prim = typeof this._ddPrimary === "function" ? this._ddPrimary() : null;
-        if (prim?.pixels) {
-          NXWRunner.prototype.fillsSurfaceFromHostGif.call(this, prim);
-          this._ddPresentPrimary(prim);
-        }
-      }
-
       this.cpu.sliceLimit = this.cpu.steps + sliceSteps;
       result = this.cpu.run(false);
     }
@@ -2032,7 +1094,7 @@ export class NXWRunner {
     const glSwaps = this.hostGL?.swapCount || 0;
     // No real guest window/frame — always explain on Screen (ignore stray GDI draws).
     const blankScreen =
-      !!(this.guiMode || this.display) &&
+      !!this.guiMode &&
       !!this.display &&
       glSwaps === 0 &&
       !this.display.hwnd;

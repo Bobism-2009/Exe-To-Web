@@ -1,0 +1,95 @@
+// Native sampling profiler for the CLI (--prof out.txt). A host thread stops
+// the runner every millisecond and records the host pc and the guest RIP.
+#include <std/inline>
+
+inline_cpp! {
+#if !defined(__wasm__)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+# include <windows.h>  // spaced so Nexa keeps it inside the guard
+#include <map>
+#include <string>
+#include <thread>
+#include <atomic>
+# pragma comment(lib, "winmm.lib")
+#include <cstdio>
+
+static HANDLE prof_main = nullptr;
+static std::atomic<int> prof_on{0};
+static uint64_t* prof_rip = nullptr;
+static const int PROF_MAX = 1 << 21;
+static uint64_t* prof_h = nullptr;
+static uint64_t* prof_g = nullptr;
+static std::atomic<int> prof_n{0};
+
+static void nx_prof_start(uint64_t* rip) {
+    prof_rip = rip;
+    prof_h = new uint64_t[PROF_MAX];
+    prof_g = new uint64_t[PROF_MAX];
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &prof_main, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    prof_on = 1;
+    CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+        timeBeginPeriod(1);
+        while (prof_on.load()) {
+            Sleep(1);
+            if (SuspendThread(prof_main) == (DWORD)-1) continue;
+            CONTEXT c;
+            c.ContextFlags = CONTEXT_CONTROL;
+            int n = prof_n.load();
+            if (GetThreadContext(prof_main, &c) && n < PROF_MAX) {
+                prof_h[n] = c.Rip;
+                prof_g[n] = *prof_rip;
+                prof_n = n + 1;
+            }
+            ResumeThread(prof_main);
+        }
+        return 0;
+    }, nullptr, 0, nullptr);
+}
+
+static void nx_prof_dump(const std::string& path) {
+    prof_on = 0;
+    Sleep(20);
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) return;
+    uint64_t base = (uint64_t)GetModuleHandleA(nullptr);
+    int n = prof_n.load();
+    fprintf(f, "total %d base %llx\n", n, (unsigned long long)base);
+    for (int i = 0; i < n; i++) fprintf(f, "%llx %llx\n", (unsigned long long)(prof_h[i] - base), (unsigned long long)prof_g[i]);
+    fclose(f);
+    // samples outside the executable, by module and function-ish offset
+    std::string mp = path + ".ext";
+    FILE* g = fopen(mp.c_str(), "wb");
+    if (!g) return;
+    for (int i = 0; i < n; i++) {
+        uint64_t a = prof_h[i];
+        if (a - base < 0x400000) continue;
+        HMODULE hm = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &hm) && hm)
+            GetModuleFileNameA(hm, name, MAX_PATH);
+        fprintf(g, "%s %llx\n", name, (unsigned long long)(a - (uint64_t)hm));
+    }
+    fclose(g);
+}
+#endif
+}
+
+let PROF_OUT: string = "";
+
+fn prof_start() {
+    if (len(PROF_OUT) == 0) return;
+#if !defined(__wasm__)
+    nx_prof_start(&RIP);
+#endif
+}
+
+fn prof_dump() {
+    if (len(PROF_OUT) == 0) return;
+    for (m in MODS) host_print("[mod] " + m.name + " " + hex(m.base) + " " + hex(m.size) + "\n");
+    for (a, st in STUBS) host_print("[mod] " + st.dll + "!" + st.name + " " + hex(a) + " 10\n");
+#if !defined(__wasm__)
+    nx_prof_dump(PROF_OUT);
+#endif
+}

@@ -1,0 +1,426 @@
+// NXW / NXD module files, ZIP archives and NXP packages.
+#include <std/json>
+
+struct NxSection {
+    name: string;
+    va: unsigned int;
+    vsize: unsigned int;
+    raw: unsigned int;
+    chars: unsigned int;
+    foff: unsigned int;
+}
+
+struct NxExport {
+    name: string;
+    ord: unsigned int;
+    rva: unsigned int;
+}
+
+struct NxImportDll {
+    dll: string;
+    funcs: []string;
+}
+
+struct Nxw {
+    ok: bool;
+    err: string;
+    flags: unsigned int;
+    machine: unsigned int;
+    subsystem: unsigned int;
+    entry: unsigned int;
+    image_base: unsigned long;
+    size_image: unsigned int;
+    size_headers: unsigned int;
+    pe64: bool;
+    dll: bool;
+    reloc_rva: unsigned int;
+    reloc_size: unsigned int;
+    module_name: string;
+    source: string;
+    exports: []NxExport;
+    imports: []NxImportDll;
+    sections: []NxSection;
+    data: string;
+    payload_start: unsigned int;
+}
+
+fn nxw_fail(msg: string): Nxw {
+    let r: Nxw;
+    r.ok = false;
+    r.err = msg;
+    return r;
+}
+
+fn json_uint(v: Json, key: string): unsigned int {
+    if (!v.has(key)) return 0;
+    let x = v.get(key);
+    if (!x.is_number()) return 0;
+    return (unsigned int)(long)x.as_float();
+}
+
+fn json_str(v: Json, key: string): string {
+    if (!v.has(key)) return "";
+    let x = v.get(key);
+    if (!x.is_string()) return "";
+    return x.as_string();
+}
+
+fn parse_nxw(data: string): Nxw {
+    // Flag bit 2: the bytes after the section directory are raw deflate.
+    if (len(data) >= 52 && b32(data, 0) == 0x0157584e && (b16(data, 6) & 4) != 0) {
+        let mlen = (int)b32(data, 32);
+        let nsec = (int)b16(data, 36);
+        let payload = 52 + mlen + nsec * 32;
+        if (payload < 52 || payload > len(data)) return nxw_fail("Truncated compressed payload");
+        let ok = false;
+        let raw = inflate_raw(data.substring(payload, -1), &ok);
+        if (!ok) return nxw_fail("Corrupt compressed payload");
+        let flags = b16(data, 6) & ~4;
+        let flat = data.substring(0, 6);
+        flat += (char)(flags & 255);
+        flat += (char)((flags >> 8) & 255);
+        flat += data.substring(8, payload - 8);
+        flat += raw;
+        return parse_nxw(flat);
+    }
+    if (len(data) < 52) return nxw_fail("File too small for an NXW header");
+    if (b32(data, 0) != 0x0157584e) return nxw_fail("Not an NXW file (bad magic)");
+    if (b16(data, 4) != 1) return nxw_fail("Unsupported NXW version " + (string)b16(data, 4));
+    let r: Nxw;
+    r.ok = true;
+    r.flags = b16(data, 6);
+    r.machine = b16(data, 8);
+    r.subsystem = b16(data, 10);
+    r.entry = b32(data, 12);
+    r.image_base = (unsigned long)b32(data, 16) | ((unsigned long)b32(data, 20) << 32);
+    r.size_image = b32(data, 24);
+    r.size_headers = b32(data, 28);
+    let mlen = (int)b32(data, 32);
+    let nsec = (int)b16(data, 36);
+    if (52 + mlen > len(data)) return nxw_fail("Truncated manifest");
+    let man = json.parse(data.substring(52, mlen));
+    if (!man.ok()) return nxw_fail("Bad manifest JSON");
+    r.pe64 = (r.flags & 1) != 0;
+    r.dll = (r.flags & 2) != 0;
+    if (man.has("dll") && man.get("dll").is_bool() && man.get("dll").as_bool()) r.dll = true;
+    r.reloc_rva = json_uint(man, "relocRva");
+    r.reloc_size = json_uint(man, "relocSize");
+    r.module_name = json_str(man, "moduleName");
+    r.source = json_str(man, "source");
+    if (man.has("exports") && man.get("exports").is_array()) {
+        let ex = man.get("exports");
+        let i = 0;
+        while (i < ex.len()) {
+            let e = ex.get(i);
+            let x: NxExport;
+            x.name = json_str(e, "name");
+            x.ord = json_uint(e, "ordinal");
+            x.rva = json_uint(e, "rva");
+            r.exports.push(x);
+            i += 1;
+        }
+    }
+    if (man.has("imports") && man.get("imports").is_array()) {
+        let im = man.get("imports");
+        let i = 0;
+        while (i < im.len()) {
+            let e = im.get(i);
+            let d: NxImportDll;
+            d.dll = json_str(e, "dll");
+            if (e.has("functions") && e.get("functions").is_array()) {
+                let fs = e.get("functions");
+                let k = 0;
+                while (k < fs.len()) {
+                    let f = fs.get(k);
+                    if (f.is_string()) d.funcs.push(f.as_string());
+                    else if (f.is_object()) d.funcs.push(json_str(f, "name"));
+                    k += 1;
+                }
+            }
+            r.imports.push(d);
+            i += 1;
+        }
+    }
+    let dir = 52 + mlen;
+    if (dir + nsec * 32 > len(data)) return nxw_fail("Truncated section directory");
+    let payload = (unsigned int)(dir + nsec * 32);
+    let i = 0;
+    while (i < nsec) {
+        let o = dir + i * 32;
+        let s: NxSection;
+        let k = 0;
+        while (k < 8 && data[o + k] != (char)0) {
+            s.name += data[o + k];
+            k += 1;
+        }
+        s.va = b32(data, o + 8);
+        s.vsize = b32(data, o + 12);
+        s.raw = b32(data, o + 16);
+        s.chars = b32(data, o + 20);
+        s.foff = b32(data, o + 24);
+        if (s.foff < payload) payload = s.foff;
+        r.sections.push(s);
+        i += 1;
+    }
+    r.payload_start = payload;
+    r.data = data;
+    return r;
+}
+
+fn machine_name(m: unsigned int): string {
+    if (m == 0x14c) return "i386";
+    if (m == 0x8664) return "x86-64";
+    if (m == 0x1c0) return "ARM";
+    if (m == 0xaa64) return "ARM64";
+    return "0x" + hex(m);
+}
+
+fn subsystem_name(s: unsigned int): string {
+    if (s == 1) return "Native";
+    if (s == 2) return "Windows GUI";
+    if (s == 3) return "Windows Console";
+    if (s == 10) return "EFI Application";
+    return (string)s;
+}
+
+// ---------------------------------------------------------------- ZIP
+
+struct ZipEntry {
+    name: string;
+    data: string;
+}
+
+struct ZipResult {
+    ok: bool;
+    err: string;
+    entries: []ZipEntry;
+}
+
+fn is_zip(data: string): bool {
+    return len(data) >= 4 && data[0] == 'P' && data[1] == 'K' && (b8(data, 2) == 3 || b8(data, 2) == 5 || b8(data, 2) == 7);
+}
+
+fn read_zip(zb: string): ZipResult {
+    let r: ZipResult;
+    r.ok = false;
+    let n = len(zb);
+    let eocd = -1;
+    let i = n - 22;
+    while (i >= 0 && i > n - 0x10016) {
+        if (b32(zb, i) == 0x06054b50) {
+            eocd = i;
+            break;
+        }
+        i -= 1;
+    }
+    if (eocd < 0) {
+        r.err = "Not a ZIP file (missing end record)";
+        return r;
+    }
+    let count = (int)b16(zb, eocd + 10);
+    let cd = (int)b32(zb, eocd + 16);
+    let k = 0;
+    while (k < count) {
+        if (cd + 46 > n || b32(zb, cd) != 0x02014b50) {
+            r.err = "Bad ZIP central directory";
+            return r;
+        }
+        let method = b16(zb, cd + 10);
+        let csize = (int)b32(zb, cd + 20);
+        let nlen = (int)b16(zb, cd + 28);
+        let xlen = (int)b16(zb, cd + 30);
+        let clen = (int)b16(zb, cd + 32);
+        let loc = (int)b32(zb, cd + 42);
+        let name = replace_all(zb.substring(cd + 46, nlen), "\\", "/");
+        cd += 46 + nlen + xlen + clen;
+        if (loc + 30 > n || b32(zb, loc) != 0x04034b50) {
+            r.err = "Bad local header: " + name;
+            return r;
+        }
+        let start = loc + 30 + (int)b16(zb, loc + 26) + (int)b16(zb, loc + 28);
+        if (start + csize > n) {
+            r.err = "Truncated entry: " + name;
+            return r;
+        }
+        let e: ZipEntry;
+        e.name = name;
+        if (method == 0) {
+            e.data = zb.substring(start, csize);
+        } else if (method == 8) {
+            let ok = false;
+            e.data = inflate_raw(zb.substring(start, csize), &ok);
+            if (!ok) {
+                r.err = "Corrupt deflate data: " + name;
+                return r;
+            }
+        } else {
+            r.err = "Unsupported ZIP compression " + (string)method + " for " + name;
+            return r;
+        }
+        r.entries.push(e);
+        k += 1;
+    }
+    r.ok = true;
+    return r;
+}
+
+// ---------------------------------------------------------------- NXP
+
+struct NxModule {
+    name: string;
+    file: string;
+    nxw: Nxw;
+}
+
+struct NxPackage {
+    ok: bool;
+    err: string;
+    name: string;
+    modules: []NxModule;
+    entry: int;
+    pe64: bool;
+    asset_paths: []string;
+    asset_data: []string;
+}
+
+fn pkg_fail(msg: string): NxPackage {
+    let p: NxPackage;
+    p.ok = false;
+    p.err = msg;
+    return p;
+}
+
+fn guess_module_name(n: Nxw, fallback: string): string {
+    if (len(n.module_name) > 0) return n.module_name;
+    if (len(n.source) > 0) return base_name(n.source);
+    return base_name(fallback);
+}
+
+fn strip_mod_ext(s: string): string {
+    let l = lower(s);
+    if (ends_with_ci(l, ".nxw") || ends_with_ci(l, ".nxd") || ends_with_ci(l, ".exe") || ends_with_ci(l, ".dll")) {
+        return l.substring(0, len(l) - 4);
+    }
+    return l;
+}
+
+fn parse_nxp(zb: string): NxPackage {
+    let z = read_zip(zb);
+    if (!z.ok) return pkg_fail(z.err);
+    let meta_text: string = "";
+    let have_meta = false;
+    for (e in z.entries) {
+        if (e.name == "package.json") {
+            meta_text = e.data;
+            have_meta = true;
+        }
+    }
+    if (!have_meta) return pkg_fail("NXP package missing package.json");
+    let meta = json.parse(meta_text);
+    if (!meta.ok()) return pkg_fail("package.json is not valid JSON");
+    let entry = json_str(meta, "entry");
+    if (len(entry) == 0) return pkg_fail("package.json missing \"entry\"");
+    let p: NxPackage;
+    p.name = json_str(meta, "name");
+    if (len(p.name) == 0) p.name = "package";
+    let listed = meta.has("modules") && meta.get("modules").is_array() && meta.get("modules").len() > 0;
+    if (listed) {
+        let ml = meta.get("modules");
+        let i = 0;
+        while (i < ml.len()) {
+            let m = ml.get(i);
+            let mfile = json_str(m, "file");
+            if (!mfile.starts_with("modules/")) mfile = "modules/" + mfile;
+            let found = false;
+            for (e in z.entries) {
+                if (e.name == mfile) {
+                    let n = parse_nxw(e.data);
+                    if (!n.ok) return pkg_fail(mfile + ": " + n.err);
+                    let mod: NxModule;
+                    mod.file = mfile;
+                    mod.name = json_str(m, "name");
+                    if (len(mod.name) == 0) mod.name = guess_module_name(n, mfile);
+                    mod.nxw = n;
+                    p.modules.push(mod);
+                    found = true;
+                }
+            }
+            if (!found) return pkg_fail("Missing module file: " + mfile);
+            i += 1;
+        }
+    } else {
+        for (e in z.entries) {
+            if (!e.name.starts_with("modules/")) continue;
+            if (!ends_with_ci(e.name, ".nxw") && !ends_with_ci(e.name, ".nxd")) continue;
+            let n = parse_nxw(e.data);
+            if (!n.ok) return pkg_fail(e.name + ": " + n.err);
+            let mod: NxModule;
+            mod.file = e.name;
+            mod.name = guess_module_name(n, e.name.substring(0, len(e.name) - 4));
+            mod.nxw = n;
+            p.modules.push(mod);
+        }
+    }
+    if (len(p.modules) == 0) return pkg_fail("NXP package has no modules");
+    let key = entry;
+    if (key.starts_with("modules/")) key = key.substring(8, -1);
+    p.entry = -1;
+    let i = 0;
+    while (i < len(p.modules)) {
+        let m = p.modules[i];
+        let f = m.file.substring(8, -1);
+        if (m.file.ends_with(key) || lower(m.name) == lower(key) || f == key || strip_mod_ext(m.name) == strip_mod_ext(key)) {
+            p.entry = i;
+            break;
+        }
+        i += 1;
+    }
+    if (p.entry < 0) {
+        i = 0;
+        while (i < len(p.modules)) {
+            if (!p.modules[i].nxw.dll) {
+                p.entry = i;
+                break;
+            }
+            i += 1;
+        }
+    }
+    if (p.entry < 0) p.entry = 0;
+    let n64 = 0;
+    for (m in p.modules) {
+        if (m.nxw.pe64) n64 += 1;
+    }
+    if (n64 != 0 && n64 != len(p.modules)) return pkg_fail("Mixed 32-bit and 64-bit modules in one NXP package");
+    p.pe64 = n64 != 0;
+    for (e in z.entries) {
+        if (e.name.starts_with("assets/") && len(e.name) > 7) {
+            p.asset_paths.push(e.name.substring(7, -1));
+            p.asset_data.push(e.data);
+        }
+    }
+    p.ok = true;
+    return p;
+}
+
+// A lone NXW/NXD wrapped as a one-module package.
+fn package_of_nxw(n: Nxw, file_name: string): NxPackage {
+    let p: NxPackage;
+    let m: NxModule;
+    m.nxw = n;
+    m.file = file_name;
+    m.name = guess_module_name(n, file_name);
+    if (len(n.source) == 0 && len(n.module_name) == 0) m.name = "main.exe";
+    p.ok = true;
+    p.name = base_name(file_name);
+    p.modules.push(m);
+    p.entry = 0;
+    p.pe64 = n.pe64;
+    return p;
+}
+
+fn load_program_bytes(data: string, file_name: string): NxPackage {
+    if (is_zip(data)) return parse_nxp(data);
+    let n = parse_nxw(data);
+    if (!n.ok) return pkg_fail(n.err);
+    return package_of_nxw(n, file_name);
+}

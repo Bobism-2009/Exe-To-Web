@@ -1,0 +1,2613 @@
+// user32 and gdi32 entry points (the model lives in w32gui.nxa)
+
+fn wnd_long(h: unsigned long, idx: long): unsigned long {
+    if (!win_alive(h)) return 0;
+    let w = WINS[h];
+    switch ((int)idx) {
+        case -4: return w.proc;
+        case -6: return w.inst;
+        case -8: return w.parent != 0 ? w.parent : w.owner;
+        case -12: return w.id;
+        case -16: return w.style;
+        case -20: return w.exstyle;
+        case -21: return w.user;
+        default: return 0;
+    }
+    if (idx >= 0 && w.extra != 0) return rdptr(w.extra + (unsigned long)idx);
+    return 0;
+}
+
+fn set_wnd_long(h: unsigned long, idx: long, v: unsigned long, ptr: bool): unsigned long {
+    if (!win_alive(h)) return 0;
+    let old = wnd_long(h, idx);
+    if (idx >= 0) {
+        if (WINS[h].extra != 0) {
+            if (ptr) wrptr(WINS[h].extra + (unsigned long)idx, v);
+            else wr32(WINS[h].extra + (unsigned long)idx, v);
+        }
+        return idx >= 0 && WINS[h].extra != 0 ? old : (unsigned long)0;
+    }
+    switch ((int)idx) {
+        case -4:
+            WINS[h].proc = v;
+        case -12:
+            WINS[h].id = v;
+        case -16:
+            let was_visible = (WINS[h].style & 0x10000000) != 0;
+            WINS[h].style = v & 0xffffffff;
+            if (((v & 0x10000000) != 0) != was_visible) show_window(h, (v & 0x10000000) != 0 ? (unsigned long)5 : (unsigned long)0);
+            mark_dirty(h, true);
+        case -20:
+            WINS[h].exstyle = v & 0xffffffff;
+        case -21:
+            WINS[h].user = v;
+        case -8:
+            WINS[h].owner = v;
+        default:
+            return 0;
+    }
+    return old;
+}
+
+fn rect_args(p: unsigned long, l: *int, t: *int, r: *int, b: *int): bool {
+    if (p == 0) return false;
+    read_rect(p, l, t, r, b);
+    return true;
+}
+
+fn adjust_rect(p: unsigned long, style: unsigned long, ex: unsigned long, menu: bool) {
+    let w: GWin;
+    w.style = style & ~(unsigned long)0x40000000;
+    let l = 0;
+    let t = 0;
+    let r = 0;
+    let b = 0;
+    read_rect(p, &l, &t, &r, &b);
+    let bl = border_l(w);
+    let bt = border_t(w);
+    if (menu) bt += 20;
+    write_rect(p, l - bl, t - bt, r + bl, b + bl);
+}
+
+// text argument that may be a resource id
+fn arg_text(i: int, wide: bool): string {
+    let p = arg(i);
+    if (p == 0 || p < 0x10000) return "";
+    return wide ? read_wstr(p, 65536) : ansi_to_utf8(read_cstr(p, 65536));
+}
+
+fn draw_text(hdc: unsigned long, s0: string, rp: unsigned long, flags: unsigned long): unsigned long {
+    if (!DCS.has(hdc)) return 0;
+    let d = DCS[hdc];
+    let scale = font_scale(d.font);
+    let l = 0;
+    let t = 0;
+    let r = 0;
+    let b = 0;
+    read_rect(rp, &l, &t, &r, &b);
+    let s = replace_all(s0, "\r", "");
+    let amp = (flags & 0x800) == 0;
+    if (amp) {
+        s = replace_all(s, "&&", "\x01");
+        s = replace_all(s, "&", "");
+        s = replace_all(s, "\x01", "&");
+    }
+    let lines: []string;
+    if ((flags & 0x20) != 0) {
+        lines.push(replace_all(s, "\n", " "));
+    } else {
+        let raw = s.split("\n");
+        let maxw = r - l;
+        for (ln in raw) {
+            if ((flags & 0x10) != 0 && maxw > 0) {
+                // word wrap
+                let words = ln.split(" ");
+                let cur: string = "";
+                for (wd in words) {
+                    let cand = len(cur) == 0 ? wd : cur + " " + wd;
+                    if (text_width(cand, scale) > maxw && len(cur) > 0) {
+                        lines.push(cur);
+                        cur = wd;
+                    } else {
+                        cur = cand;
+                    }
+                }
+                lines.push(cur);
+            } else {
+                lines.push(ln);
+            }
+        }
+    }
+    let lh = text_height(scale);
+    let total = lh * len(lines);
+    let widest = 0;
+    for (ln in lines) {
+        let tw = text_width(ln, scale);
+        if (tw > widest) widest = tw;
+    }
+    if ((flags & 0x400) != 0) {
+        write_rect(rp, l, t, l + widest, t + total);
+        return (unsigned long)total;
+    }
+    if (!dc_target(hdc)) return (unsigned long)total;
+    let y = t;
+    if ((flags & 0x20) != 0) {
+        if ((flags & 4) != 0) y = t + (b - t - lh) / 2;
+        else if ((flags & 8) != 0) y = b - lh;
+    }
+    let saved0 = T_CX0;
+    let saved1 = T_CY0;
+    let saved2 = T_CX1;
+    let saved3 = T_CY1;
+    if ((flags & 0x100) == 0) {
+        if (T_OX + l > T_CX0) T_CX0 = T_OX + l;
+        if (T_OY + t > T_CY0) T_CY0 = T_OY + t;
+        if (T_OX + r < T_CX1) T_CX1 = T_OX + r;
+        if (T_OY + b < T_CY1) T_CY1 = T_OY + b;
+    }
+    for (ln in lines) {
+        let tw = text_width(ln, scale);
+        let x = l;
+        if ((flags & 1) != 0) x = l + (r - l - tw) / 2;
+        else if ((flags & 2) != 0) x = r - tw;
+        ttext(T_OX + x, T_OY + y, ln, d);
+        y += lh;
+    }
+    T_CX0 = saved0;
+    T_CY0 = saved1;
+    T_CX1 = saved2;
+    T_CY1 = saved3;
+    dc_done();
+    return (unsigned long)total;
+}
+
+fn text_out(hdc: unsigned long, x: int, y: int, s: string): bool {
+    if (!DCS.has(hdc)) return false;
+    let d = DCS[hdc];
+    let scale = font_scale(d.font);
+    let tw = text_width(s, scale);
+    let px = x;
+    let py = y;
+    if ((d.align & 1) != 0) {
+        px = d.px;
+        py = d.py;
+    }
+    if ((d.align & 6) == 6) px -= tw / 2;
+    else if ((d.align & 2) != 0) px -= tw;
+    if ((d.align & 24) == 24) py -= 7 * scale;
+    else if ((d.align & 8) != 0) py -= text_height(scale);
+    if (dc_target(hdc)) {
+        ttext(T_OX + px, T_OY + py, s, d);
+        dc_done();
+    }
+    if ((d.align & 1) != 0) DCS[hdc].px = d.px + tw;
+    return true;
+}
+
+fn fill_rect_dc(hdc: unsigned long, l: int, t: int, r: int, b: int, color: int) {
+    if (color < 0 || !dc_target(hdc)) return;
+    tfill(T_OX + l, T_OY + t, T_OX + r, T_OY + b, color);
+    dc_done();
+}
+
+// Rectangle/Ellipse/RoundRect with the DC's pen and brush
+fn shape(hdc: unsigned long, l0: int, t0: int, r0: int, b0: int, kind: int) {
+    if (!DCS.has(hdc)) return;
+    let d = DCS[hdc];
+    if (!dc_target(hdc)) return;
+    let l = T_OX + l0;
+    let t = T_OY + t0;
+    let r = T_OX + r0;
+    let b = T_OY + b0;
+    let fill = dc_brush_color(d);
+    let pc = 0;
+    let pw = 1;
+    let has_pen = dc_pen(d, &pc, &pw);
+    if (kind == 0) {
+        if (fill >= 0) tfill(l, t, r, b, fill);
+        if (has_pen) {
+            tfill(l, t, r, t + pw, pc);
+            tfill(l, b - pw, r, b, pc);
+            tfill(l, t, l + pw, b, pc);
+            tfill(r - pw, t, r, b, pc);
+        }
+    } else {
+        let cx2 = l + r;
+        let cy2 = t + b;
+        let rx = (r - l) / 2;
+        let ry = (b - t) / 2;
+        if (rx <= 0 || ry <= 0) {
+            dc_done();
+            return;
+        }
+        for (y in t..<b) {
+            let dy = (float)(y * 2 + 1 - cy2) / 2.0;
+            let k = 1.0 - (dy * dy) / ((float)ry * (float)ry);
+            if (k < 0.0) continue;
+            let half = (float)rx * sqrt(k);
+            let x0 = (int)((float)cx2 / 2.0 - half + 0.5);
+            let x1 = (int)((float)cx2 / 2.0 + half + 0.5);
+            if (fill >= 0) tfill(x0, y, x1, y + 1, fill);
+            if (has_pen) {
+                tfill(x0, y, x0 + pw, y + 1, pc);
+                tfill(x1 - pw, y, x1, y + 1, pc);
+            }
+        }
+        if (has_pen) {
+            for (x in l..<r) {
+                let dx = (float)(x * 2 + 1 - cx2) / 2.0;
+                let k = 1.0 - (dx * dx) / ((float)rx * (float)rx);
+                if (k < 0.0) continue;
+                let half = (float)ry * sqrt(k);
+                let y0 = (int)((float)cy2 / 2.0 - half + 0.5);
+                let y1 = (int)((float)cy2 / 2.0 + half + 0.5);
+                tfill(x, y0, x + 1, y0 + pw, pc);
+                tfill(x, y1 - pw, x + 1, y1, pc);
+            }
+        }
+    }
+    dc_done();
+}
+
+// filled polygon (even-odd) in DC coordinates
+fn polygon(hdc: unsigned long, pts: unsigned long, n: int, fill_it: bool) {
+    if (!DCS.has(hdc) || n < 2) return;
+    let d = DCS[hdc];
+    if (!dc_target(hdc)) return;
+    let xs: []int;
+    let ys: []int;
+    for (i, n) {
+        xs.push(T_OX + (int)sx32((unsigned long)rd32(pts + (unsigned long)(i * 8))));
+        ys.push(T_OY + (int)sx32((unsigned long)rd32(pts + (unsigned long)(i * 8 + 4))));
+    }
+    let fill = dc_brush_color(d);
+    if (fill_it && fill >= 0 && n >= 3) {
+        let miny = ys[0];
+        let maxy = ys[0];
+        for (y in ys) {
+            if (y < miny) miny = y;
+            if (y > maxy) maxy = y;
+        }
+        for (y in miny..<maxy) {
+            let cuts: []int;
+            let fy = (float)y + 0.5;
+            for (i, n) {
+                let j = (i + 1) % n;
+                let ay = (float)ys[i];
+                let by = (float)ys[j];
+                if ((ay <= fy && by > fy) || (by <= fy && ay > fy)) {
+                    let x = (float)xs[i] + (fy - ay) * (float)(xs[j] - xs[i]) / (by - ay);
+                    cuts.push((int)(x + 0.5));
+                }
+            }
+            cuts.sort();
+            let k = 0;
+            while (k + 1 < len(cuts)) {
+                tfill(cuts[k], y, cuts[k + 1], y + 1, fill);
+                k += 2;
+            }
+        }
+    }
+    let pc = 0;
+    let pw = 1;
+    if (dc_pen(d, &pc, &pw)) {
+        let last = fill_it ? n : n - 1;
+        for (i, last) {
+            let j = (i + 1) % n;
+            tline(xs[i], ys[i], xs[j], ys[j], pc, pw);
+        }
+    }
+    dc_done();
+}
+
+fn bitblt(dst: unsigned long, dx: int, dy: int, dw: int, dh: int, src: unsigned long, sx: int, sy: int, sw: int, sh: int, rop: unsigned long, transparent: int) {
+    let r = rop & 0xffffffff;
+    if (src == 0 || r == 0x42 || r == 0xff0062 || r == 0xf00021 || r == 0x550009 || r == 0x5a0049) {
+        if (!DCS.has(dst) || !dc_target(dst)) return;
+        let x0 = T_OX + dx;
+        let y0 = T_OY + dy;
+        if (r == 0x42) tfill(x0, y0, x0 + dw, y0 + dh, 0);
+        else if (r == 0xff0062) tfill(x0, y0, x0 + dw, y0 + dh, 0xffffff);
+        else if (r == 0x550009) tinvert(x0, y0, x0 + dw, y0 + dh);
+        else {
+            let c = dc_brush_color(DCS[dst]);
+            if (c >= 0) tfill(x0, y0, x0 + dw, y0 + dh, c);
+        }
+        dc_done();
+        return;
+    }
+    let px: []int;
+    let w = 0;
+    let h = 0;
+    let ox = 0;
+    let oy = 0;
+    if (!dc_pixels(src, &px, &w, &h, &ox, &oy)) return;
+    if (!dc_target(dst)) return;
+    blit_px(&px, w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, r, transparent);
+    dc_done();
+}
+
+fn create_dib_section(bmi: unsigned long, out_bits: unsigned long): unsigned long {
+    let w = 0;
+    let h = 0;
+    let bpp = 0;
+    let td = false;
+    dib_info(bmi, &w, &h, &bpp, &td);
+    if (w <= 0 || h <= 0) return 0;
+    let b = new_bitmap(w, h, bpp);
+    let stride = dib_stride(w, bpp);
+    let bits = heap_alloc((unsigned long)(stride * h), true);
+    let o = &GOBJS[b];
+    o.bits = bits;
+    o.stride = stride;
+    o.topdown = td;
+    o.pal = dib_palette(bmi, bpp);
+    if (bpp == 16) {
+        let rm: unsigned long = 0;
+        let gm: unsigned long = 0;
+        let bm: unsigned long = 0;
+        dib_masks(bmi, bpp, &rm, &gm, &bm);
+        o.style = rm == 0xf800 ? 565 : 555;
+    }
+    if (out_bits != 0) wrptr(out_bits, bits);
+    return b;
+}
+
+// device bitmap from DIB data (CreateDIBitmap / SetDIBits)
+fn bitmap_from_dib(b: unsigned long, bits: unsigned long, bmi: unsigned long) {
+    let px: []int;
+    let w = 0;
+    let h = 0;
+    dib_read(bits, bmi, &px, &w, &h);
+    let o = &GOBJS[b];
+    let _n1 = h < o.h ? h : o.h;
+    for (y, _n1) {
+        let _n2 = w < o.w ? w : o.w;
+        for (x, _n2) o.px[y * o.w + x] = px[y * w + x];
+    }
+    if (o.bits != 0) dib_store(b);
+}
+
+fn get_dibits(b: unsigned long, start: int, lines: int, bits: unsigned long, bmi: unsigned long): unsigned long {
+    if (!GOBJS.has(b)) return 0;
+    let o = GOBJS[b];
+    if (o.bits != 0) dib_load(b);
+    if (bits == 0) {
+        // fill in the header
+        wr32(bmi + 4, (unsigned long)o.w);
+        wr32(bmi + 8, (unsigned long)o.h);
+        wr16(bmi + 12, 1);
+        if (rd16(bmi + 14) == 0) wr16(bmi + 14, 32);
+        wr32(bmi + 16, 0);
+        wr32(bmi + 20, (unsigned long)(dib_stride(o.w, (int)rd16(bmi + 14)) * o.h));
+        return (unsigned long)o.h;
+    }
+    let bw = 0;
+    let bh = 0;
+    let bpp = 0;
+    let td = false;
+    dib_info(bmi, &bw, &bh, &bpp, &td);
+    if (bw == 0) bw = o.w;
+    let stride = dib_stride(bw, bpp);
+    let n = 0;
+    for (k, lines) {
+        let row = start + k;
+        if (row >= bh) break;
+        // scan line `row` counted from the bottom unless top-down
+        let y = td ? row : bh - 1 - row;
+        if (y < 0 || y >= o.h) continue;
+        let p = bits + (unsigned long)(k * stride);
+        let _n3 = bw < o.w ? bw : o.w;
+        for (x, _n3) {
+            let c = (unsigned long)o.px[y * o.w + x];
+            if (bpp == 32) wr32(p + (unsigned long)(x * 4), c);
+            else if (bpp == 24) {
+                wr8(p + (unsigned long)(x * 3), c & 0xff);
+                wr8(p + (unsigned long)(x * 3 + 1), (c >> 8) & 0xff);
+                wr8(p + (unsigned long)(x * 3 + 2), (c >> 16) & 0xff);
+            } else if (bpp == 16) {
+                wr16(p + (unsigned long)(x * 2), (((c >> 19) & 31) << 10) | (((c >> 11) & 31) << 5) | ((c >> 3) & 31));
+            }
+        }
+        n += 1;
+    }
+    return (unsigned long)n;
+}
+
+fn stretch_dibits(hdc: unsigned long, dx: int, dy: int, dw: int, dh: int, sx: int, sy: int, sw: int, sh: int, bits: unsigned long, bmi: unsigned long, rop: unsigned long, flip_src_y: bool): unsigned long {
+    let px: []int;
+    let w = 0;
+    let h = 0;
+    dib_read(bits, bmi, &px, &w, &h);
+    if (!dc_target(hdc)) return 0;
+    // DIB source coordinates count from the bottom for bottom-up DIBs
+    let syy = sy;
+    let td = (int)sx32((unsigned long)rd32(bmi + 8)) < 0;
+    if (!td && flip_src_y) syy = h - sy - sh;
+    blit_px(&px, w, h, sx, syy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, rop & 0xffffffff, -1);
+    dc_done();
+    return (unsigned long)(sh < 0 ? 0 - sh : sh);
+}
+
+fn load_bitmap_resource(inst: unsigned long, name: unsigned long, wide: bool): unsigned long {
+    let mi = resource_module_of(inst == 0 ? MODS[ENTRY_MOD].base : inst);
+    let r = find_resource(mi, 2, name, 0, wide);
+    if (r == 0) return 0;
+    let data = resource_data(mi, r);
+    let bmi = data;
+    let hsize = (unsigned long)rd32(bmi);
+    let w = 0;
+    let h = 0;
+    let bpp = 0;
+    let td = false;
+    dib_info(bmi, &w, &h, &bpp, &td);
+    if (w <= 0 || h <= 0) return 0;
+    let ncolors = (int)rd32(bmi + 32);
+    if (ncolors == 0 && bpp <= 8) ncolors = 1 << bpp;
+    let off = hsize + (unsigned long)(ncolors * 4);
+    if (rd32(bmi + 16) == 3) off += 12;
+    let b = new_bitmap(w, h, 32);
+    bitmap_from_dib(b, bmi + off, bmi);
+    return b;
+}
+
+fn load_bitmap_file(path: string): unsigned long {
+    let p = full_path(path);
+    if (!fs_has_file(p)) return 0;
+    let data = fs_get(p);
+    if (len(data) < 54 || data.substring(0, 2) != "BM") return 0;
+    let tmp = heap_alloc((unsigned long)len(data), false);
+    mem_write_str(tmp, data);
+    let off = (unsigned long)b32(data, 10);
+    let bmi = tmp + 14;
+    let w = 0;
+    let h = 0;
+    let bpp = 0;
+    let td = false;
+    dib_info(bmi, &w, &h, &bpp, &td);
+    let b = new_bitmap(w, h, 32);
+    bitmap_from_dib(b, tmp + off, bmi);
+    heap_free(tmp);
+    return b;
+}
+
+fn message_box(text: string, caption: string, flags: unsigned long): unsigned long {
+    con_log("[MessageBox] " + caption + ": " + text);
+    let t = flags & 0xf;
+    if (t == 1) return 1;
+    if (t == 3 || t == 4) return 6;
+    if (t == 2) return 5;
+    if (t == 5) return 4;
+    return 1;
+}
+
+fn get_message_impl(remove_flag: bool, blocking: bool): unsigned long {
+    let p = arg(0);
+    let hwnd = arg(1);
+    let lo = arg32(2);
+    let hi = arg32(3);
+    if (next_message(p, hwnd, lo, hi, remove_flag)) {
+        let m = (unsigned long)rd32(p + ptr_size());
+        if (!blocking) return 1;
+        return m == 0x12 ? (unsigned long)0 : (unsigned long)1;
+    }
+    if (GUI_CLOSE_AFTER > 0.0 && !GUI_CLOSE_SENT && now_ms() - START_MS >= GUI_CLOSE_AFTER) {
+        GUI_CLOSE_SENT = true;
+        gui_close_main();
+    }
+    if (!blocking) {
+        // an empty PeekMessage loop: give other threads and the host a turn
+        SWITCH_REQ = true;
+        return 0;
+    }
+    api_wait_expired(0xffffffff);
+    return api_block();
+}
+
+fn reg_user32() {
+    let u = "user32";
+    for (nm in ["GetTabbedTextExtentA", "GetTabbedTextExtentW"]) {
+        api_p(u, nm, 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let hdc = arg(0);
+            let scale = DCS.has(hdc) ? font_scale(DCS[hdc].font) : 2;
+            let n = (int)sx32(arg(2));
+            if (n < 0) n = 0;
+            let w = n * text_adv(scale);
+            let h = text_height(scale);
+            if (w > 65535) w = 65535;
+            return (unsigned long)((h << 16) | (w & 65535));
+        });
+    }
+    for (nm in ["RegisterClassA", "RegisterClassW"]) {
+        api_p(u, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = arg(0);
+            let ps = ptr_size();
+            let wide = API_P == 1;
+            // WNDCLASS: style, proc, cbClsExtra, cbWndExtra, hInstance, hIcon, hCursor, hbrBackground, menu, class
+            let style = (unsigned long)rd32(p);
+            let proc = rdptr(p + ps);
+            let wnd_extra = (int)rd32(p + ps * 2 + 4);
+            let off = p + (PE64 ? (unsigned long)24 : (unsigned long)16);
+            let inst = rdptr(off);
+            let brush = rdptr(off + ps * 3);
+            let name = class_of(rdptr(off + ps * 5), wide);
+            return register_class(name, proc, style, brush, inst, wnd_extra, wide);
+        });
+    }
+    for (nm in ["RegisterClassExA", "RegisterClassExW"]) {
+        api_p(u, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = arg(0);
+            let ps = ptr_size();
+            let wide = API_P == 1;
+            // WNDCLASSEX: cbSize, style, proc, cbClsExtra, cbWndExtra, hInstance, hIcon, hCursor, hbr, menu, class, iconSm
+            let style = (unsigned long)rd32(p + 4);
+            let proc = rdptr(p + 8);
+            let wnd_extra = (int)rd32(p + 8 + ps + 4);
+            let inst = rdptr(p + 16 + ps);
+            let brush = rdptr(p + 16 + ps * 4);
+            let name = class_of(rdptr(p + 16 + ps * 6), wide);
+            return register_class(name, proc, style, brush, inst, wnd_extra, wide);
+        });
+    }
+    for (nm in ["UnregisterClassA", "UnregisterClassW"]) {
+        api_p(u, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            GCLASSES.remove(class_of(arg(0), API_P == 1));
+            return 1;
+        });
+    }
+    for (nm in ["GetClassInfoA", "GetClassInfoW", "GetClassInfoExA", "GetClassInfoExW"]) {
+        api_p(u, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let k = class_of(arg(1), API_P == 1);
+            if (!GCLASSES.has(k)) {
+                set_last_error(1411);
+                return 0;
+            }
+            let c = GCLASSES[k];
+            let p = arg(2);
+            let ps = ptr_size();
+            if (API_FN.index_of("Ex") >= 0) {
+                wr32(p + 4, c.style);
+                wrptr(p + 8, c.proc);
+                wrptr(p + 16 + ps, c.inst);
+                wrptr(p + 16 + ps * 4, c.brush);
+            } else {
+                wr32(p, c.style);
+                wrptr(p + ps, c.proc);
+                wrptr(p + ps * 3, c.inst);
+                wrptr(p + ps * 6, c.brush);
+            }
+            return 1;
+        });
+    }
+    for (nm in ["CreateWindowExA", "CreateWindowExW"]) {
+        api_p(u, nm, 12, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let cls = class_of(arg(1), wide);
+            let title = arg_text(2, wide);
+            return create_window(arg(0), cls, title, arg32(3), arg(4), arg(5), arg(6), arg(7), arg(8), arg(9), arg(10), arg(11), wide);
+        });
+    }
+    api(u, "DestroyWindow", 1, fn (): unsigned long {
+        if (!win_alive(arg(0))) return 0;
+        destroy_window(arg(0));
+        return 1;
+    });
+    api(u, "ShowWindow", 2, fn (): unsigned long {
+        let h = arg(0);
+        if (!win_alive(h)) return 0;
+        let was = WINS[h].visible;
+        show_window(h, arg32(1));
+        return was ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(u, "ShowWindowAsync", 2, fn (): unsigned long {
+        show_window(arg(0), arg32(1));
+        return 1;
+    });
+    api(u, "UpdateWindow", 1, fn (): unsigned long {
+        let h = arg(0);
+        if (win_alive(h) && WINS[h].dirty && WINS[h].visible) {
+            send_msg(h, 0xf, 0, 0);
+            if (win_alive(h)) WINS[h].dirty = false;
+        }
+        return 1;
+    });
+    api(u, "IsWindow", 1, fn (): unsigned long { return win_alive(arg(0)) ? (unsigned long)1 : (unsigned long)0; });
+    api(u, "IsWindowVisible", 1, fn (): unsigned long { return win_alive(arg(0)) && WINS[arg(0)].visible ? (unsigned long)1 : (unsigned long)0; });
+    api(u, "IsWindowEnabled", 1, fn (): unsigned long { return 1; });
+    api(u, "EnableWindow", 2, fn (): unsigned long { return 0; });
+    api(u, "IsIconic", 1, fn (): unsigned long { return 0; });
+    api(u, "IsZoomed", 1, fn (): unsigned long { return 0; });
+    api(u, "IsChild", 2, fn (): unsigned long {
+        let c = arg(1);
+        let guard = 0;
+        while (win_alive(c) && guard < 64) {
+            if (WINS[c].parent == arg(0)) return 1;
+            c = WINS[c].parent;
+            guard += 1;
+        }
+        return 0;
+    });
+    api(u, "GetParent", 1, fn (): unsigned long {
+        if (!win_alive(arg(0))) return 0;
+        let w = WINS[arg(0)];
+        return w.parent != 0 ? w.parent : w.owner;
+    });
+    api(u, "SetParent", 2, fn (): unsigned long {
+        if (!win_alive(arg(0))) return 0;
+        let old = WINS[arg(0)].parent;
+        WINS[arg(0)].parent = arg(1);
+        return old;
+    });
+    api(u, "GetAncestor", 2, fn (): unsigned long {
+        if (!win_alive(arg(0))) return 0;
+        if (arg32(1) == 1) return WINS[arg(0)].parent;
+        return top_of(arg(0));
+    });
+    api(u, "GetWindow", 2, fn (): unsigned long {
+        let h = arg(0);
+        let cmd = arg32(1);
+        if (cmd == 5) {
+            for (c in WIN_ORDER) {
+                if (win_alive(c) && WINS[c].parent == h) return c;
+            }
+            return 0;
+        }
+        if (cmd == 4 && win_alive(h)) return WINS[h].owner;
+        if (cmd == 2 && win_alive(h)) {
+            let seen = false;
+            for (c in WIN_ORDER) {
+                if (seen && win_alive(c) && WINS[c].parent == WINS[h].parent) return c;
+                if (c == h) seen = true;
+            }
+        }
+        return 0;
+    });
+    api(u, "GetDlgItem", 2, fn (): unsigned long {
+        for (c in WIN_ORDER) {
+            if (win_alive(c) && WINS[c].parent == arg(0) && WINS[c].id == arg32(1)) return c;
+        }
+        return 0;
+    });
+    api(u, "GetDlgCtrlID", 1, fn (): unsigned long { return win_alive(arg(0)) ? WINS[arg(0)].id : (unsigned long)0; });
+    api(u, "GetDesktopWindow", 0, fn (): unsigned long { return 0x10010 - 2; });
+    api(u, "GetShellWindow", 0, fn (): unsigned long { return 0x10010 - 2; });
+    api(u, "GetForegroundWindow", 0, fn (): unsigned long { return ACTIVE_HWND != 0 ? ACTIVE_HWND : MAIN_HWND; });
+    api(u, "GetActiveWindow", 0, fn (): unsigned long { return ACTIVE_HWND; });
+    api(u, "SetForegroundWindow", 1, fn (): unsigned long {
+        ACTIVE_HWND = arg(0);
+        return 1;
+    });
+    api(u, "SetActiveWindow", 1, fn (): unsigned long {
+        let old = ACTIVE_HWND;
+        ACTIVE_HWND = arg(0);
+        return old;
+    });
+    api(u, "BringWindowToTop", 1, fn (): unsigned long { return 1; });
+    api(u, "GetFocus", 0, fn (): unsigned long { return FOCUS_HWND; });
+    api(u, "SetFocus", 1, fn (): unsigned long {
+        let old = FOCUS_HWND;
+        let h = arg(0);
+        if (old != h) {
+            if (win_alive(old)) send_msg(old, 0x8, h, 0);
+            FOCUS_HWND = h;
+            if (win_alive(h)) send_msg(h, 0x7, old, 0);
+        }
+        return old;
+    });
+    api(u, "SetCapture", 1, fn (): unsigned long {
+        let old = CAPTURE_HWND;
+        CAPTURE_HWND = arg(0);
+        return old;
+    });
+    api(u, "ReleaseCapture", 0, fn (): unsigned long {
+        CAPTURE_HWND = 0;
+        return 1;
+    });
+    api(u, "GetCapture", 0, fn (): unsigned long { return CAPTURE_HWND; });
+    api(u, "GetWindowThreadProcessId", 2, fn (): unsigned long {
+        if (arg(1) != 0) wr32(arg(1), 0x1000);
+        if (win_alive(arg(0))) return THREADS[WINS[arg(0)].thread].tid;
+        return cur_tid();
+    });
+    for (nm in ["FindWindowA", "FindWindowW", "FindWindowExA", "FindWindowExW"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api_p(u, nm, ex ? 4 : 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let off = API_FN.index_of("Ex") >= 0 ? 2 : 0;
+            let cls = arg(off) != 0 ? class_of(arg(off), wide) : "";
+            let title = arg_text(off + 1, wide);
+            for (h in WIN_ORDER) {
+                if (!win_alive(h)) continue;
+                if (len(cls) > 0 && WINS[h].cls != cls) continue;
+                if (arg(off + 1) != 0 && WINS[h].title != title) continue;
+                return h;
+            }
+            return 0;
+        });
+    }
+    api(u, "GetClientRect", 2, fn (): unsigned long {
+        let h = arg(0);
+        if (!win_alive(h)) {
+            write_rect(arg(1), 0, 0, SCREEN_W, SCREEN_H);
+            return h == 0 ? (unsigned long)1 : (unsigned long)0;
+        }
+        write_rect(arg(1), 0, 0, client_w(WINS[h]), client_h(WINS[h]));
+        return 1;
+    });
+    api(u, "GetWindowRect", 2, fn (): unsigned long {
+        let h = arg(0);
+        if (!win_alive(h)) {
+            write_rect(arg(1), 0, 0, SCREEN_W, SCREEN_H);
+            return 1;
+        }
+        let w = WINS[h];
+        if (is_child(w)) {
+            let sx = 0;
+            let sy = 0;
+            screen_origin(w.parent, &sx, &sy);
+            write_rect(arg(1), sx + w.x, sy + w.y, sx + w.x + w.w, sy + w.y + w.h);
+        } else {
+            write_rect(arg(1), w.x, w.y, w.x + w.w, w.y + w.h);
+        }
+        return 1;
+    });
+    api(u, "ClientToScreen", 2, fn (): unsigned long {
+        let sx = 0;
+        let sy = 0;
+        screen_origin(arg(0), &sx, &sy);
+        let p = arg(1);
+        wr32(p, (unsigned long)((int)sx32((unsigned long)rd32(p)) + sx) & 0xffffffff);
+        wr32(p + 4, (unsigned long)((int)sx32((unsigned long)rd32(p + 4)) + sy) & 0xffffffff);
+        return 1;
+    });
+    api(u, "ScreenToClient", 2, fn (): unsigned long {
+        let sx = 0;
+        let sy = 0;
+        screen_origin(arg(0), &sx, &sy);
+        let p = arg(1);
+        wr32(p, (unsigned long)((int)sx32((unsigned long)rd32(p)) - sx) & 0xffffffff);
+        wr32(p + 4, (unsigned long)((int)sx32((unsigned long)rd32(p + 4)) - sy) & 0xffffffff);
+        return 1;
+    });
+    api(u, "MapWindowPoints", 4, fn (): unsigned long {
+        let ax = 0;
+        let ay = 0;
+        let bx = 0;
+        let by = 0;
+        if (arg(0) != 0) screen_origin(arg(0), &ax, &ay);
+        if (arg(1) != 0) screen_origin(arg(1), &bx, &by);
+        let dx = ax - bx;
+        let dy = ay - by;
+        for (i, (int)arg32(3)) {
+            let p = arg(2) + (unsigned long)(i * 8);
+            wr32(p, (unsigned long)((int)sx32((unsigned long)rd32(p)) + dx) & 0xffffffff);
+            wr32(p + 4, (unsigned long)((int)sx32((unsigned long)rd32(p + 4)) + dy) & 0xffffffff);
+        }
+        return ((unsigned long)dx & 0xffff) | (((unsigned long)dy & 0xffff) << 16);
+    });
+    api(u, "MoveWindow", 6, fn (): unsigned long {
+        move_window(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), 0);
+        return 1;
+    });
+    api(u, "SetWindowPos", 7, fn (): unsigned long {
+        move_window(arg(0), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), (int)sx32(arg(5)), arg32(6));
+        return 1;
+    });
+    api(u, "GetWindowPlacement", 2, fn (): unsigned long {
+        let p = arg(1);
+        if (!win_alive(arg(0))) return 0;
+        let w = WINS[arg(0)];
+        wr32(p, 44);
+        wr32(p + 4, 0);
+        wr32(p + 8, w.visible ? (unsigned long)1 : (unsigned long)0);
+        write_rect(p + 28, w.x, w.y, w.x + w.w, w.y + w.h);
+        return 1;
+    });
+    api(u, "SetWindowPlacement", 2, fn (): unsigned long {
+        let h = arg(0);
+        let p = arg(1);
+        if (!win_alive(h) || p == 0) return 0;
+        let l = 0;
+        let t = 0;
+        let r = 0;
+        let b = 0;
+        read_rect(p + 28, &l, &t, &r, &b);
+        if (r > l && b > t) move_window(h, l, t, r - l, b - t, 4);
+        let cmd = rd32(p + 8);
+        if (cmd != 0) show_window(h, cmd);
+        return 1;
+    });
+    api(u, "AdjustWindowRect", 3, fn (): unsigned long {
+        adjust_rect(arg(0), arg32(1), 0, arg32(2) != 0);
+        return 1;
+    });
+    api(u, "AdjustWindowRectEx", 4, fn (): unsigned long {
+        adjust_rect(arg(0), arg32(1), arg32(3), arg32(2) != 0);
+        return 1;
+    });
+    api(u, "AdjustWindowRectExForDpi", 5, fn (): unsigned long {
+        adjust_rect(arg(0), arg32(1), arg32(3), arg32(2) != 0);
+        return 1;
+    });
+    for (nm in ["SetWindowTextA", "SetWindowTextW"]) {
+        api_p(u, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            window_text_set(arg(0), arg_text(1, API_P == 1));
+            DISPLAY_DIRTY = true;
+            return 1;
+        });
+    }
+    for (nm in ["GetWindowTextA", "GetWindowTextW"]) {
+        api_p(u, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (!win_alive(arg(0))) return 0;
+            let s = WINS[arg(0)].title;
+            if (API_P == 1) return put_wstr_buf(arg(1), arg(2), s);
+            return put_cstr_buf(arg(1), arg(2), utf8_to_ansi(s));
+        });
+    }
+    for (nm in ["GetWindowTextLengthA", "GetWindowTextLengthW"]) {
+        api_p(u, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (!win_alive(arg(0))) return 0;
+            return API_P == 1 ? (unsigned long)len(utf16_units(WINS[arg(0)].title)) : (unsigned long)len(utf8_to_ansi(WINS[arg(0)].title));
+        });
+    }
+    for (nm in ["GetClassNameA", "GetClassNameW"]) {
+        api_p(u, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (!win_alive(arg(0))) return 0;
+            let k = WINS[arg(0)].cls;
+            let s = GCLASSES.has(k) ? GCLASSES[k].name : k;
+            if (API_P == 1) return put_wstr_buf(arg(1), arg(2), s);
+            return put_cstr_buf(arg(1), arg(2), s);
+        });
+    }
+    for (nm in ["GetWindowLongA", "GetWindowLongW", "GetWindowLongPtrA", "GetWindowLongPtrW"]) {
+        api(u, nm, 2, fn (): unsigned long {
+            let v = wnd_long(arg(0), (long)sx32(arg(1)));
+            if (API_FN.index_of("Ptr") < 0) {
+                let idx = (long)sx32(arg(1));
+                if (idx >= 0 && win_alive(arg(0)) && WINS[arg(0)].extra != 0) return (unsigned long)rd32(WINS[arg(0)].extra + (unsigned long)idx);
+                return v & 0xffffffff;
+            }
+            return v;
+        });
+    }
+    for (nm in ["SetWindowLongA", "SetWindowLongW", "SetWindowLongPtrA", "SetWindowLongPtrW"]) {
+        api(u, nm, 3, fn (): unsigned long {
+            let ptr = API_FN.index_of("Ptr") >= 0;
+            let v = ptr ? arg(2) : arg32(2);
+            return set_wnd_long(arg(0), (long)sx32(arg(1)), v, ptr);
+        });
+    }
+    for (nm in ["GetClassLongA", "GetClassLongW", "GetClassLongPtrA", "GetClassLongPtrW"]) {
+        api(u, nm, 2, fn (): unsigned long {
+            if (!win_alive(arg(0))) return 0;
+            let k = WINS[arg(0)].cls;
+            if (!GCLASSES.has(k)) return 0;
+            let idx = (long)sx32(arg(1));
+            if (idx == -10) return GCLASSES[k].brush;
+            if (idx == -24) return GCLASSES[k].proc;
+            if (idx == -26) return GCLASSES[k].style;
+            return 0;
+        });
+    }
+    for (nm in ["SetClassLongA", "SetClassLongW", "SetClassLongPtrA", "SetClassLongPtrW"]) {
+        api(u, nm, 3, fn (): unsigned long {
+            if (!win_alive(arg(0))) return 0;
+            let k = WINS[arg(0)].cls;
+            if (!GCLASSES.has(k)) return 0;
+            let idx = (long)sx32(arg(1));
+            if (idx == -10) GCLASSES[k].brush = arg(2);
+            if (idx == -12) GCLASSES[k].cursor = arg(2);
+            return 0;
+        });
+    }
+    for (nm in ["SetPropA", "SetPropW", "GetPropA", "GetPropW", "RemovePropA", "RemovePropW"]) {
+        let n = nm.starts_with("Set") ? 3 : 2;
+        api_p(u, nm, n, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let key = (string)(long)arg(0) + "|" + (arg(1) < 0x10000 ? "#" + (string)(long)arg(1) : (API_P == 1 ? read_wstr(arg(1), 256) : read_cstr(arg(1), 256)));
+            if (API_FN.starts_with("Set")) {
+                WIN_PROPS[key] = arg(2);
+                return 1;
+            }
+            let v: unsigned long = WIN_PROPS.has(key) ? WIN_PROPS[key] : (unsigned long)0;
+            if (API_FN.starts_with("Remove")) WIN_PROPS.remove(key);
+            return v;
+        });
+    }
+    for (nm in ["DefWindowProcA", "DefWindowProcW"]) {
+        api_p(u, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return def_window_proc(arg(0), arg32(1), arg(2), arg(3), API_P == 1); });
+    }
+    for (nm in ["CallWindowProcA", "CallWindowProcW"]) {
+        api(u, nm, 5, fn (): unsigned long {
+            let p = arg(0);
+            if (p == 0) return 0;
+            return call_guest4(p, arg(1), arg32(2), arg(3), arg(4));
+        });
+    }
+    for (nm in ["SendMessageA", "SendMessageW", "SendMessageTimeoutA", "SendMessageTimeoutW", "SendNotifyMessageA", "SendNotifyMessageW"]) {
+        let n = nm.index_of("Timeout") >= 0 ? 7 : 4;
+        api(u, nm, n, fn (): unsigned long {
+            let h = arg(0);
+            let r: unsigned long = 0;
+            if (h == 0xffff || h == 0xffffffffffffffff) {
+                for (w in WIN_ORDER) {
+                    if (win_alive(w) && !is_child(WINS[w])) r = send_msg(w, arg32(1), arg(2), arg(3));
+                }
+            } else {
+                r = send_msg(h, arg32(1), arg(2), arg(3));
+            }
+            if (API_FN.index_of("Timeout") >= 0) {
+                if (arg(6) != 0) wrptr(arg(6), r);
+                return 1;
+            }
+            return r;
+        });
+    }
+    for (nm in ["PostMessageA", "PostMessageW"]) {
+        api(u, nm, 4, fn (): unsigned long {
+            let h = arg(0);
+            if (h == 0) {
+                let m: GMsg;
+                m.msg = arg32(1);
+                m.wp = arg(2);
+                m.lp = arg(3);
+                m.tid = cur_tid();
+                MSGQ.push(m);
+                return 1;
+            }
+            if (!win_alive(h) && h != 0xffff) return 0;
+            post_msg(h, arg32(1), arg(2), arg(3));
+            return 1;
+        });
+    }
+    for (nm in ["PostThreadMessageA", "PostThreadMessageW"]) {
+        api(u, nm, 4, fn (): unsigned long {
+            let m: GMsg;
+            m.msg = arg32(1);
+            m.wp = arg(2);
+            m.lp = arg(3);
+            m.tid = arg32(0);
+            MSGQ.push(m);
+            return 1;
+        });
+    }
+    api(u, "PostQuitMessage", 1, fn (): unsigned long {
+        QUIT_TID[cur_tid()] = arg32(0);
+        return 0;
+    });
+    for (nm in ["GetMessageA", "GetMessageW"]) {
+        api(u, nm, 4, fn (): unsigned long { return get_message_impl(true, true); });
+    }
+    for (nm in ["PeekMessageA", "PeekMessageW"]) {
+        api(u, nm, 5, fn (): unsigned long { return get_message_impl((arg32(4) & 1) != 0, false); });
+    }
+    api(u, "WaitMessage", 0, fn (): unsigned long {
+        let tmp = heap_alloc(64, true);
+        let has = next_message(tmp, 0, 0, 0, false);
+        heap_free(tmp);
+        if (has) return 1;
+        return api_block();
+    });
+    api(u, "MsgWaitForMultipleObjects", 5, fn (): unsigned long {
+        let n = arg32(0);
+        for (i, (int)n) {
+            if (obj_try_acquire(rdptr(arg(1) + (unsigned long)i * ptr_size()))) return (unsigned long)i;
+        }
+        let tmp = heap_alloc(64, true);
+        let has = next_message(tmp, 0, 0, 0, false);
+        heap_free(tmp);
+        if (has) return n;
+        if (n == 0 && api_first_try() && idle_warp(arg32(3))) return 0x102;
+        if (api_wait_expired(arg32(3))) return 0x102;
+        return api_block();
+    });
+    api(u, "MsgWaitForMultipleObjectsEx", 5, fn (): unsigned long {
+        let n = arg32(0);
+        for (i, (int)n) {
+            if (obj_try_acquire(rdptr(arg(1) + (unsigned long)i * ptr_size()))) return (unsigned long)i;
+        }
+        let tmp = heap_alloc(64, true);
+        let has = next_message(tmp, 0, 0, 0, false);
+        heap_free(tmp);
+        if (has) return n;
+        if (n == 0 && api_first_try() && idle_warp(arg32(2))) return 0x102;
+        if (api_wait_expired(arg32(2))) return 0x102;
+        return api_block();
+    });
+    api(u, "GetQueueStatus", 1, fn (): unsigned long {
+        let tmp = heap_alloc(64, true);
+        let has = next_message(tmp, 0, 0, 0, false);
+        heap_free(tmp);
+        return has ? (unsigned long)0x00ff00ff : (unsigned long)0;
+    });
+    api(u, "GetInputState", 0, fn (): unsigned long { return len(MSGQ) > 0 ? (unsigned long)1 : (unsigned long)0; });
+    api(u, "TranslateMessage", 1, fn (): unsigned long {
+        let p = arg(0);
+        let ps = ptr_size();
+        let msg = (unsigned long)rd32(p + ps);
+        if (msg != 0x100) return 0;
+        let vk = rdptr(p + ps * 2);
+        // characters from gfx.typed arrive as WM_CHAR already; translate only the control keys
+        if (vk == 0x0d || vk == 0x08 || vk == 0x09 || vk == 0x1b) post_msg(rdptr(p), 0x102, vk, rdptr(p + ps * 3));
+        return 1;
+    });
+    for (nm in ["DispatchMessageA", "DispatchMessageW"]) {
+        api(u, nm, 1, fn (): unsigned long { return dispatch_message(arg(0)); });
+    }
+    for (nm in ["IsDialogMessageA", "IsDialogMessageW", "TranslateAcceleratorA", "TranslateAcceleratorW", "TranslateMDISysAccel"]) {
+        let n = nm.starts_with("IsDialog") ? 2 : (nm == "TranslateMDISysAccel" ? 2 : 3);
+        api(u, nm, n, fn (): unsigned long { return 0; });
+    }
+    for (nm in ["RegisterWindowMessageA", "RegisterWindowMessageW"]) {
+        api(u, nm, 1, fn (): unsigned long {
+            NEXT_ATOM += 1;
+            return NEXT_ATOM;
+        });
+    }
+    api(u, "InSendMessage", 0, fn (): unsigned long { return 0; });
+    api(u, "ReplyMessage", 1, fn (): unsigned long { return 0; });
+    api(u, "GetMessageTime", 0, fn (): unsigned long { return (unsigned long)(long)(now_ms() - START_MS); });
+    api(u, "GetMessagePos", 0, fn (): unsigned long { return ((unsigned long)MOUSE_X & 0xffff) | (((unsigned long)MOUSE_Y & 0xffff) << 16); });
+    api(u, "GetMessageExtraInfo", 0, fn (): unsigned long { return 0; });
+    api(u, "SetTimer", 4, fn (): unsigned long {
+        let h = arg(0);
+        let id = arg(1);
+        if (h == 0 && id == 0) {
+            NEXT_ATOM += 1;
+            id = NEXT_ATOM;
+        }
+        let ms = (float)arg32(2);
+        if (ms < 10.0) ms = 10.0;
+        for (i, t in TIMERS) {
+            if (t.hwnd == h && t.id == id) {
+                TIMERS[i].ms = ms;
+                TIMERS[i].due = now_ms() + ms;
+                TIMERS[i].proc = arg(3);
+                return id == 0 ? (unsigned long)1 : id;
+            }
+        }
+        let t: GTimer;
+        t.hwnd = h;
+        t.id = id;
+        t.ms = ms;
+        t.due = now_ms() + ms;
+        t.proc = arg(3);
+        TIMERS.push(t);
+        return id == 0 ? (unsigned long)1 : id;
+    });
+    api(u, "KillTimer", 2, fn (): unsigned long {
+        for (i, t in TIMERS) {
+            if (t.hwnd == arg(0) && t.id == arg(1)) {
+                TIMERS.remove(i);
+                return 1;
+            }
+        }
+        return 0;
+    });
+    api(u, "InvalidateRect", 3, fn (): unsigned long {
+        let h = arg(0);
+        if (h == 0) {
+            for (w in WIN_ORDER) {
+                if (win_alive(w)) mark_dirty(w, arg32(2) != 0);
+            }
+            return 1;
+        }
+        mark_dirty(h, arg32(2) != 0);
+        return 1;
+    });
+    api(u, "InvalidateRgn", 3, fn (): unsigned long {
+        mark_dirty(arg(0), arg32(2) != 0);
+        return 1;
+    });
+    api(u, "RedrawWindow", 4, fn (): unsigned long {
+        let h = arg(0) == 0 ? MAIN_HWND : arg(0);
+        let flags = arg32(3);
+        if ((flags & 1) != 0) mark_dirty(h, (flags & 4) != 0);
+        if ((flags & 0x100) != 0 && win_alive(h) && WINS[h].dirty) {
+            send_msg(h, 0xf, 0, 0);
+            if (win_alive(h)) WINS[h].dirty = false;
+        }
+        return 1;
+    });
+    api(u, "ValidateRect", 2, fn (): unsigned long {
+        PAINT_SEQ += 1;
+        if (win_alive(arg(0))) {
+            WINS[arg(0)].dirty = false;
+            WINS[arg(0)].erase = false;
+        }
+        return 1;
+    });
+    api(u, "ValidateRgn", 2, fn (): unsigned long {
+        if (win_alive(arg(0))) WINS[arg(0)].dirty = false;
+        return 1;
+    });
+    api(u, "GetUpdateRect", 3, fn (): unsigned long {
+        let h = arg(0);
+        if (!win_alive(h) || !WINS[h].dirty) {
+            if (arg(1) != 0) write_rect(arg(1), 0, 0, 0, 0);
+            return 0;
+        }
+        if (arg(1) != 0) write_rect(arg(1), 0, 0, client_w(WINS[h]), client_h(WINS[h]));
+        return 1;
+    });
+    api(u, "BeginPaint", 2, fn (): unsigned long {
+        let h = arg(0);
+        let ps = arg(1);
+        let hdc = new_dc(h);
+        PAINT_SEQ += 1;
+        DCS[hdc].paint = true;
+        let erase = win_alive(h) && WINS[h].erase;
+        if (win_alive(h)) {
+            WINS[h].dirty = false;
+            WINS[h].erase = false;
+        }
+        let fe: unsigned long = 0;
+        if (erase) {
+            let r = send_msg(h, 0x14, hdc, 0);
+            fe = (r & 0xffffffff) == 0 ? (unsigned long)1 : (unsigned long)0;
+        }
+        let p = ptr_size();
+        mem_fill(ps, 0, PE64 ? (unsigned long)72 : (unsigned long)64);
+        wrptr(ps, hdc);
+        wr32(ps + p, fe);
+        if (win_alive(h)) write_rect(ps + p + 4, 0, 0, client_w(WINS[h]), client_h(WINS[h]));
+        return hdc;
+    });
+    api(u, "EndPaint", 2, fn (): unsigned long {
+        DCS.remove(rdptr(arg(1)));
+        DISPLAY_DIRTY = true;
+        return 1;
+    });
+    api(u, "GetDC", 1, fn (): unsigned long { return dc_of_window(arg(0)); });
+    api(u, "GetDCEx", 3, fn (): unsigned long { return dc_of_window(arg(0)); });
+    api(u, "GetWindowDC", 1, fn (): unsigned long { return dc_of_window(arg(0)); });
+    api(u, "ReleaseDC", 2, fn (): unsigned long {
+        if (DCS.has(arg(1)) && DCS[arg(1)].bitmap == 0) DCS.remove(arg(1));
+        DISPLAY_DIRTY = true;
+        return 1;
+    });
+    api(u, "WindowFromDC", 1, fn (): unsigned long { return DCS.has(arg(0)) ? DCS[arg(0)].hwnd : (unsigned long)0; });
+    api(u, "WindowFromPoint", 2, fn (): unsigned long { return MAIN_HWND; });
+    api(u, "ChildWindowFromPoint", 3, fn (): unsigned long { return arg(0); });
+    for (nm in ["DrawTextA", "DrawTextW", "DrawTextExA", "DrawTextExW"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api_p(u, nm, ex ? 6 : 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let n = (long)sx32(arg(2));
+            let s = API_P == 1 ? read_wstr_n(arg(1), n) : ansi_to_utf8(read_bytes_n(arg(1), n));
+            return draw_text(arg(0), s, arg(3), arg32(4));
+        });
+    }
+    api(u, "FillRect", 3, fn (): unsigned long {
+        let l = 0;
+        let t = 0;
+        let r = 0;
+        let b = 0;
+        read_rect(arg(1), &l, &t, &r, &b);
+        fill_rect_dc(arg(0), l, t, r, b, brush_color(arg(2)));
+        return 1;
+    });
+    api(u, "FrameRect", 3, fn (): unsigned long {
+        let l = 0;
+        let t = 0;
+        let r = 0;
+        let b = 0;
+        read_rect(arg(1), &l, &t, &r, &b);
+        let c = brush_color(arg(2));
+        fill_rect_dc(arg(0), l, t, r, t + 1, c);
+        fill_rect_dc(arg(0), l, b - 1, r, b, c);
+        fill_rect_dc(arg(0), l, t, l + 1, b, c);
+        fill_rect_dc(arg(0), r - 1, t, r, b, c);
+        return 1;
+    });
+    api(u, "InvertRect", 2, fn (): unsigned long {
+        let l = 0;
+        let t = 0;
+        let r = 0;
+        let b = 0;
+        read_rect(arg(1), &l, &t, &r, &b);
+        if (dc_target(arg(0))) {
+            tinvert(T_OX + l, T_OY + t, T_OX + r, T_OY + b);
+            dc_done();
+        }
+        return 1;
+    });
+    api(u, "DrawFocusRect", 2, fn (): unsigned long { return 1; });
+    api(u, "DrawEdge", 4, fn (): unsigned long {
+        let l = 0;
+        let t = 0;
+        let r = 0;
+        let b = 0;
+        read_rect(arg(1), &l, &t, &r, &b);
+        fill_rect_dc(arg(0), l, t, r, t + 1, 0xffffff);
+        fill_rect_dc(arg(0), l, t, l + 1, b, 0xffffff);
+        fill_rect_dc(arg(0), l, b - 1, r, b, 0x696969);
+        fill_rect_dc(arg(0), r - 1, t, r, b, 0x696969);
+        return 1;
+    });
+    api(u, "DrawIcon", 4, fn (): unsigned long { return 1; });
+    api(u, "DrawIconEx", 9, fn (): unsigned long { return 1; });
+    api(u, "GetSysColor", 1, fn (): unsigned long { return colorref_of_rgb(sys_color((int)arg32(0))); });
+    api(u, "GetSysColorBrush", 1, fn (): unsigned long { return arg(0) + 1; });
+    api(u, "GetSystemMetrics", 1, fn (): unsigned long {
+        switch ((int)arg32(0)) {
+            case 0: return (unsigned long)SCREEN_W;
+            case 1: return (unsigned long)SCREEN_H;
+            case 2: return 17;
+            case 3: return 17;
+            case 4: return 23;
+            case 5: return 1;
+            case 6: return 1;
+            case 7: return 3;
+            case 8: return 3;
+            case 11: return 32;
+            case 12: return 32;
+            case 13: return 32;
+            case 14: return 32;
+            case 15: return 20;
+            case 16: return SCREEN_W;
+            case 17: return SCREEN_H - 40;
+            case 19: return 1;
+            case 23: return 0;
+            case 28: return 112;
+            case 29: return 27;
+            case 30: return 36;
+            case 31: return 22;
+            case 32: return 8;
+            case 33: return 8;
+            case 34: return 36;
+            case 35: return 27;
+            case 36: return 4;
+            case 37: return 4;
+            case 43: return 3;
+            case 49: return 16;
+            case 50: return 16;
+            case 61: return SCREEN_W + 16;
+            case 62: return SCREEN_H - 24;
+            case 75: return 1;
+            case 76: return 0;
+            case 77: return 0;
+            case 78: return (unsigned long)SCREEN_W;
+            case 79: return (unsigned long)SCREEN_H;
+            case 80: return 1;
+            case 81: return 1;
+            case 92: return 4;
+            default: return 0;
+        }
+        return 0;
+    });
+    api(u, "GetSystemMetricsForDpi", 2, fn (): unsigned long { return 0; });
+    for (nm in ["SystemParametersInfoA", "SystemParametersInfoW"]) {
+        api(u, nm, 4, fn (): unsigned long {
+            let act = arg32(0);
+            if (act == 0x30 && arg(2) != 0) write_rect(arg(2), 0, 0, SCREEN_W, SCREEN_H - 40);
+            else if (act == 0x2000 + 0x12 || act == 0x200e) {
+                if (arg(2) != 0) wr32(arg(2), 0);
+            } else if (act == 0x29 && arg(2) != 0) {
+                mem_fill(arg(2), 0, (unsigned long)rd32(arg(2)) > 0 ? (unsigned long)rd32(arg(2)) : (unsigned long)340);
+            } else if (act == 0x1f && arg(2) != 0) {
+                mem_fill(arg(2), 0, API_FN.ends_with("W") ? (unsigned long)92 : (unsigned long)60);
+                wr32(arg(2), 0xfffffff0);
+            } else if (arg(2) != 0 && arg32(1) == 0 && (act & 0xff) < 0x80 && (act == 0x0a || act == 0x5f || act == 0x21 || act == 0x67)) {
+                wr32(arg(2), 0);
+            }
+            return 1;
+        });
+    }
+    for (nm in ["LoadCursorA", "LoadCursorW", "LoadIconA", "LoadIconW"]) {
+        api(u, nm, 2, fn (): unsigned long { return 0x60000 + (arg(1) & 0xffff); });
+    }
+    for (nm in ["LoadImageA", "LoadImageW"]) {
+        api_p(u, nm, 6, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let typ = arg32(2);
+            if (typ != 0) return 0x60000 + (arg(1) & 0xffff);
+            if ((arg32(5) & 0x10) != 0) return load_bitmap_file(arg_text(1, API_P == 1));
+            return load_bitmap_resource(arg(0), arg(1), API_P == 1);
+        });
+    }
+    for (nm in ["LoadBitmapA", "LoadBitmapW"]) {
+        api_p(u, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return load_bitmap_resource(arg(0), arg(1), API_P == 1); });
+    }
+    api(u, "CreateIconIndirect", 1, fn (): unsigned long { return 0x60100; });
+    api(u, "CreateIconFromResourceEx", 7, fn (): unsigned long { return 0x60101; });
+    api(u, "DestroyIcon", 1, fn (): unsigned long { return 1; });
+    api(u, "DestroyCursor", 1, fn (): unsigned long { return 1; });
+    api(u, "CopyImage", 5, fn (): unsigned long { return arg(0); });
+    api(u, "SetCursor", 1, fn (): unsigned long { return 0x60000 + 32512; });
+    api(u, "GetCursor", 0, fn (): unsigned long { return 0x60000 + 32512; });
+    api(u, "ShowCursor", 1, fn (): unsigned long {
+        if (arg32(0) != 0) CURSOR_SHOWN += 1; else CURSOR_SHOWN -= 1;
+        return (unsigned long)CURSOR_SHOWN & 0xffffffff;
+    });
+    api(u, "GetCursorPos", 1, fn (): unsigned long {
+        let sx = 0;
+        let sy = 0;
+        if (win_alive(MAIN_HWND)) screen_origin(MAIN_HWND, &sx, &sy);
+        wr32(arg(0), (unsigned long)(MOUSE_X + sx) & 0xffffffff);
+        wr32(arg(0) + 4, (unsigned long)(MOUSE_Y + sy) & 0xffffffff);
+        return 1;
+    });
+    api(u, "SetCursorPos", 2, fn (): unsigned long { return 1; });
+    api(u, "ClipCursor", 1, fn (): unsigned long { return 1; });
+    api(u, "GetClipCursor", 1, fn (): unsigned long {
+        write_rect(arg(0), 0, 0, SCREEN_W, SCREEN_H);
+        return 1;
+    });
+    api(u, "GetKeyState", 1, fn (): unsigned long {
+        let vk = (int)(arg32(0) & 0xff);
+        return vk_down(vk) ? (unsigned long)0xff80 : (unsigned long)0;
+    });
+    api(u, "GetAsyncKeyState", 1, fn (): unsigned long {
+        let vk = (int)(arg32(0) & 0xff);
+        if (vk == 0xa0 || vk == 0xa1) vk = 0x10;
+        if (vk == 0xa2 || vk == 0xa3) vk = 0x11;
+        if (vk == 0xa4 || vk == 0xa5) vk = 0x12;
+        return vk_down(vk) ? (unsigned long)0x8000 : (unsigned long)0;
+    });
+    api(u, "GetKeyboardState", 1, fn (): unsigned long {
+        for (i, 256) wr8(arg(0) + (unsigned long)i, KEYS[i] != 0 ? (unsigned long)0x80 : (unsigned long)0);
+        return 1;
+    });
+    api(u, "SetKeyboardState", 1, fn (): unsigned long { return 1; });
+    for (nm in ["MapVirtualKeyA", "MapVirtualKeyW", "MapVirtualKeyExA", "MapVirtualKeyExW"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api(u, nm, ex ? 3 : 2, fn (): unsigned long {
+            let code = arg32(0);
+            let t = arg32(1);
+            if (t == 2) {
+                if (code >= 0x41 && code <= 0x5a) return code + 32;
+                if (code >= 0x30 && code <= 0x39) return code;
+                if (code == 0x20) return 0x20;
+                return 0;
+            }
+            return code;
+        });
+    }
+    for (nm in ["VkKeyScanA", "VkKeyScanW"]) {
+        api(u, nm, 1, fn (): unsigned long {
+            let c = arg32(0) & 0xff;
+            if (c >= 97 && c <= 122) return c - 32;
+            if (c >= 65 && c <= 90) return c | 0x100;
+            return c;
+        });
+    }
+    for (nm in ["GetKeyNameTextA", "GetKeyNameTextW"]) {
+        api_p(u, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let sc = (arg32(0) >> 16) & 0xff;
+            let s = "Key " + (string)(long)sc;
+            if (API_P == 1) return put_wstr_buf(arg(1), arg(2), s);
+            return put_cstr_buf(arg(1), arg(2), s);
+        });
+    }
+    api(u, "GetKeyboardLayout", 1, fn (): unsigned long { return 0x04090409; });
+    api(u, "GetKeyboardType", 1, fn (): unsigned long { return arg32(0) == 0 ? (unsigned long)4 : (unsigned long)12; });
+    api(u, "ToAscii", 5, fn (): unsigned long {
+        let vk = arg32(0);
+        if (vk >= 0x41 && vk <= 0x5a) {
+            wr16(arg(3), vk + (vk_down(0x10) ? (unsigned long)0 : (unsigned long)32));
+            return 1;
+        }
+        if ((vk >= 0x30 && vk <= 0x39) || vk == 0x20) {
+            wr16(arg(3), vk);
+            return 1;
+        }
+        return 0;
+    });
+    api(u, "ToUnicode", 6, fn (): unsigned long {
+        let vk = arg32(0);
+        if (vk >= 0x41 && vk <= 0x5a) {
+            wr16(arg(3), vk + (vk_down(0x10) ? (unsigned long)0 : (unsigned long)32));
+            return 1;
+        }
+        if ((vk >= 0x30 && vk <= 0x39) || vk == 0x20) {
+            wr16(arg(3), vk);
+            return 1;
+        }
+        return 0;
+    });
+    for (nm in ["MessageBoxA", "MessageBoxW"]) {
+        api_p(u, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return message_box(arg_text(1, API_P == 1), arg_text(2, API_P == 1), arg32(3)); });
+    }
+    for (nm in ["MessageBoxExA", "MessageBoxExW"]) {
+        api_p(u, nm, 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return message_box(arg_text(1, API_P == 1), arg_text(2, API_P == 1), arg32(3)); });
+    }
+    api(u, "MessageBeep", 1, fn (): unsigned long { return 1; });
+    api(u, "FlashWindow", 2, fn (): unsigned long { return 0; });
+    api(u, "FlashWindowEx", 1, fn (): unsigned long { return 0; });
+    for (nm in ["wsprintfA", "wsprintfW"]) {
+        api_p(u, nm, 0, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            va_from_args(2);
+            let wide = API_P == 1;
+            let s = format_guest(wide ? arg_wstr(1) : arg_str(1), wide);
+            return sprintf_store(arg(0), 1025, s, wide, 1);
+        });
+    }
+    for (nm in ["wvsprintfA", "wvsprintfW"]) {
+        api_p(u, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            va_from_ptr(arg(2));
+            let wide = API_P == 1;
+            let s = format_guest(wide ? arg_wstr(1) : arg_str(1), wide);
+            return sprintf_store(arg(0), 1025, s, wide, 1);
+        });
+    }
+    for (nm in ["CharUpperA", "CharUpperW", "CharLowerA", "CharLowerW"]) {
+        api_p(u, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = arg(0);
+            let up = API_FN.index_of("Upper") >= 0;
+            if (p < 0x10000) {
+                let c = p & 0xffff;
+                if (up && c >= 97 && c <= 122) return c - 32;
+                if (!up && c >= 65 && c <= 90) return c + 32;
+                return c;
+            }
+            if (API_P == 1) write_wstr(p, up ? upper(read_wstr(p, 65536)) : lower(read_wstr(p, 65536)));
+            else write_cstr(p, up ? upper(read_cstr(p, 65536)) : lower(read_cstr(p, 65536)));
+            return p;
+        });
+    }
+    for (nm in ["CharUpperBuffA", "CharUpperBuffW", "CharLowerBuffA", "CharLowerBuffW"]) {
+        api_p(u, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let up = API_FN.index_of("Upper") >= 0;
+            let n = arg32(1);
+            let csz: unsigned long = API_P == 1 ? 2 : 1;
+            for (i, (int)n) {
+                let a = arg(0) + (unsigned long)i * csz;
+                let c = API_P == 1 ? (unsigned long)rd16(a) : (unsigned long)rd8(a);
+                if (up && c >= 97 && c <= 122) c -= 32;
+                if (!up && c >= 65 && c <= 90) c += 32;
+                if (API_P == 1) wr16(a, c); else wr8(a, c);
+            }
+            return n;
+        });
+    }
+    for (nm in ["CharNextA", "CharNextW"]) {
+        api_p(u, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = arg(0);
+            let c = API_P == 1 ? (unsigned long)rd16(p) : (unsigned long)rd8(p);
+            if (c == 0) return p;
+            return p + (API_P == 1 ? (unsigned long)2 : (unsigned long)1);
+        });
+    }
+    for (nm in ["CharPrevA", "CharPrevW"]) {
+        api_p(u, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let step: unsigned long = API_P == 1 ? 2 : 1;
+            if (arg(1) <= arg(0)) return arg(0);
+            return arg(1) - step;
+        });
+    }
+    for (nm in ["IsCharAlphaA", "IsCharAlphaW", "IsCharAlphaNumericA", "IsCharAlphaNumericW", "IsCharUpperA", "IsCharUpperW", "IsCharLowerA", "IsCharLowerW"]) {
+        api(u, nm, 1, fn (): unsigned long {
+            let c = arg32(0) & 0xffff;
+            let up = c >= 65 && c <= 90;
+            let lo = c >= 97 && c <= 122;
+            let dg = c >= 48 && c <= 57;
+            let r = false;
+            if (API_FN.starts_with("IsCharAlphaNumeric")) r = up || lo || dg;
+            else if (API_FN.starts_with("IsCharAlpha")) r = up || lo;
+            else if (API_FN.starts_with("IsCharUpper")) r = up;
+            else r = lo;
+            return r ? (unsigned long)1 : (unsigned long)0;
+        });
+    }
+    for (nm in ["LoadStringA", "LoadStringW"]) {
+        api_p(u, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let id = arg32(1);
+            let mi = resource_module_of(arg(0) == 0 ? MODS[ENTRY_MOD].base : arg(0));
+            let r = find_resource(mi, 6, (id >> 4) + 1, 0, true);
+            if (r == 0) {
+                if (arg32(3) > 0) {
+                    if (API_P == 1) wr16(arg(2), 0); else wr8(arg(2), 0);
+                }
+                return 0;
+            }
+            let p = resource_data(mi, r);
+            for (i, (int)(id & 15)) p += (unsigned long)(rd16(p) + 1) * 2;
+            let n = rd16(p);
+            if (API_P == 1 && arg32(3) == 0) {
+                wrptr(arg(2), p + 2);
+                return (unsigned long)n;
+            }
+            let s = read_wstr_n(p + 2, (long)n);
+            if (API_P == 1) return put_wstr_buf(arg(2), arg32(3), s);
+            return put_cstr_buf(arg(2), arg32(3), utf8_to_ansi(s));
+        });
+    }
+    for (nm in ["LoadMenuIndirectA", "LoadMenuIndirectW"]) {
+        api(u, nm, 1, fn (): unsigned long { return 0x70000; });
+    }
+    for (nm in ["LoadMenuA", "LoadMenuW", "CreateMenu", "CreatePopupMenu", "GetMenu", "GetSystemMenu", "GetSubMenu"]) {
+        let n = nm == "CreateMenu" || nm == "CreatePopupMenu" ? 0 : (nm == "GetMenu" ? 1 : 2);
+        api(u, nm, n, fn (): unsigned long { return 0x70000; });
+    }
+    for (nm in ["SetMenu", "DrawMenuBar", "DestroyMenu", "EnableMenuItem", "CheckMenuItem", "DeleteMenu", "RemoveMenu", "AppendMenuA", "AppendMenuW", "InsertMenuA", "InsertMenuW", "ModifyMenuA", "ModifyMenuW", "TrackPopupMenu", "TrackPopupMenuEx", "SetMenuItemInfoA", "SetMenuItemInfoW", "InsertMenuItemA", "InsertMenuItemW", "CheckMenuRadioItem", "GetMenuItemCount", "GetMenuState", "GetMenuItemInfoA", "GetMenuItemInfoW", "SetMenuInfo", "GetMenuInfo"]) {
+        let n = 2;
+        if (nm == "DrawMenuBar" || nm == "DestroyMenu" || nm == "GetMenuItemCount") n = 1;
+        else if (nm == "EnableMenuItem" || nm == "CheckMenuItem" || nm == "DeleteMenu" || nm == "RemoveMenu" || nm == "GetMenuState") n = 3;
+        else if (nm.starts_with("AppendMenu")) n = 4;
+        else if (nm.starts_with("InsertMenu") && nm.index_of("Item") < 0) n = 5;
+        else if (nm.starts_with("ModifyMenu")) n = 5;
+        else if (nm == "TrackPopupMenu") n = 7;
+        else if (nm == "TrackPopupMenuEx") n = 6;
+        else if (nm.index_of("MenuItemInfo") >= 0 || nm.starts_with("InsertMenuItem")) n = 4;
+        else if (nm == "CheckMenuRadioItem") n = 5;
+        api(u, nm, n, fn (): unsigned long { return API_FN == "GetMenuItemCount" ? (unsigned long)0 : (unsigned long)1; });
+    }
+    for (nm in ["LoadAcceleratorsA", "LoadAcceleratorsW", "CreateAcceleratorTableA", "CreateAcceleratorTableW"]) {
+        api(u, nm, 2, fn (): unsigned long { return 0x71000; });
+    }
+    api(u, "DestroyAcceleratorTable", 1, fn (): unsigned long { return 1; });
+    for (nm in ["DialogBoxParamA", "DialogBoxParamW", "DialogBoxIndirectParamA", "DialogBoxIndirectParamW"]) {
+        api(u, nm, 5, fn (): unsigned long {
+            con_log("[dialog] modal dialogs are not supported (returns IDCANCEL)");
+            return 2;
+        });
+    }
+    for (nm in ["CreateDialogParamA", "CreateDialogParamW", "CreateDialogIndirectParamA", "CreateDialogIndirectParamW"]) {
+        api(u, nm, 5, fn (): unsigned long { return 0; });
+    }
+    api(u, "EndDialog", 2, fn (): unsigned long { return 1; });
+    for (nm in ["SetDlgItemTextA", "SetDlgItemTextW"]) {
+        api_p(u, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            for (c in WIN_ORDER) {
+                if (win_alive(c) && WINS[c].parent == arg(0) && WINS[c].id == arg32(1)) window_text_set(c, arg_text(2, API_P == 1));
+            }
+            return 1;
+        });
+    }
+    for (nm in ["GetDlgItemTextA", "GetDlgItemTextW"]) {
+        api_p(u, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            for (c in WIN_ORDER) {
+                if (win_alive(c) && WINS[c].parent == arg(0) && WINS[c].id == arg32(1)) {
+                    if (API_P == 1) return put_wstr_buf(arg(2), arg(3), WINS[c].title);
+                    return put_cstr_buf(arg(2), arg(3), utf8_to_ansi(WINS[c].title));
+                }
+            }
+            return 0;
+        });
+    }
+    api(u, "SetDlgItemInt", 4, fn (): unsigned long { return 1; });
+    api(u, "GetDlgItemInt", 4, fn (): unsigned long { return 0; });
+    api(u, "CheckDlgButton", 3, fn (): unsigned long { return 1; });
+    api(u, "IsDlgButtonChecked", 2, fn (): unsigned long { return 0; });
+    for (nm in ["SendDlgItemMessageA", "SendDlgItemMessageW"]) {
+        api(u, nm, 5, fn (): unsigned long { return 0; });
+    }
+    api(u, "EnumDisplaySettingsA", 3, fn (): unsigned long { return enum_display(arg32(1), arg(2), false); });
+    api(u, "EnumDisplaySettingsW", 3, fn (): unsigned long { return enum_display(arg32(1), arg(2), true); });
+    api(u, "EnumDisplaySettingsExA", 4, fn (): unsigned long { return enum_display(arg32(1), arg(2), false); });
+    api(u, "EnumDisplaySettingsExW", 4, fn (): unsigned long { return enum_display(arg32(1), arg(2), true); });
+    for (nm in ["ChangeDisplaySettingsA", "ChangeDisplaySettingsW"]) {
+        api(u, nm, 2, fn (): unsigned long { return 0; });
+    }
+    for (nm in ["ChangeDisplaySettingsExA", "ChangeDisplaySettingsExW"]) {
+        api(u, nm, 5, fn (): unsigned long { return 0; });
+    }
+    for (nm in ["EnumDisplayDevicesA", "EnumDisplayDevicesW"]) {
+        api_p(u, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (arg32(1) > 0) return 0;
+            let p = arg(2);
+            let w = API_P == 1;
+            if (w) {
+                write_wstr(p + 4, "\\\\.\\DISPLAY1");
+                write_wstr(p + 68, "Nexa Display");
+                wr32(p + 324, 5);
+            } else {
+                write_cstr(p + 4, "\\\\.\\DISPLAY1");
+                write_cstr(p + 36, "Nexa Display");
+                wr32(p + 164, 5);
+            }
+            return 1;
+        });
+    }
+    api(u, "MonitorFromWindow", 2, fn (): unsigned long { return 0x72000; });
+    api(u, "MonitorFromPoint", 3, fn (): unsigned long { return 0x72000; });
+    api(u, "MonitorFromRect", 2, fn (): unsigned long { return 0x72000; });
+    for (nm in ["GetMonitorInfoA", "GetMonitorInfoW"]) {
+        api(u, nm, 2, fn (): unsigned long {
+            let p = arg(1);
+            write_rect(p + 4, 0, 0, SCREEN_W, SCREEN_H);
+            write_rect(p + 20, 0, 0, SCREEN_W, SCREEN_H - 40);
+            wr32(p + 36, 1);
+            return 1;
+        });
+    }
+    api(u, "EnumDisplayMonitors", 4, fn (): unsigned long {
+        let r = heap_alloc(16, true);
+        write_rect(r, 0, 0, SCREEN_W, SCREEN_H);
+        call_guest4(arg(2), 0x72000, 0, r, arg(3));
+        return 1;
+    });
+    api(u, "SetProcessDPIAware", 0, fn (): unsigned long { return 1; });
+    api(u, "SetProcessDpiAwarenessContext", 1, fn (): unsigned long { return 1; });
+    api(u, "SetThreadDpiAwarenessContext", 1, fn (): unsigned long { return 0; });
+    api(u, "GetDpiForWindow", 1, fn (): unsigned long { return 96; });
+    api(u, "GetDpiForSystem", 0, fn (): unsigned long { return 96; });
+    api(u, "IsProcessDPIAware", 0, fn (): unsigned long { return 1; });
+    api(u, "RegisterRawInputDevices", 3, fn (): unsigned long { return 1; });
+    api(u, "GetRawInputData", 5, fn (): unsigned long { return 0xffffffff; });
+    api(u, "RegisterTouchWindow", 2, fn (): unsigned long { return 1; });
+    api(u, "TrackMouseEvent", 1, fn (): unsigned long { return 1; });
+    api(u, "GetDoubleClickTime", 0, fn (): unsigned long { return 500; });
+    api(u, "SetWindowsHookExA", 4, fn (): unsigned long { return 0x73000; });
+    api(u, "SetWindowsHookExW", 4, fn (): unsigned long { return 0x73000; });
+    api(u, "UnhookWindowsHookEx", 1, fn (): unsigned long { return 1; });
+    api(u, "CallNextHookEx", 4, fn (): unsigned long { return 0; });
+    api(u, "OpenClipboard", 1, fn (): unsigned long {
+        CLIP_OPEN = true;
+        return 1;
+    });
+    api(u, "CloseClipboard", 0, fn (): unsigned long {
+        CLIP_OPEN = false;
+        return 1;
+    });
+    api(u, "EmptyClipboard", 0, fn (): unsigned long {
+        CLIP_TEXT = "";
+        return 1;
+    });
+    api(u, "IsClipboardFormatAvailable", 1, fn (): unsigned long { return len(CLIP_TEXT) > 0 && (arg32(0) == 1 || arg32(0) == 13) ? (unsigned long)1 : (unsigned long)0; });
+    api(u, "GetClipboardData", 1, fn (): unsigned long {
+        if (len(CLIP_TEXT) == 0) return 0;
+        let wide = arg32(0) == 13;
+        let p = heap_alloc((unsigned long)(len(CLIP_TEXT) + 1) * 2, true);
+        if (wide) write_wstr(p, CLIP_TEXT); else write_cstr(p, utf8_to_ansi(CLIP_TEXT));
+        return p;
+    });
+    api(u, "SetClipboardData", 2, fn (): unsigned long {
+        if (arg(1) == 0) return 0;
+        CLIP_TEXT = arg32(0) == 13 ? read_wstr(arg(1), 1 << 20) : ansi_to_utf8(read_cstr(arg(1), 1 << 20));
+        return arg(1);
+    });
+    api(u, "EnumWindows", 2, fn (): unsigned long {
+        for (h in WIN_ORDER) {
+            if (!win_alive(h) || is_child(WINS[h])) continue;
+            if ((call_guest2(arg(0), h, arg(1)) & 0xffffffff) == 0) break;
+        }
+        return 1;
+    });
+    api(u, "EnumChildWindows", 3, fn (): unsigned long {
+        for (h in WIN_ORDER) {
+            if (!win_alive(h) || WINS[h].parent != arg(0)) continue;
+            if ((call_guest2(arg(1), h, arg(2)) & 0xffffffff) == 0) break;
+        }
+        return 1;
+    });
+    api(u, "EnumThreadWindows", 3, fn (): unsigned long { return 1; });
+    api(u, "SetRect", 5, fn (): unsigned long {
+        write_rect(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)));
+        return 1;
+    });
+    api(u, "SetRectEmpty", 1, fn (): unsigned long {
+        write_rect(arg(0), 0, 0, 0, 0);
+        return 1;
+    });
+    api(u, "CopyRect", 2, fn (): unsigned long {
+        mem_copy(arg(0), arg(1), 16);
+        return 1;
+    });
+    api(u, "IsRectEmpty", 1, fn (): unsigned long {
+        let l = 0;
+        let t = 0;
+        let r = 0;
+        let b = 0;
+        read_rect(arg(0), &l, &t, &r, &b);
+        return r <= l || b <= t ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(u, "EqualRect", 2, fn (): unsigned long {
+        for (i, 4) {
+            if (rd32(arg(0) + (unsigned long)(i * 4)) != rd32(arg(1) + (unsigned long)(i * 4))) return 0;
+        }
+        return 1;
+    });
+    api(u, "InflateRect", 3, fn (): unsigned long {
+        let l = 0;
+        let t = 0;
+        let r = 0;
+        let b = 0;
+        read_rect(arg(0), &l, &t, &r, &b);
+        let dx = (int)sx32(arg(1));
+        let dy = (int)sx32(arg(2));
+        write_rect(arg(0), l - dx, t - dy, r + dx, b + dy);
+        return 1;
+    });
+    api(u, "OffsetRect", 3, fn (): unsigned long {
+        let l = 0;
+        let t = 0;
+        let r = 0;
+        let b = 0;
+        read_rect(arg(0), &l, &t, &r, &b);
+        let dx = (int)sx32(arg(1));
+        let dy = (int)sx32(arg(2));
+        write_rect(arg(0), l + dx, t + dy, r + dx, b + dy);
+        return 1;
+    });
+    api(u, "PtInRect", 0, fn (): unsigned long {
+        // PtInRect(const RECT*, POINT) - POINT is passed by value (8 bytes)
+        let l = 0;
+        let t = 0;
+        let r = 0;
+        let b = 0;
+        read_rect(arg(0), &l, &t, &r, &b);
+        let x = 0;
+        let y = 0;
+        if (PE64) {
+            x = (int)sx32(arg(1) & 0xffffffff);
+            y = (int)sx32(arg(1) >> 32);
+        } else {
+            x = (int)sx32(arg(1));
+            y = (int)sx32(arg(2));
+            R[4] = R[4];
+        }
+        return x >= l && x < r && y >= t && y < b ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(u, "IntersectRect", 3, fn (): unsigned long {
+        let al = 0;
+        let at = 0;
+        let ar = 0;
+        let ab = 0;
+        let bl = 0;
+        let bt = 0;
+        let br = 0;
+        let bb = 0;
+        read_rect(arg(1), &al, &at, &ar, &ab);
+        read_rect(arg(2), &bl, &bt, &br, &bb);
+        let l = al > bl ? al : bl;
+        let t = at > bt ? at : bt;
+        let r = ar < br ? ar : br;
+        let b = ab < bb ? ab : bb;
+        if (r <= l || b <= t) {
+            write_rect(arg(0), 0, 0, 0, 0);
+            return 0;
+        }
+        write_rect(arg(0), l, t, r, b);
+        return 1;
+    });
+    api(u, "UnionRect", 3, fn (): unsigned long {
+        let al = 0;
+        let at = 0;
+        let ar = 0;
+        let ab = 0;
+        let bl = 0;
+        let bt = 0;
+        let br = 0;
+        let bb = 0;
+        read_rect(arg(1), &al, &at, &ar, &ab);
+        read_rect(arg(2), &bl, &bt, &br, &bb);
+        write_rect(arg(0), al < bl ? al : bl, at < bt ? at : bt, ar > br ? ar : br, ab > bb ? ab : bb);
+        return 1;
+    });
+    api(u, "ScrollWindow", 5, fn (): unsigned long {
+        mark_dirty(arg(0), true);
+        return 1;
+    });
+    api(u, "ScrollWindowEx", 8, fn (): unsigned long {
+        mark_dirty(arg(0), true);
+        return 1;
+    });
+    api(u, "SetScrollInfo", 4, fn (): unsigned long { return 0; });
+    api(u, "GetScrollInfo", 3, fn (): unsigned long { return 0; });
+    api(u, "SetScrollPos", 4, fn (): unsigned long { return 0; });
+    api(u, "GetScrollPos", 2, fn (): unsigned long { return 0; });
+    api(u, "SetScrollRange", 5, fn (): unsigned long { return 1; });
+    api(u, "ShowScrollBar", 3, fn (): unsigned long { return 1; });
+    api(u, "EnableScrollBar", 3, fn (): unsigned long { return 1; });
+    api(u, "CreateCaret", 4, fn (): unsigned long { return 1; });
+    api(u, "DestroyCaret", 0, fn (): unsigned long { return 1; });
+    api(u, "ShowCaret", 1, fn (): unsigned long { return 1; });
+    api(u, "HideCaret", 1, fn (): unsigned long { return 1; });
+    api(u, "SetCaretPos", 2, fn (): unsigned long { return 1; });
+    api(u, "GetLastActivePopup", 1, fn (): unsigned long { return arg(0); });
+    api(u, "GetTopWindow", 1, fn (): unsigned long { return MAIN_HWND; });
+    api(u, "LockWindowUpdate", 1, fn (): unsigned long { return 1; });
+    api(u, "OpenIcon", 1, fn (): unsigned long { return 1; });
+    api(u, "CloseWindow", 1, fn (): unsigned long { return 1; });
+    api(u, "AnimateWindow", 3, fn (): unsigned long {
+        show_window(arg(0), (arg32(2) & 0x10000) != 0 ? (unsigned long)0 : (unsigned long)5);
+        return 1;
+    });
+    api(u, "UpdateLayeredWindow", 9, fn (): unsigned long { return 1; });
+    api(u, "SetLayeredWindowAttributes", 4, fn (): unsigned long { return 1; });
+    api(u, "GetUserObjectInformationW", 5, fn (): unsigned long { return 0; });
+    api(u, "GetProcessWindowStation", 0, fn (): unsigned long { return 0x74000; });
+    api(u, "AllowSetForegroundWindow", 1, fn (): unsigned long { return 1; });
+    api(u, "LockSetForegroundWindow", 1, fn (): unsigned long { return 1; });
+    api(u, "SetWindowRgn", 3, fn (): unsigned long { return 1; });
+    api(u, "GetWindowRgn", 2, fn (): unsigned long { return 0; });
+    api(u, "ShowOwnedPopups", 2, fn (): unsigned long { return 1; });
+    api(u, "SetWindowContextHelpId", 2, fn (): unsigned long { return 1; });
+    api(u, "DisableProcessWindowsGhosting", 0, fn (): unsigned long { return 0; });
+    api(u, "ChangeWindowMessageFilterEx", 4, fn (): unsigned long { return 1; });
+    api(u, "ChangeWindowMessageFilter", 2, fn (): unsigned long { return 1; });
+    api(u, "RegisterDeviceNotificationW", 3, fn (): unsigned long { return 0x75000; });
+    api(u, "UnregisterDeviceNotification", 1, fn (): unsigned long { return 1; });
+    api(u, "RegisterPowerSettingNotification", 3, fn (): unsigned long { return 0x75001; });
+    api(u, "GetGUIThreadInfo", 2, fn (): unsigned long { return 0; });
+    api(u, "AttachThreadInput", 3, fn (): unsigned long { return 1; });
+    api(u, "keybd_event", 4, fn (): unsigned long { return 0; });
+    api(u, "mouse_event", 5, fn (): unsigned long { return 0; });
+    api(u, "SendInput", 3, fn (): unsigned long { return arg32(0); });
+    api(u, "BlockInput", 1, fn (): unsigned long { return 1; });
+    api(u, "ExitWindowsEx", 2, fn (): unsigned long { return 0; });
+    api(u, "GetWindowInfo", 2, fn (): unsigned long {
+        let h = arg(0);
+        if (!win_alive(h)) return 0;
+        let w = WINS[h];
+        let p = arg(1);
+        mem_fill(p, 0, 60);
+        wr32(p, 60);
+        write_rect(p + 4, w.x, w.y, w.x + w.w, w.y + w.h);
+        let sx = 0;
+        let sy = 0;
+        screen_origin(h, &sx, &sy);
+        write_rect(p + 20, sx, sy, sx + client_w(w), sy + client_h(w));
+        wr32(p + 36, w.style);
+        wr32(p + 40, w.exstyle);
+        return 1;
+    });
+    api(u, "GetTitleBarInfo", 2, fn (): unsigned long { return 0; });
+    api(u, "GetComboBoxInfo", 2, fn (): unsigned long { return 0; });
+    api(u, "DefDlgProcA", 4, fn (): unsigned long { return def_window_proc(arg(0), arg32(1), arg(2), arg(3), false); });
+    api(u, "DefDlgProcW", 4, fn (): unsigned long { return def_window_proc(arg(0), arg32(1), arg(2), arg(3), true); });
+    api(u, "DefFrameProcA", 5, fn (): unsigned long { return def_window_proc(arg(0), arg32(2), arg(3), arg(4), false); });
+    api(u, "DefMDIChildProcA", 4, fn (): unsigned long { return def_window_proc(arg(0), arg32(1), arg(2), arg(3), false); });
+}
+
+let WIN_PROPS: map[string]unsigned long;
+
+fn enum_display(mode: unsigned long, p: unsigned long, wide: bool): unsigned long {
+    let ws: []int = [640, 800, 1024, 1280, 1280, 1920];
+    let hs: []int = [480, 600, 768, 720, 1024, 1080];
+    let idx = (int)mode;
+    if (mode == 0xffffffff || mode == 0xfffffffe) idx = 3;
+    else if (idx >= len(ws) * 2) return 0;
+    let bpp = idx >= len(ws) ? 16 : 32;
+    let k = idx % len(ws);
+    let base: unsigned long = wide ? 64 : 32;
+    // DEVMODE: dmSize @ base+4, dmFields @ base+8, dmBitsPerPel @ base+72, width +76, height +80, freq +92
+    wr16(p + base + 4, wide ? (unsigned long)220 : (unsigned long)156);
+    wr32(p + base + 8, 0x5c0000);
+    wr32(p + base + 72, (unsigned long)bpp);
+    wr32(p + base + 76, (unsigned long)ws[k]);
+    wr32(p + base + 80, (unsigned long)hs[k]);
+    wr32(p + base + 92, 60);
+    return 1;
+}
+
+fn reg_gdi32() {
+    let g = "gdi32";
+    api(g, "GetStockObject", 1, fn (): unsigned long {
+        let i = (int)arg32(0);
+        if (i < 0 || i >= len(STOCK)) return 0;
+        return STOCK[i];
+    });
+    api(g, "CreateSolidBrush", 1, fn (): unsigned long { return new_brush(rgb_of_colorref(arg32(0)), 0); });
+    api(g, "CreateHatchBrush", 2, fn (): unsigned long { return new_brush(rgb_of_colorref(arg32(1)), 0); });
+    api(g, "CreatePatternBrush", 1, fn (): unsigned long { return new_brush(0x808080, 0); });
+    api(g, "CreateBrushIndirect", 1, fn (): unsigned long {
+        let st = (int)rd32(arg(0));
+        return new_brush(rgb_of_colorref((unsigned long)rd32(arg(0) + 4)), st == 1 ? 1 : 0);
+    });
+    api(g, "CreatePen", 3, fn (): unsigned long { return new_pen(rgb_of_colorref(arg32(2)), (int)arg32(0) & 0xf, (int)arg32(1)); });
+    api(g, "CreatePenIndirect", 1, fn (): unsigned long { return new_pen(rgb_of_colorref((unsigned long)rd32(arg(0) + 12)), (int)rd32(arg(0)) & 0xf, (int)rd32(arg(0) + 4)); });
+    api(g, "ExtCreatePen", 5, fn (): unsigned long { return new_pen(rgb_of_colorref((unsigned long)rd32(arg(2) + 4)), (int)arg32(0) & 0xf, (int)arg32(1)); });
+    for (nm in ["CreateFontA", "CreateFontW"]) {
+        api_p(g, nm, 14, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return new_font((int)sx32(arg(0)), (int)arg32(4), arg_text(13, API_P == 1)); });
+    }
+    for (nm in ["CreateFontIndirectA", "CreateFontIndirectW", "CreateFontIndirectExW"]) {
+        api_p(g, nm, 1, nm.ends_with("A") ? 0 : 1, fn (): unsigned long {
+            let p = arg(0);
+            let face = API_P == 1 ? read_wstr(p + 28, 32) : read_cstr(p + 28, 32);
+            return new_font((int)sx32((unsigned long)rd32(p)), (int)rd32(p + 16), face);
+        });
+    }
+    api(g, "DeleteObject", 1, fn (): unsigned long {
+        let h = arg(0);
+        if (GOBJS.has(h) && !GOBJS[h].stock) {
+            if (GOBJS[h].bits != 0) heap_free(GOBJS[h].bits);
+            GOBJS.remove(h);
+        }
+        return 1;
+    });
+    api(g, "SelectObject", 2, fn (): unsigned long {
+        let hdc = arg(0);
+        let h = arg(1);
+        if (!DCS.has(hdc)) return 0;
+        if (!GOBJS.has(h)) {
+            if (h != 0 && h < 0x10000) return 1;
+            return 0;
+        }
+        let d = &DCS[hdc];
+        let k = GOBJS[h].kind;
+        let old: unsigned long = 0;
+        if (k == GO_BRUSH) {
+            old = d.brush;
+            d.brush = h;
+        } else if (k == GO_PEN) {
+            old = d.pen;
+            d.pen = h;
+        } else if (k == GO_FONT) {
+            old = d.font;
+            d.font = h;
+        } else if (k == GO_BITMAP) {
+            old = d.bitmap;
+            d.bitmap = h;
+        } else {
+            old = h;
+        }
+        return old;
+    });
+    api(g, "GetCurrentObject", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        let d = DCS[arg(0)];
+        let t = arg32(1);
+        if (t == 1) return d.pen;
+        if (t == 2) return d.brush;
+        if (t == 6) return d.font;
+        if (t == 7) return d.bitmap;
+        return 0;
+    });
+    for (nm in ["GetObjectA", "GetObjectW"]) {
+        api_p(g, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let h = arg(0);
+            let n = arg32(1);
+            let p = arg(2);
+            if (!GOBJS.has(h)) return 0;
+            let o = GOBJS[h];
+            if (o.kind == GO_BITMAP) {
+                let sz: unsigned long = PE64 ? 32 : 24;
+                if (o.bits != 0 && n >= sz + 60) sz = sz + 60;
+                if (p == 0) return sz;
+                mem_fill(p, 0, n < sz ? n : sz);
+                wr32(p + 4, (unsigned long)o.w);
+                wr32(p + 8, (unsigned long)o.h);
+                wr32(p + 12, (unsigned long)dib_stride(o.w, o.bpp));
+                wr16(p + 16, 1);
+                wr16(p + 18, (unsigned long)o.bpp);
+                if (o.bits != 0 && n >= (PE64 ? (unsigned long)32 : (unsigned long)24)) wrptr(p + (PE64 ? (unsigned long)24 : (unsigned long)20), o.bits);
+                if (n >= sz && sz > 32) {
+                    let bh = p + (PE64 ? (unsigned long)32 : (unsigned long)24);
+                    wr32(bh, 40);
+                    wr32(bh + 4, (unsigned long)o.w);
+                    wr32(bh + 8, o.topdown ? (unsigned long)(0 - o.h) & 0xffffffff : (unsigned long)o.h);
+                    wr16(bh + 12, 1);
+                    wr16(bh + 14, (unsigned long)o.bpp);
+                }
+                return n < sz ? n : sz;
+            }
+            if (o.kind == GO_BRUSH) {
+                if (p == 0) return 12;
+                wr32(p, o.style == 1 ? (unsigned long)1 : (unsigned long)0);
+                wr32(p + 4, colorref_of_rgb(o.color));
+                return 12;
+            }
+            if (o.kind == GO_PEN) {
+                if (p == 0) return 16;
+                wr32(p, (unsigned long)o.style);
+                wr32(p + 4, (unsigned long)o.width);
+                wr32(p + 12, colorref_of_rgb(o.color));
+                return 16;
+            }
+            if (o.kind == GO_FONT) {
+                let sz: unsigned long = API_P == 1 ? 92 : 60;
+                if (p == 0) return sz;
+                mem_fill(p, 0, n < sz ? n : sz);
+                wr32(p, (unsigned long)o.height & 0xffffffff);
+                wr32(p + 16, (unsigned long)o.weight);
+                if (n >= sz) {
+                    if (API_P == 1) write_wstr(p + 28, o.face); else write_cstr(p + 28, o.face);
+                }
+                return sz;
+            }
+            return 0;
+        });
+    }
+    api(g, "GetObjectType", 1, fn (): unsigned long {
+        let h = arg(0);
+        if (DCS.has(h)) return DCS[h].bitmap != 0 && DCS[h].hwnd == 0 ? (unsigned long)10 : (unsigned long)3;
+        if (!GOBJS.has(h)) return 0;
+        let k = GOBJS[h].kind;
+        if (k == GO_PEN) return 1;
+        if (k == GO_BRUSH) return 2;
+        if (k == GO_FONT) return 6;
+        if (k == GO_BITMAP) return 7;
+        return 5;
+    });
+    api(g, "CreateCompatibleDC", 1, fn (): unsigned long { return new_dc(0); });
+    for (nm in ["CreateDCA", "CreateDCW", "CreateICA", "CreateICW"]) {
+        api(g, nm, 4, fn (): unsigned long { return new_dc(MAIN_HWND); });
+    }
+    api(g, "DeleteDC", 1, fn (): unsigned long {
+        DCS.remove(arg(0));
+        return 1;
+    });
+    api(g, "SaveDC", 1, fn (): unsigned long { return 1; });
+    api(g, "RestoreDC", 2, fn (): unsigned long { return 1; });
+    api(g, "CreateCompatibleBitmap", 3, fn (): unsigned long { return new_bitmap((int)sx32(arg(1)), (int)sx32(arg(2)), 32); });
+    api(g, "CreateDiscardableBitmap", 3, fn (): unsigned long { return new_bitmap((int)sx32(arg(1)), (int)sx32(arg(2)), 32); });
+    api(g, "CreateBitmap", 5, fn (): unsigned long {
+        let w = (int)sx32(arg(0));
+        let h = (int)sx32(arg(1));
+        let bpp = (int)arg32(3);
+        let b = new_bitmap(w, h, bpp == 1 ? 1 : 32);
+        if (arg(4) != 0) {
+            let stride = bpp == 1 ? ((w + 15) / 16) * 2 : ((w * bpp + 15) / 16) * 2;
+            let o = &GOBJS[b];
+            for (y, h) {
+                for (x, w) {
+                    let p = arg(4) + (unsigned long)(y * stride);
+                    let c = 0;
+                    if (bpp == 1) c = ((rd8(p + (unsigned long)(x / 8)) >> (unsigned int)(7 - (x & 7))) & 1) != 0 ? 0xffffff : 0;
+                    else if (bpp == 32) c = (int)((unsigned long)rd32(p + (unsigned long)(x * 4)) & 0xffffff);
+                    else if (bpp == 24) c = (int)(rd8(p + (unsigned long)(x * 3)) | (rd8(p + (unsigned long)(x * 3 + 1)) << 8) | (rd8(p + (unsigned long)(x * 3 + 2)) << 16));
+                    o.px[y * w + x] = c;
+                }
+            }
+        }
+        return b;
+    });
+    api(g, "CreateBitmapIndirect", 1, fn (): unsigned long { return new_bitmap((int)rd32(arg(0) + 4), (int)rd32(arg(0) + 8), 32); });
+    api(g, "CreateDIBSection", 6, fn (): unsigned long { return create_dib_section(arg(1), arg(3)); });
+    api(g, "CreateDIBitmap", 6, fn (): unsigned long {
+        let bh = arg(1);
+        let w = (int)sx32((unsigned long)rd32(bh + 4));
+        let h = (int)sx32((unsigned long)rd32(bh + 8));
+        let b = new_bitmap(w, h < 0 ? 0 - h : h, 32);
+        if ((arg32(2) & 4) != 0 && arg(3) != 0 && arg(4) != 0) bitmap_from_dib(b, arg(3), arg(4));
+        return b;
+    });
+    api(g, "SetDIBits", 7, fn (): unsigned long {
+        bitmap_from_dib(arg(1), arg(4), arg(5));
+        return arg32(3);
+    });
+    api(g, "GetDIBits", 7, fn (): unsigned long { return get_dibits(arg(1), (int)arg32(2), (int)arg32(3), arg(4), arg(5)); });
+    api(g, "GetBitmapBits", 3, fn (): unsigned long {
+        if (!GOBJS.has(arg(0))) return 0;
+        let o = GOBJS[arg(0)];
+        let n = (int)arg32(1) / 4;
+        let _m1 = n < len(o.px) ? n : len(o.px);
+        for (i, _m1) wr32(arg(2) + (unsigned long)(i * 4), (unsigned long)o.px[i]);
+        return arg32(1);
+    });
+    api(g, "SetBitmapBits", 3, fn (): unsigned long {
+        if (!GOBJS.has(arg(0))) return 0;
+        let o = &GOBJS[arg(0)];
+        let n = (int)arg32(1) / 4;
+        let _m2 = n < len(o.px) ? n : len(o.px);
+        for (i, _m2) o.px[i] = (int)((unsigned long)rd32(arg(2) + (unsigned long)(i * 4)) & 0xffffff);
+        return arg32(1);
+    });
+    api(g, "GetBitmapDimensionEx", 2, fn (): unsigned long { return 0; });
+    api(g, "SetDIBColorTable", 4, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        let b = DCS[arg(0)].bitmap;
+        if (!GOBJS.has(b)) return 0;
+        let o = &GOBJS[b];
+        let start = (int)arg32(1);
+        let n = (int)arg32(2);
+        while (len(o.pal) < start + n) o.pal.push(0);
+        for (i, n) o.pal[start + i] = (int)((unsigned long)rd32(arg(3) + (unsigned long)(i * 4)) & 0xffffff);
+        return (unsigned long)n;
+    });
+    api(g, "GetDIBColorTable", 4, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        let b = DCS[arg(0)].bitmap;
+        if (!GOBJS.has(b)) return 0;
+        let o = GOBJS[b];
+        let start = (int)arg32(1);
+        let n = 0;
+        for (i, (int)arg32(2)) {
+            if (start + i >= len(o.pal)) break;
+            wr32(arg(3) + (unsigned long)(i * 4), (unsigned long)o.pal[start + i]);
+            n += 1;
+        }
+        return (unsigned long)n;
+    });
+    api(g, "BitBlt", 9, fn (): unsigned long {
+        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg32(8), -1);
+        return 1;
+    });
+    api(g, "StretchBlt", 11, fn (): unsigned long {
+        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), arg32(10), -1);
+        return 1;
+    });
+    api(g, "TransparentBlt", 11, fn (): unsigned long {
+        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), 0xcc0020, rgb_of_colorref(arg32(10)));
+        return 1;
+    });
+    api(g, "AlphaBlend", 11, fn (): unsigned long {
+        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), 0xcc0020, -1);
+        return 1;
+    });
+    api(g, "MaskBlt", 12, fn (): unsigned long {
+        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(3)), (int)sx32(arg(4)), 0xcc0020, -1);
+        return 1;
+    });
+    api(g, "PatBlt", 6, fn (): unsigned long {
+        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), 0, 0, 0, 0, 0, arg32(5), -1);
+        return 1;
+    });
+    api(g, "StretchDIBits", 13, fn (): unsigned long {
+        return stretch_dibits(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), (int)sx32(arg(5)), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), arg(9), arg(10), arg32(12), true);
+    });
+    api(g, "SetDIBitsToDevice", 12, fn (): unsigned long {
+        // (hdc, xDest, yDest, w, h, xSrc, ySrc, StartScan, cLines, bits, bmi, usage)
+        let w = (int)sx32(arg(3));
+        let h = (int)sx32(arg(4));
+        stretch_dibits(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), w, h, (int)sx32(arg(5)), (int)sx32(arg(6)), w, h, arg(9), arg(10), 0xcc0020, true);
+        return arg32(8);
+    });
+    api(g, "SetPixel", 4, fn (): unsigned long {
+        if (dc_target(arg(0))) {
+            tpx_set(T_OX + (int)sx32(arg(1)), T_OY + (int)sx32(arg(2)), rgb_of_colorref(arg32(3)));
+            dc_done();
+        }
+        return arg32(3);
+    });
+    api(g, "SetPixelV", 4, fn (): unsigned long {
+        if (dc_target(arg(0))) {
+            tpx_set(T_OX + (int)sx32(arg(1)), T_OY + (int)sx32(arg(2)), rgb_of_colorref(arg32(3)));
+            dc_done();
+        }
+        return 1;
+    });
+    api(g, "GetPixel", 3, fn (): unsigned long {
+        if (!dc_target(arg(0))) return 0xffffffff;
+        return colorref_of_rgb(tpx_get(T_OX + (int)sx32(arg(1)), T_OY + (int)sx32(arg(2))));
+    });
+    api(g, "MoveToEx", 4, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        let d = &DCS[arg(0)];
+        if (arg(3) != 0) {
+            wr32(arg(3), (unsigned long)d.px & 0xffffffff);
+            wr32(arg(3) + 4, (unsigned long)d.py & 0xffffffff);
+        }
+        d.px = (int)sx32(arg(1));
+        d.py = (int)sx32(arg(2));
+        return 1;
+    });
+    api(g, "LineTo", 3, fn (): unsigned long {
+        let hdc = arg(0);
+        if (!DCS.has(hdc)) return 0;
+        let d = DCS[hdc];
+        let x = (int)sx32(arg(1));
+        let y = (int)sx32(arg(2));
+        let pc = 0;
+        let pw = 1;
+        if (dc_pen(d, &pc, &pw) && dc_target(hdc)) {
+            tline(T_OX + d.px, T_OY + d.py, T_OX + x, T_OY + y, pc, pw);
+            dc_done();
+        }
+        DCS[hdc].px = x;
+        DCS[hdc].py = y;
+        return 1;
+    });
+    api(g, "Polyline", 3, fn (): unsigned long {
+        polygon(arg(0), arg(1), (int)arg32(2), false);
+        return 1;
+    });
+    api(g, "Polygon", 3, fn (): unsigned long {
+        polygon(arg(0), arg(1), (int)arg32(2), true);
+        return 1;
+    });
+    api(g, "PolyPolygon", 4, fn (): unsigned long {
+        let p = arg(1);
+        for (i, (int)arg32(3)) {
+            let n = (int)rd32(arg(2) + (unsigned long)(i * 4));
+            polygon(arg(0), p, n, true);
+            p += (unsigned long)(n * 8);
+        }
+        return 1;
+    });
+    api(g, "Rectangle", 5, fn (): unsigned long {
+        shape(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), 0);
+        return 1;
+    });
+    api(g, "RoundRect", 7, fn (): unsigned long {
+        shape(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), 0);
+        return 1;
+    });
+    api(g, "Ellipse", 5, fn (): unsigned long {
+        shape(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), 1);
+        return 1;
+    });
+    for (nm in ["Arc", "Pie", "Chord"]) {
+        api(g, nm, 9, fn (): unsigned long {
+            if (API_FN != "Arc") shape(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), 1);
+            return 1;
+        });
+    }
+    for (nm in ["TextOutA", "TextOutW"]) {
+        api_p(g, nm, 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let n = (long)sx32(arg(4));
+            let s = API_P == 1 ? read_wstr_n(arg(3), n) : ansi_to_utf8(read_bytes_n(arg(3), n));
+            return text_out(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), s) ? (unsigned long)1 : (unsigned long)0;
+        });
+    }
+    for (nm in ["ExtTextOutA", "ExtTextOutW"]) {
+        api_p(g, nm, 8, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let hdc = arg(0);
+            let opts = arg32(3);
+            if ((opts & 2) != 0 && arg(4) != 0 && DCS.has(hdc)) {
+                let l = 0;
+                let t = 0;
+                let r = 0;
+                let b = 0;
+                read_rect(arg(4), &l, &t, &r, &b);
+                fill_rect_dc(hdc, l, t, r, b, DCS[hdc].bk);
+            }
+            let n = (long)arg32(6);
+            if (n == 0 || arg(5) == 0) return 1;
+            let s = API_P == 1 ? read_wstr_n(arg(5), n) : ansi_to_utf8(read_bytes_n(arg(5), n));
+            return text_out(hdc, (int)sx32(arg(1)), (int)sx32(arg(2)), s) ? (unsigned long)1 : (unsigned long)0;
+        });
+    }
+    for (nm in ["PolyTextOutA", "PolyTextOutW"]) {
+        api(g, nm, 3, fn (): unsigned long { return 1; });
+    }
+    for (nm in ["GetTextExtentPoint32A", "GetTextExtentPoint32W", "GetTextExtentPointA", "GetTextExtentPointW"]) {
+        api_p(g, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let hdc = arg(0);
+            let scale = DCS.has(hdc) ? font_scale(DCS[hdc].font) : 2;
+            let n = (int)sx32(arg(2));
+            wr32(arg(3), (unsigned long)(n * text_adv(scale)));
+            wr32(arg(3) + 4, (unsigned long)text_height(scale));
+            return 1;
+        });
+    }
+    for (nm in ["GetTextExtentExPointA", "GetTextExtentExPointW"]) {
+        api(g, nm, 7, fn (): unsigned long {
+            let hdc = arg(0);
+            let scale = DCS.has(hdc) ? font_scale(DCS[hdc].font) : 2;
+            let n = (int)sx32(arg(2));
+            let adv = text_adv(scale);
+            let maxw = (int)sx32(arg(3));
+            let fit = n;
+            if (arg(4) != 0) {
+                fit = maxw / adv;
+                if (fit > n) fit = n;
+                wr32(arg(4), (unsigned long)fit);
+            }
+            if (arg(5) != 0) {
+                for (i, n) wr32(arg(5) + (unsigned long)(i * 4), (unsigned long)((i + 1) * adv));
+            }
+            wr32(arg(6), (unsigned long)(n * adv));
+            wr32(arg(6) + 4, (unsigned long)text_height(scale));
+            return 1;
+        });
+    }
+    for (nm in ["GetTextMetricsA", "GetTextMetricsW"]) {
+        api_p(g, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let hdc = arg(0);
+            let scale = DCS.has(hdc) ? font_scale(DCS[hdc].font) : 2;
+            let p = arg(1);
+            mem_fill(p, 0, API_P == 1 ? (unsigned long)60 : (unsigned long)56);
+            wr32(p, (unsigned long)text_height(scale));
+            wr32(p + 4, (unsigned long)(8 * scale));
+            wr32(p + 8, (unsigned long)scale);
+            wr32(p + 20, (unsigned long)text_adv(scale));
+            wr32(p + 24, (unsigned long)text_adv(scale));
+            wr32(p + 28, 400);
+            wr32(p + 40, 96);
+            wr32(p + 44, 96);
+            if (API_P == 1) {
+                wr16(p + 46, 32);
+                wr16(p + 48, 126);
+                wr16(p + 50, 63);
+                wr16(p + 52, 32);
+                wr8(p + 58, 0x31);
+            } else {
+                wr8(p + 44, 32);
+                wr8(p + 45, 126);
+                wr8(p + 46, 63);
+                wr8(p + 47, 32);
+                wr8(p + 51, 0x31);
+            }
+            return 1;
+        });
+    }
+    api(g, "GetCharWidthI", 5, fn (): unsigned long {
+        let scale = DCS.has(arg(0)) ? font_scale(DCS[arg(0)].font) : 2;
+        let n = (int)arg32(2);
+        if (n < 0) n = 0;
+        if (n > 4096) n = 4096;
+        let outp = arg(4);
+        if (outp != 0) {
+            for (i, n) wr32(outp + (unsigned long)(i * 4), (unsigned long)text_adv(scale));
+        }
+        return 1;
+    });
+    api(g, "GetCharABCWidthsI", 5, fn (): unsigned long {
+        let scale = DCS.has(arg(0)) ? font_scale(DCS[arg(0)].font) : 2;
+        let n = (int)arg32(2);
+        if (n < 0) n = 0;
+        if (n > 4096) n = 4096;
+        let outp = arg(4);
+        let adv = text_adv(scale);
+        if (outp != 0) {
+            for (i, n) {
+                let p = outp + (unsigned long)(i * 12);
+                wr32(p, 0);
+                wr32(p + 4, (unsigned long)adv);
+                wr32(p + 8, 0);
+            }
+        }
+        return 1;
+    });
+    for (nm in ["GetCharWidthA", "GetCharWidthW", "GetCharWidth32A", "GetCharWidth32W"]) {
+        api(g, nm, 4, fn (): unsigned long {
+            let scale = DCS.has(arg(0)) ? font_scale(DCS[arg(0)].font) : 2;
+            let first = (int)arg32(1);
+            let last = (int)arg32(2);
+            for (i in first..last) wr32(arg(3) + (unsigned long)((i - first) * 4), (unsigned long)text_adv(scale));
+            return 1;
+        });
+    }
+    for (nm in ["GetCharABCWidthsA", "GetCharABCWidthsW"]) {
+        api(g, nm, 4, fn (): unsigned long {
+            let scale = DCS.has(arg(0)) ? font_scale(DCS[arg(0)].font) : 2;
+            let first = (int)arg32(1);
+            let last = (int)arg32(2);
+            for (i in first..last) {
+                let p = arg(3) + (unsigned long)((i - first) * 12);
+                wr32(p, 0);
+                wr32(p + 4, (unsigned long)text_adv(scale));
+                wr32(p + 8, 0);
+            }
+            return 1;
+        });
+    }
+    for (nm in ["GetTextFaceA", "GetTextFaceW"]) {
+        api_p(g, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (API_P == 1) return put_wstr_buf(arg(2), arg(1), "System");
+            return put_cstr_buf(arg(2), arg(1), "System");
+        });
+    }
+    for (nm in ["EnumFontFamiliesExA", "EnumFontFamiliesExW", "EnumFontFamiliesA", "EnumFontFamiliesW", "EnumFontsA", "EnumFontsW"]) {
+        let n = nm.index_of("Ex") >= 0 ? 5 : 4;
+        api(g, nm, n, fn (): unsigned long { return 1; });
+    }
+    for (nm in ["AddFontResourceA", "AddFontResourceW", "AddFontResourceExA", "AddFontResourceExW", "RemoveFontResourceA", "RemoveFontResourceW", "RemoveFontResourceExA", "RemoveFontResourceExW"]) {
+        let n = nm.index_of("Ex") >= 0 ? 3 : 1;
+        api(g, nm, n, fn (): unsigned long { return 1; });
+    }
+    api(g, "AddFontMemResourceEx", 4, fn (): unsigned long {
+        if (arg(3) != 0) wr32(arg(3), 1);
+        return 0x76000;
+    });
+    api(g, "RemoveFontMemResourceEx", 1, fn (): unsigned long { return 1; });
+    api(g, "SetTextColor", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0xffffffff;
+        let old = colorref_of_rgb(DCS[arg(0)].text);
+        DCS[arg(0)].text = rgb_of_colorref(arg32(1));
+        return old;
+    });
+    api(g, "GetTextColor", 1, fn (): unsigned long { return DCS.has(arg(0)) ? colorref_of_rgb(DCS[arg(0)].text) : (unsigned long)0; });
+    api(g, "SetBkColor", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0xffffffff;
+        let old = colorref_of_rgb(DCS[arg(0)].bk);
+        DCS[arg(0)].bk = rgb_of_colorref(arg32(1));
+        return old;
+    });
+    api(g, "GetBkColor", 1, fn (): unsigned long { return DCS.has(arg(0)) ? colorref_of_rgb(DCS[arg(0)].bk) : (unsigned long)0xffffff; });
+    api(g, "SetBkMode", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        let old = DCS[arg(0)].bkmode;
+        DCS[arg(0)].bkmode = (int)arg32(1);
+        return (unsigned long)old;
+    });
+    api(g, "GetBkMode", 1, fn (): unsigned long { return DCS.has(arg(0)) ? (unsigned long)DCS[arg(0)].bkmode : (unsigned long)0; });
+    api(g, "SetTextAlign", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0xffffffff;
+        let old = DCS[arg(0)].align;
+        DCS[arg(0)].align = arg32(1);
+        return old;
+    });
+    api(g, "GetTextAlign", 1, fn (): unsigned long { return DCS.has(arg(0)) ? DCS[arg(0)].align : (unsigned long)0; });
+    api(g, "SetDCBrushColor", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0xffffffff;
+        let old = colorref_of_rgb(DCS[arg(0)].dc_brush);
+        DCS[arg(0)].dc_brush = rgb_of_colorref(arg32(1));
+        return old;
+    });
+    api(g, "SetDCPenColor", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0xffffffff;
+        let old = colorref_of_rgb(DCS[arg(0)].dc_pen);
+        DCS[arg(0)].dc_pen = rgb_of_colorref(arg32(1));
+        return old;
+    });
+    api(g, "SetROP2", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        let old = DCS[arg(0)].rop;
+        DCS[arg(0)].rop = (int)arg32(1);
+        return (unsigned long)old;
+    });
+    api(g, "GetROP2", 1, fn (): unsigned long { return 13; });
+    api(g, "SetStretchBltMode", 2, fn (): unsigned long { return 1; });
+    api(g, "GetStretchBltMode", 1, fn (): unsigned long { return 1; });
+    api(g, "SetPolyFillMode", 2, fn (): unsigned long { return 1; });
+    api(g, "SetMapMode", 2, fn (): unsigned long { return 1; });
+    api(g, "GetMapMode", 1, fn (): unsigned long { return 1; });
+    api(g, "SetGraphicsMode", 2, fn (): unsigned long { return 1; });
+    api(g, "SetBrushOrgEx", 4, fn (): unsigned long { return 1; });
+    api(g, "SetViewportOrgEx", 4, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        let d = &DCS[arg(0)];
+        if (arg(3) != 0) {
+            wr32(arg(3), (unsigned long)d.ox & 0xffffffff);
+            wr32(arg(3) + 4, (unsigned long)d.oy & 0xffffffff);
+        }
+        d.ox = (int)sx32(arg(1));
+        d.oy = (int)sx32(arg(2));
+        return 1;
+    });
+    api(g, "GetViewportOrgEx", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        wr32(arg(1), (unsigned long)DCS[arg(0)].ox & 0xffffffff);
+        wr32(arg(1) + 4, (unsigned long)DCS[arg(0)].oy & 0xffffffff);
+        return 1;
+    });
+    api(g, "OffsetViewportOrgEx", 4, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        DCS[arg(0)].ox += (int)sx32(arg(1));
+        DCS[arg(0)].oy += (int)sx32(arg(2));
+        return 1;
+    });
+    for (nm in ["SetWindowOrgEx", "SetViewportExtEx", "SetWindowExtEx", "ScaleViewportExtEx", "ScaleWindowExtEx", "GetWindowOrgEx", "GetViewportExtEx", "GetWindowExtEx", "SetWorldTransform", "ModifyWorldTransform", "GetWorldTransform", "LPtoDP", "DPtoLP"]) {
+        let n = 4;
+        if (nm.starts_with("Scale")) n = 6;
+        else if (nm.starts_with("Get") || nm == "SetWorldTransform") n = 2;
+        else if (nm == "ModifyWorldTransform" || nm == "LPtoDP" || nm == "DPtoLP") n = 3;
+        api(g, nm, n, fn (): unsigned long { return 1; });
+    }
+    api(g, "GetDeviceCaps", 2, fn (): unsigned long {
+        switch ((int)arg32(1)) {
+            case 2: return 0x400;
+            case 4: return 320;
+            case 6: return 180;
+            case 8: return (unsigned long)SCREEN_W;
+            case 10: return (unsigned long)SCREEN_H;
+            case 12: return 32;
+            case 14: return 1;
+            case 24: return 0xffffffff;
+            case 38: return 0x7e99;
+            case 88: return 96;
+            case 90: return 96;
+            case 104: return 0;
+            case 108: return 24;
+            case 116: return 60;
+            case 117: return (unsigned long)SCREEN_H;
+            case 118: return (unsigned long)SCREEN_W;
+            default: return 0;
+        }
+        return 0;
+    });
+    api(g, "GetClipBox", 2, fn (): unsigned long {
+        let hdc = arg(0);
+        if (!DCS.has(hdc)) return 0;
+        let d = DCS[hdc];
+        if (d.bitmap != 0 && GOBJS.has(d.bitmap)) write_rect(arg(1), 0, 0, GOBJS[d.bitmap].w, GOBJS[d.bitmap].h);
+        else if (win_alive(d.hwnd)) write_rect(arg(1), 0, 0, client_w(WINS[d.hwnd]), client_h(WINS[d.hwnd]));
+        else write_rect(arg(1), 0, 0, SCREEN_W, SCREEN_H);
+        return 2;
+    });
+    for (nm in ["IntersectClipRect", "ExcludeClipRect"]) {
+        api(g, nm, 5, fn (): unsigned long { return 2; });
+    }
+    for (nm in ["SelectClipRgn", "ExtSelectClipRgn", "GetClipRgn", "OffsetClipRgn", "SelectClipPath"]) {
+        let n = nm == "ExtSelectClipRgn" || nm == "OffsetClipRgn" ? 3 : 2;
+        api(g, nm, n, fn (): unsigned long { return API_FN == "GetClipRgn" ? (unsigned long)0 : (unsigned long)2; });
+    }
+    for (nm in ["CreateRectRgn", "CreateEllipticRgn", "CreateRoundRectRgn"]) {
+        let n = nm == "CreateRoundRectRgn" ? 6 : 4;
+        api(g, nm, n, fn (): unsigned long { return new_gobj(GO_OTHER); });
+    }
+    for (nm in ["CreateRectRgnIndirect", "CreatePolygonRgn", "CombineRgn", "SetRectRgn", "PtInRegion", "RectInRegion", "FillRgn", "FrameRgn", "PaintRgn", "InvertRgn", "GetRgnBox", "OffsetRgn", "EqualRgn"]) {
+        let n = 2;
+        if (nm == "CreateRectRgnIndirect" || nm == "PaintRgn") n = nm == "PaintRgn" ? 2 : 1;
+        else if (nm == "CreatePolygonRgn" || nm == "PtInRegion" || nm == "OffsetRgn" || nm == "FillRgn") n = 3;
+        else if (nm == "CombineRgn") n = 4;
+        else if (nm == "SetRectRgn" || nm == "FrameRgn") n = 5;
+        api(g, nm, n, fn (): unsigned long { return API_FN.starts_with("Create") ? new_gobj(GO_OTHER) : (unsigned long)1; });
+    }
+    api(g, "CreatePalette", 1, fn (): unsigned long { return new_gobj(GO_OTHER); });
+    api(g, "SelectPalette", 3, fn (): unsigned long { return STOCK[15]; });
+    api(g, "RealizePalette", 1, fn (): unsigned long { return 0; });
+    api(g, "GetSystemPaletteEntries", 4, fn (): unsigned long { return 0; });
+    api(g, "SetPaletteEntries", 4, fn (): unsigned long { return arg32(2); });
+    api(g, "GetPaletteEntries", 4, fn (): unsigned long { return 0; });
+    api(g, "GetNearestColor", 2, fn (): unsigned long { return arg32(1); });
+    api(g, "GdiFlush", 0, fn (): unsigned long { return 1; });
+    api(g, "GdiSetBatchLimit", 1, fn (): unsigned long { return 1; });
+    api(g, "BeginPath", 1, fn (): unsigned long { return 1; });
+    api(g, "EndPath", 1, fn (): unsigned long { return 1; });
+    api(g, "StrokePath", 1, fn (): unsigned long { return 1; });
+    api(g, "FillPath", 1, fn (): unsigned long { return 1; });
+    api(g, "StrokeAndFillPath", 1, fn (): unsigned long { return 1; });
+    api(g, "AbortPath", 1, fn (): unsigned long { return 1; });
+    api(g, "GetFontData", 5, fn (): unsigned long { return 0xffffffff; });
+    api(g, "GetGlyphOutlineA", 7, fn (): unsigned long { return 0xffffffff; });
+    api(g, "GetGlyphOutlineW", 7, fn (): unsigned long { return 0xffffffff; });
+    api(g, "GetOutlineTextMetricsA", 3, fn (): unsigned long { return 0; });
+    api(g, "GetOutlineTextMetricsW", 3, fn (): unsigned long { return 0; });
+    api(g, "GetKerningPairsA", 3, fn (): unsigned long { return 0; });
+    api(g, "GetKerningPairsW", 3, fn (): unsigned long { return 0; });
+    api(g, "GetFontLanguageInfo", 1, fn (): unsigned long { return 0; });
+    api(g, "GetFontUnicodeRanges", 2, fn (): unsigned long { return 0; });
+    // GCP_RESULTS: size, lpOutString, lpOrder, lpDx, lpCaretPos, lpClass,
+    // lpGlyphs, nGlyphs, nMaxFit. Left-to-right, one glyph per character.
+    for (nm in ["GetCharacterPlacementA", "GetCharacterPlacementW"]) {
+        api_p(g, nm, 6, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let hdc = arg(0);
+            let str = arg(1);
+            let n = (int)sx32(arg(2));
+            let res = arg(4);
+            if (n < 0) n = 0;
+            let scale = DCS.has(hdc) ? font_scale(DCS[hdc].font) : 2;
+            let adv = text_adv(scale);
+            let ps = ptr_size();
+            if (res != 0) {
+                let cap = (int)rd32(res + 7 * ps);
+                if (cap > 0 && cap < n) n = cap;
+                let outs = rdptr(res + ps);
+                let order = rdptr(res + 2 * ps);
+                let dx = rdptr(res + 3 * ps);
+                let caret = rdptr(res + 4 * ps);
+                let cls = rdptr(res + 5 * ps);
+                let glyphs = rdptr(res + 6 * ps);
+                for (i, n) {
+                    let ch = wide ? rd16(str + (unsigned long)(i * 2)) : rd8(str + (unsigned long)i);
+                    if (outs != 0) {
+                        if (wide) wr16(outs + (unsigned long)(i * 2), ch);
+                        else wr8(outs + (unsigned long)i, ch);
+                    }
+                    if (order != 0) wr32(order + (unsigned long)(i * 4), (unsigned long)i);
+                    if (dx != 0) wr32(dx + (unsigned long)(i * 4), (unsigned long)adv);
+                    if (caret != 0) wr32(caret + (unsigned long)(i * 4), (unsigned long)(i * adv));
+                    if (cls != 0) wr8(cls + (unsigned long)i, 1);
+                    if (glyphs != 0) {
+                        if (wide) wr16(glyphs + (unsigned long)(i * 2), ch);
+                        else wr16(glyphs + (unsigned long)(i * 2), ch);
+                    }
+                }
+                wr32(res + 7 * ps, (unsigned long)n);
+                wr32(res + 7 * ps + 4, (unsigned long)n);
+            }
+            let w = n * adv;
+            let h = text_height(scale);
+            return ((unsigned long)(h & 0xffff) << 16) | (unsigned long)(w & 0xffff);
+        });
+    }
+    api(g, "GetGlyphIndicesW", 5, fn (): unsigned long {
+        for (i, (int)arg32(2)) wr16(arg(3) + (unsigned long)(i * 2), rd16(arg(1) + (unsigned long)(i * 2)));
+        return arg32(2);
+    });
+    api(g, "ChoosePixelFormat", 2, fn (): unsigned long { return 1; });
+    api(g, "SetPixelFormat", 3, fn (): unsigned long {
+        gl_set_pixel_format(arg(0));
+        return 1;
+    });
+    api(g, "GetPixelFormat", 1, fn (): unsigned long { return 1; });
+    api(g, "DescribePixelFormat", 4, fn (): unsigned long {
+        let p = arg(3);
+        if (p != 0 && arg32(2) >= 40) {
+            mem_fill(p, 0, 40);
+            wr16(p, 40);
+            wr16(p + 2, 1);
+            wr32(p + 4, 0x25);
+            wr8(p + 9, 32);
+            wr8(p + 23, 24);
+            wr8(p + 24, 8);
+        }
+        return 1;
+    });
+    api(g, "SwapBuffers", 1, fn (): unsigned long {
+        gl_swap(arg(0));
+        return 1;
+    });
+    api(g, "GdiAlphaBlend", 11, fn (): unsigned long {
+        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), 0xcc0020, -1);
+        return 1;
+    });
+    api(g, "GdiTransparentBlt", 11, fn (): unsigned long {
+        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), 0xcc0020, rgb_of_colorref(arg32(10)));
+        return 1;
+    });
+}

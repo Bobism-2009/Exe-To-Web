@@ -11,6 +11,15 @@ _probe_*.mjs
 tmp-*.mjs
 .exe2nxw.cfg
 .exe2nxw.rc
+.exe2nxw.job
+.exe2nxw.job.log
+tools/player.bundle.js
 *.log
 .DS_Store
 Thumbs.db
+
+tests-of-progress/
+
+# build output
+/build/
+runtime/nx/build/

@@ -1,0 +1,1201 @@
+// The browser page (wasm build): open or drop a .nxw / .nxp, run and stop it,
+// a console with stdin, and the guest's window, all drawn with std/ui on one
+// canvas. ?pkg=<url> loads and runs a package on open; ?args=... passes
+// command-line arguments. window.__NXW_PAGE (set by an exported HTML page)
+// skips the toolbar and runs that program as the whole page.
+#include <std/ui>
+#include <std/time>
+#include <std/inline>
+#include <std/os>
+
+inline_cpp! {
+#include <emscripten.h>
+#include <string>
+EM_JS(int, nx_js_query_len, (const char* key), {
+    var v = new URLSearchParams(location.search).get(UTF8ToString(key)) || "";
+    Module.__nxq = new TextEncoder().encode(v);
+    return Module.__nxq.length;
+});
+EM_ASYNC_JS(int, nx_js_fetch_len, (const char* url), {
+    try {
+        var r = await fetch(encodeURI(UTF8ToString(url)));
+        if (!r.ok) return -1;
+        Module.__nxq = new Uint8Array(await r.arrayBuffer());
+        return Module.__nxq.length;
+    } catch (e) {
+        return -1;
+    }
+});
+EM_ASYNC_JS(int, nx_js_fetch_size, (const char* url), {
+    try {
+        var r = await fetch(encodeURI(UTF8ToString(url)), { method: "HEAD" });
+        if (!r.ok) return -1;
+        var n = parseInt(r.headers.get("content-length") || "", 10);
+        if (!(n > 0)) return -1;
+        return n;
+    } catch (e) {
+        return -1;
+    }
+});
+EM_ASYNC_JS(int, nx_js_fetch_span, (const char* url, int off, int n), {
+    try {
+        if (n < 1) return 0;
+        var end = off + n - 1;
+        var r = await fetch(encodeURI(UTF8ToString(url)), { headers: { Range: "bytes=" + off + "-" + end } });
+        if (r.status !== 206) return -1;
+        Module.__nxq = new Uint8Array(await r.arrayBuffer());
+        return Module.__nxq.length;
+    } catch (e) {
+        return -1;
+    }
+});
+EM_JS(void, nx_js_take, (char* dst), {
+    HEAPU8.set(Module.__nxq, dst);
+    Module.__nxq = null;
+});
+EM_JS(void, nx_js_hb, (const char* s), {
+    var t = UTF8ToString(s);
+    window.__nxhb = (window.__nxhb || "") + t;
+    if (window.__nxhb.length > 250000) window.__nxhb = window.__nxhb.substring(window.__nxhb.length - 180000);
+});
+static void nx_hb(const std::string& s) { nx_js_hb(s.c_str()); }
+// Mouse buttons are polled once per frame, and a guest frame can take longer
+// than a quick click, so presses and releases are also queued as they happen
+// and replayed to the guest in order. Positions are framebuffer pixels.
+EM_JS(void, nx_js_mouse_fb, (int fbw, int fbh), {
+    Module.__nxfbw = fbw;
+    Module.__nxfbh = fbh;
+});
+EM_JS(void, nx_js_mouse_install, (), {
+    var c = Module.canvas;
+    if (!c || Module.__nxmq) return;
+    Module.__nxmq = [];
+    var put = function(e, kind) {
+        var r = c.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return;
+        var x = Math.floor((e.clientX - r.left) * (Module.__nxfbw || r.width) / r.width);
+        var y = Math.floor((e.clientY - r.top) * (Module.__nxfbh || r.height) / r.height);
+        Module.__nxmq.push(kind, x, y, e.buttons & 7);
+        if (Module.__nxmq.length > 4096) Module.__nxmq.splice(0, Module.__nxmq.length - 4096);
+    };
+    c.addEventListener("mousedown", function(e) { put(e, 1); }, true);
+    window.addEventListener("mouseup", function(e) { put(e, 2); }, true);
+});
+EM_JS(int, nx_js_mouse_count, (), {
+    return Module.__nxmq ? Module.__nxmq.length / 4 : 0;
+});
+EM_JS(int, nx_js_mouse_field, (int i, int f), {
+    return Module.__nxmq[i * 4 + f];
+});
+EM_JS(void, nx_js_mouse_clear, (), {
+    if (Module.__nxmq) Module.__nxmq.length = 0;
+});
+static std::string nx_query(const std::string& key) {
+    int n = nx_js_query_len(key.c_str());
+    std::string s((size_t)n, '\0');
+    if (n > 0) nx_js_take(&s[0]);
+    return s;
+}
+static std::string nx_fetch(const std::string& url, bool* ok) {
+    int n = nx_js_fetch_len(url.c_str());
+    *ok = n >= 0;
+    if (n <= 0) return std::string();
+    std::string s((size_t)n, '\0');
+    nx_js_take(&s[0]);
+    return s;
+}
+static int nx_fetch_size(const std::string& url) {
+    return nx_js_fetch_size(url.c_str());
+}
+static std::string nx_fetch_span(const std::string& url, int off, int n, bool* ok) {
+    int got = nx_js_fetch_span(url.c_str(), off, n);
+    *ok = got > 0;
+    if (got <= 0) return std::string();
+    std::string s((size_t)got, '\0');
+    nx_js_take(&s[0]);
+    return s;
+}
+EM_JS(int, nx_js_page, (), {
+    var p = (typeof window !== "undefined") ? window.__NXW_PAGE : null;
+    if (!p || (!p.b64 && !p.src)) return 0;
+    Module.__nxpage = p;
+    if (p.title) document.title = p.title;
+    return 1;
+});
+EM_JS(int, nx_js_page_name_len, (), {
+    var p = Module.__nxpage || {};
+    var s = p.file || "program.nxw";
+    Module.__nxq = new TextEncoder().encode(s);
+    return Module.__nxq.length;
+});
+EM_JS(int, nx_js_page_src_len, (), {
+    var p = Module.__nxpage || {};
+    var s = p.src || "";
+    Module.__nxq = new TextEncoder().encode(s);
+    return Module.__nxq.length;
+});
+EM_JS(int, nx_js_page_b64_len, (), {
+    var p = Module.__nxpage || {};
+    if (!p.b64) return 0;
+    try {
+        var bin = atob(p.b64);
+        var u = new Uint8Array(bin.length);
+        for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+        Module.__nxq = u;
+        return u.length;
+    } catch (e) {
+        return -1;
+    }
+});
+static std::string nx_take_q(int n) {
+    if (n <= 0) return std::string();
+    std::string s((size_t)n, '\0');
+    nx_js_take(&s[0]);
+    return s;
+}
+EM_JS(int, nx_js_cached_len, (const char* path), {
+    var files = (typeof window !== "undefined") ? window.__NXW_FILES : null;
+    if (!files) return -1;
+    var u = files[UTF8ToString(path)];
+    if (!u) return -1;
+    Module.__nxq = u;
+    return u.length;
+});
+static std::string nx_asset_load(const std::string& path, bool* ok) {
+    int n = nx_js_cached_len(path.c_str());
+    if (n >= 0) { *ok = true; return nx_take_q(n); }
+    return nx_fetch(path, ok);
+}
+EM_JS(int, nx_js_save_len, (const char* key), {
+    try {
+        var v = localStorage.getItem("nxsave:" + UTF8ToString(key));
+        if (v === null) return -1;
+        var b = atob(v);
+        var u = new Uint8Array(b.length);
+        for (var i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+        Module.__nxq = u;
+        return u.length;
+    } catch (e) {
+        return -1;
+    }
+});
+EM_JS(int, nx_js_save_put, (const char* key, const char* p, int n), {
+    try {
+        var s = "";
+        for (var i = 0; i < n; i += 8192) s += String.fromCharCode.apply(null, HEAPU8.subarray(p + i, p + Math.min(n, i + 8192)));
+        localStorage.setItem("nxsave:" + UTF8ToString(key), btoa(s));
+        return 1;
+    } catch (e) {
+        return 0;
+    }
+});
+static std::string nx_save_read(const std::string& key, bool* ok) {
+    int n = nx_js_save_len(key.c_str());
+    *ok = n >= 0;
+    if (n <= 0) return std::string();
+    return nx_take_q(n);
+}
+static int nx_save_write(const std::string& key, const std::string& data) {
+    return nx_js_save_put(key.c_str(), data.data(), (int)data.size());
+}
+static int nx_has_page() { return nx_js_page(); }
+static std::string nx_page_name() { return nx_take_q(nx_js_page_name_len()); }
+static std::string nx_page_load(bool* ok) {
+    *ok = false;
+    int n = nx_js_page_b64_len();
+    if (n > 0) { *ok = true; return nx_take_q(n); }
+    if (n < 0) return std::string();
+    int sn = nx_js_page_src_len();
+    if (sn <= 0) return std::string();
+    return nx_fetch(nx_take_q(sn), ok);
+}
+
+EM_JS(int, nx_wasm_load, (const uint8_t* p, int n), {
+    try {
+        var mem = (typeof wasmMemory !== "undefined") ? wasmMemory : Module.wasmMemory;
+        var bytes = HEAPU8.slice(p, p + n);
+        var mod = new WebAssembly.Module(bytes);
+        var inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
+        if (!Module.__nxjit) Module.__nxjit = [];
+        Module.__nxjit.push(inst.exports.run);
+        return Module.__nxjit.length - 1;
+    } catch (e) {
+        console.log("nx jit", e && e.message ? e.message : e);
+        return -1;
+    }
+});
+
+EM_JS(void, nx_wasm_run, (int id, int R, int io, int mem, int blo, int bhi, int slo, int shi), {
+    try {
+        Module.__nxjit[id](R, io, mem, blo, bhi, slo, shi);
+    } catch (e) {
+        console.log("nx jit run", e && e.message ? e.message : e);
+    }
+});
+
+EM_JS(void, nx_wasm_clear, (), {
+    Module.__nxjit = [];
+});
+
+enum {
+    P_R = 0, P_IO = 1, P_MEM = 2, P_BLO = 3, P_BHI = 4, P_SLO = 5, P_SHI = 6,
+    V_RAX = 7, V_RCX, V_RDX, V_RBP, V_RSI, V_RDI, V_R8, V_R9, V_R12, V_R13, V_R14, V_R15,
+    V_STEPS, V_LIMIT, V_TMP, V_TMP2, V_RES, V_BASE, V_SIZE, V_RIP,
+    V_FLAGS, V_ACC
+};
+
+struct W {
+    std::vector<uint8_t> c;
+    void u8(uint8_t v) { c.push_back(v); }
+    void leb(uint64_t v) {
+        do { uint8_t b = (uint8_t)(v & 0x7f); v >>= 7; if (v) b |= 0x80; c.push_back(b); } while (v);
+    }
+    void sleb(int64_t v) {
+        for (;;) {
+            uint8_t b = (uint8_t)(v & 0x7f);
+            int64_t s = v >> 7;
+            bool done = (s == 0 && (b & 0x40) == 0) || (s == -1 && (b & 0x40) != 0);
+            if (!done) b |= 0x80;
+            c.push_back(b);
+            v = s;
+            if (done) break;
+        }
+    }
+    void get(int i) { u8(0x20); leb((uint64_t)i); }
+    void set(int i) { u8(0x21); leb((uint64_t)i); }
+    void i32c(int32_t v) { u8(0x41); sleb(v); }
+    void i64c(int64_t v) { u8(0x42); sleb(v); }
+    void memop(uint8_t op) { u8(op); leb(0); leb(0); }
+    void add(const std::vector<uint8_t>& a) { c.insert(c.end(), a.begin(), a.end()); }
+};
+
+static int vreg(int g) {
+    switch (g) {
+        case 0: return V_RAX; case 1: return V_RCX; case 2: return V_RDX; case 5: return V_RBP;
+        case 6: return V_RSI; case 7: return V_RDI; case 8: return V_R8; case 9: return V_R9;
+        case 12: return V_R12; case 13: return V_R13; case 14: return V_R14; case 15: return V_R15;
+        default: return -1;
+    }
+}
+
+static int w_uses(const Ins& ins, int r) {
+    if (ins.rd == r || ins.rs == r) return 1;
+    if (ins.ea.base == r || ins.ea.index == r) return 1;
+    return 0;
+}
+
+static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
+    if (ins.empty() || (ins.back().kind != K_JCC && ins.back().kind != K_JMP) || ins.back().target != entry) return 0;
+    for (size_t i = 0; i + 1 < ins.size(); i++) if (ins[i].kind == K_JCC || ins[i].kind == K_JMP) return 0;
+    for (auto& it : ins) {
+        if (w_uses(it, 3) || w_uses(it, 4) || w_uses(it, 10) || w_uses(it, 11)) return 0;
+        if (it.kind == K_PUSH || it.kind == K_POP) return 0;
+        if (it.memdst || it.memsrc || it.kind == K_LEA) {
+            if (it.ea.rip || it.ea.index >= 0 || it.ea.base < 0) return 0;
+        }
+    }
+    return 1;
+}
+
+static void w_fault_if(W& w, uint64_t ip) {
+    w.u8(0x04); w.u8(0x40);
+    w.i64c((int64_t)ip); w.set(V_RIP);
+    w.u8(0x0c); w.leb(2);
+    w.u8(0x0b);
+}
+
+static bool w_addr(W& w, int base, int disp, int sz, uint64_t ip) {
+    int vb = vreg(base);
+    if (vb < 0) return false;
+    w.get(vb); w.i64c(disp); w.u8(0x7c); w.set(V_TMP);
+    w.get(V_TMP); w.get(V_BASE); w.u8(0x7d); w.set(V_TMP2);
+    w.get(V_TMP2); w.i64c(0); w.u8(0x53); w_fault_if(w, ip);
+    w.get(V_TMP2); w.i64c(sz); w.u8(0x7c); w.get(V_SIZE); w.u8(0x56); w_fault_if(w, ip);
+    w.get(P_MEM); w.get(V_TMP2); w.u8(0xa7); w.u8(0x6a); w.set(V_ACC);
+    return true;
+}
+
+static void w_load_addr(W& w, int sz) {
+    w.get(V_ACC);
+    w.memop(sz == 8 ? 0x29 : 0x35);
+}
+
+static void w_store_addr(W& w, int sz) {
+    w.get(V_ACC); w.get(V_RES);
+    w.memop(sz == 8 ? 0x37 : 0x3e);
+}
+
+static bool w_read(W& w, int dst, int greg, int mem, const EA& ea, int sz, uint64_t ip, bool narrow) {
+    if (mem) {
+        if (!w_addr(w, ea.base, ea.disp, sz, ip)) return false;
+        w_load_addr(w, sz);
+        w.set(dst);
+        return true;
+    }
+    int v = vreg(greg);
+    if (v < 0) return false;
+    w.get(v);
+    if (narrow && sz == 4) { w.u8(0xa7); w.u8(0xad); }
+    w.set(dst);
+    return true;
+}
+
+static void w_or_bit(W& w, int bit) {
+    w.u8(0x04); w.u8(0x40);
+    w.get(V_ACC); w.i32c(bit); w.u8(0x72); w.set(V_ACC);
+    w.u8(0x0b);
+}
+
+static void w_merge(W& w, int clear) {
+    w.get(V_FLAGS); w.i32c(~clear); w.u8(0x71);
+    w.get(V_ACC); w.i32c(clear); w.u8(0x71);
+    w.u8(0x72); w.set(V_FLAGS);
+}
+
+static int64_t w_sign(int sz) { return sz == 8 ? (int64_t)(1ULL << 63) : (int64_t)0x80000000LL; }
+
+static void w_logic_flags(W& w, int sz) {
+    w.i32c(0); w.set(V_ACC);
+    w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
+    int sh = sz == 8 ? 63 : 31;
+    w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
+    w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
+    w_merge(w, 0x8d5);
+}
+
+static void w_arith_flags(W& w, int sz, int sub, int keep_cf) {
+    int64_t sign = w_sign(sz);
+    w.i32c(0); w.set(V_ACC);
+    if (!keep_cf) {
+        if (!sub) { w.get(V_RES); w.get(V_TMP); w.u8(0x54); }
+        else { w.get(V_TMP); w.get(V_TMP2); w.u8(0x54); }
+        w_or_bit(w, 1);
+    }
+    w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
+    int sh = sz == 8 ? 63 : 31;
+    w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
+    w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
+    w.get(V_TMP); w.get(V_TMP2); w.u8(0x85); w.get(V_RES); w.u8(0x85); w.i64c(0x10); w.u8(0x83); w.u8(0x50); w.u8(0x45); w_or_bit(w, 0x10);
+    if (!sub) {
+        w.get(V_TMP); w.get(V_TMP2); w.u8(0x85); w.i64c(-1); w.u8(0x85);
+        w.get(V_TMP); w.get(V_RES); w.u8(0x85); w.u8(0x83); w.i64c(sign); w.u8(0x83);
+    } else {
+        w.get(V_TMP); w.get(V_TMP2); w.u8(0x85);
+        w.get(V_TMP); w.get(V_RES); w.u8(0x85); w.u8(0x83); w.i64c(sign); w.u8(0x83);
+    }
+    w.u8(0x50); w.u8(0x45); w_or_bit(w, 0x800);
+    w_merge(w, keep_cf ? 0x8d4 : 0x8d5);
+}
+
+static void w_compute(W& w, int alu, int sz) {
+    if (sz == 4) {
+        w.get(V_TMP); w.u8(0xa7); w.get(V_TMP2); w.u8(0xa7);
+        uint8_t op = alu == 0 ? 0x6a : alu == 1 ? 0x72 : alu == 4 ? 0x71 : alu == 5 ? 0x6b : alu == 6 ? 0x73 : 0x6b;
+        w.u8(op); w.u8(0xad);
+    } else {
+        w.get(V_TMP); w.get(V_TMP2);
+        uint8_t op = alu == 0 ? 0x7c : alu == 1 ? 0x84 : alu == 4 ? 0x83 : alu == 5 ? 0x7d : alu == 6 ? 0x85 : 0x7d;
+        w.u8(op);
+    }
+    w.set(V_RES);
+}
+
+static void w_write_reg(W& w, int rd, int sz) {
+    int v = vreg(rd);
+    w.get(V_RES);
+    if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+    w.set(v);
+}
+
+static bool w_ins(W& w, const Ins& ins) {
+    int sz = ins.sz == 8 ? 8 : 4;
+    if (ins.kind == K_NOP) return true;
+    if (ins.kind == K_MOVI && !ins.memdst) {
+        int v = vreg(ins.rd);
+        if (v < 0) return false;
+        w.i64c((int64_t)ins.val);
+        if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+        w.set(v);
+        return true;
+    }
+    if (ins.kind == K_MOVI && ins.memdst) {
+        if (!w_addr(w, ins.ea.base, ins.ea.disp, sz, ins.ip)) return false;
+        w.i64c((int64_t)ins.val);
+        if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+        w.set(V_RES);
+        w_store_addr(w, sz);
+        return true;
+    }
+    if (ins.kind == K_LEA) {
+        int vd = vreg(ins.rd), vb = vreg(ins.ea.base);
+        if (vd < 0 || vb < 0) return false;
+        w.get(vb); w.i64c(ins.ea.disp); w.u8(0x7c); w.set(vd);
+        return true;
+    }
+    if (ins.kind == K_INC || ins.kind == K_DEC) {
+        if (!w_read(w, V_TMP, ins.rd, ins.memdst, ins.ea, sz, ins.ip, true)) return false;
+        w.i64c(ins.kind == K_INC ? 1 : -1); w.set(V_TMP2);
+        w_compute(w, 0, sz);
+        if (ins.memdst) w_store_addr(w, sz);
+        else {
+            int v = vreg(ins.rd);
+            if (v < 0) return false;
+            w_write_reg(w, ins.rd, sz);
+        }
+        int64_t sign = w_sign(sz);
+        w.i32c(0); w.set(V_ACC);
+        w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
+        int sh = sz == 8 ? 63 : 31;
+        w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
+        w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
+        if (ins.kind == K_INC) {
+            w.get(V_TMP); w.i64c(0xf); w.u8(0x83); w.i64c(0xf); w.u8(0x51); w_or_bit(w, 0x10);
+            w.get(V_RES); w.i64c(sign); w.u8(0x51); w_or_bit(w, 0x800);
+        } else {
+            w.get(V_TMP); w.i64c(0xf); w.u8(0x83); w.u8(0x50); w_or_bit(w, 0x10);
+            w.get(V_TMP); w.i64c(sign); w.u8(0x51); w_or_bit(w, 0x800);
+        }
+        w_merge(w, 0x8d4);
+        return true;
+    }
+    if (ins.kind == K_SHIFT && !ins.memdst) {
+        int vd = vreg(ins.rd);
+        if (vd < 0) return false;
+        w.get(vd);
+        if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+        w.set(V_TMP);
+        int mask = sz == 8 ? 63 : 31;
+        if (ins.val == 0x100) {
+            int vc = vreg(1);
+            if (vc < 0) return false;
+            w.get(vc); w.i64c(mask); w.u8(0x83); w.set(V_TMP2);
+        } else {
+            w.i64c((int64_t)(ins.val & (uint64_t)mask)); w.set(V_TMP2);
+        }
+        w.get(V_TMP2); w.u8(0x50);
+        w.u8(0x04); w.u8(0x40);
+        w.u8(0x0b);
+        w.get(V_TMP2); w.u8(0x50); w.u8(0x45);
+        w.u8(0x04); w.u8(0x40);
+        if (sz == 4) { w.get(V_TMP); w.u8(0xa7); w.get(V_TMP2); w.u8(0xa7); }
+        else { w.get(V_TMP); w.get(V_TMP2); }
+        uint8_t sop = ins.alu == 4 ? (sz == 4 ? 0x74 : 0x86) : ins.alu == 5 ? (sz == 4 ? 0x76 : 0x88) : (sz == 4 ? 0x75 : 0x87);
+        w.u8(sop);
+        if (sz == 4) w.u8(0xad);
+        w.set(V_RES);
+        w_write_reg(w, ins.rd, sz);
+        w.i32c(0); w.set(V_ACC);
+        int width = sz == 8 ? 64 : 32;
+        if (ins.alu == 4) {
+            w.i64c(width); w.get(V_TMP2); w.u8(0x7d); w.set(V_RIP);
+            w.get(V_TMP); w.get(V_RIP); w.u8(0x88); w.i64c(1); w.u8(0x83); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 1);
+        } else {
+            w.get(V_TMP2); w.i64c(1); w.u8(0x7d); w.set(V_RIP);
+            w.get(V_TMP); w.get(V_RIP); w.u8(0x88); w.i64c(1); w.u8(0x83); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 1);
+        }
+        w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
+        int sh = sz == 8 ? 63 : 31;
+        w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
+        w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
+        w.get(V_TMP2); w.i64c(1); w.u8(0x51);
+        w.u8(0x04); w.u8(0x40);
+        if (ins.alu == 4) {
+            w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71);
+            w.get(V_ACC); w.i32c(1); w.u8(0x71);
+            w.u8(0x73); w_or_bit(w, 0x800);
+        } else if (ins.alu == 5) {
+            w.get(V_TMP); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x800);
+        }
+        w.u8(0x0b);
+        w_merge(w, 0x8d5);
+        w.u8(0x0b);
+        return true;
+    }
+    if (ins.kind == K_TEST || ins.kind == K_ALU) {
+        if (ins.kind == K_ALU && ins.alu != 0 && ins.alu != 1 && ins.alu != 4 && ins.alu != 5 && ins.alu != 6 && ins.alu != 7 && ins.alu != 8) return false;
+        int logic = ins.kind == K_TEST || (ins.kind == K_ALU && (ins.alu == 1 || ins.alu == 4 || ins.alu == 6));
+        int sub = ins.kind == K_ALU && (ins.alu == 5 || ins.alu == 7);
+        int is_mov = ins.kind == K_ALU && ins.alu == 8;
+        if (is_mov) {
+            if (ins.memdst) {
+                if (!w_read(w, V_RES, ins.rs, 0, ins.ea, sz, ins.ip, true)) return false;
+                if (!w_addr(w, ins.ea.base, ins.ea.disp, sz, ins.ip)) return false;
+                w_store_addr(w, sz);
+            } else if (ins.memsrc) {
+                if (!w_read(w, V_RES, 0, 1, ins.ea, sz, ins.ip, false)) return false;
+                int vd = vreg(ins.rd);
+                if (vd < 0) return false;
+                w.get(V_RES); w.set(vd);
+            } else {
+                int vs = vreg(ins.rs), vd = vreg(ins.rd);
+                if (vs < 0 || vd < 0) return false;
+                w.get(vs);
+                if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+                w.set(vd);
+            }
+            return true;
+        }
+        if (ins.imm && ins.memdst) {
+            if (!w_read(w, V_TMP, 0, 1, ins.ea, sz, ins.ip, true)) return false;
+            w.i64c((int64_t)ins.val); w.set(V_TMP2);
+        } else if (ins.imm) {
+            if (!w_read(w, V_TMP, ins.rd, 0, ins.ea, sz, ins.ip, true)) return false;
+            w.i64c((int64_t)ins.val); w.set(V_TMP2);
+        } else if (ins.memdst) {
+            if (!w_read(w, V_TMP, 0, 1, ins.ea, sz, ins.ip, true)) return false;
+            if (!w_read(w, V_TMP2, ins.rs, 0, ins.ea, sz, ins.ip, true)) return false;
+        } else if (ins.memsrc) {
+            if (!w_read(w, V_TMP, ins.rd, 0, ins.ea, sz, ins.ip, true)) return false;
+            if (!w_read(w, V_TMP2, 0, 1, ins.ea, sz, ins.ip, false)) return false;
+        } else {
+            if (!w_read(w, V_TMP, ins.rd, 0, ins.ea, sz, ins.ip, true)) return false;
+            if (!w_read(w, V_TMP2, ins.rs, 0, ins.ea, sz, ins.ip, true)) return false;
+        }
+        int alu = ins.kind == K_TEST ? 4 : ins.alu;
+        w_compute(w, alu == 7 ? 5 : alu, sz);
+        int write = !(ins.kind == K_TEST || (ins.kind == K_ALU && ins.alu == 7));
+        if (write) {
+            if (ins.memdst) w_store_addr(w, sz);
+            else if (!ins.memsrc) w_write_reg(w, ins.rd, sz);
+            else {
+                int vd = vreg(ins.rd);
+                if (vd < 0) return false;
+                w_write_reg(w, ins.rd, sz);
+            }
+        }
+        if (logic) w_logic_flags(w, sz);
+        else w_arith_flags(w, sz, sub || alu == 7, 0);
+        return true;
+    }
+    return false;
+}
+
+static void w_cc(W& w, int cc) {
+    auto bit = [&](int mask) { w.get(V_FLAGS); w.i32c(mask); w.u8(0x71); w.u8(0x45); w.u8(0x45); };
+    auto nbit = [&](int mask) { w.get(V_FLAGS); w.i32c(mask); w.u8(0x71); w.u8(0x45); };
+    if (cc == 0) bit(0x800);
+    else if (cc == 1) nbit(0x800);
+    else if (cc == 2) bit(1);
+    else if (cc == 3) nbit(1);
+    else if (cc == 4) bit(0x40);
+    else if (cc == 5) nbit(0x40);
+    else if (cc == 6) { bit(1); bit(0x40); w.u8(0x72); w.u8(0x45); w.u8(0x45); }
+    else if (cc == 7) { nbit(1); nbit(0x40); w.u8(0x71); }
+    else if (cc == 8) bit(0x80);
+    else if (cc == 9) nbit(0x80);
+    else if (cc == 10) bit(4);
+    else if (cc == 11) nbit(4);
+    else if (cc == 12 || cc == 13) {
+        bit(0x80); bit(0x800); w.u8(0x73);
+        if (cc == 13) { w.u8(0x45); }
+    } else if (cc == 14) {
+        bit(0x80); bit(0x800); w.u8(0x73);
+        bit(0x40);
+        w.u8(0x72);
+    } else if (cc == 15) {
+        bit(0x80); bit(0x800); w.u8(0x73); w.u8(0x45);
+        nbit(0x40);
+        w.u8(0x71);
+    } else { w.i32c(0); }
+}
+
+static void w_exit(W& w, uint64_t rip) {
+    w.i64c((int64_t)rip); w.set(V_RIP);
+    w.u8(0x0c); w.leb(2);
+}
+
+static void w_section(std::vector<uint8_t>& m, uint8_t id, const std::vector<uint8_t>& p) {
+    m.push_back(id);
+    uint64_t n = p.size();
+    do { uint8_t b = (uint8_t)(n & 0x7f); n >>= 7; if (n) b |= 0x80; m.push_back(b); } while (n);
+    m.insert(m.end(), p.begin(), p.end());
+}
+
+static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64_t entry, int is64) {
+    if (!is64) return -1;
+    Dec d{ mem, base, size, entry, is64, 0, true };
+    std::vector<Ins> ins;
+    uint64_t ip = entry;
+    for (int n = 0; n < 24; n++) {
+        Dec cur = d; cur.ip = ip;
+        Ins one;
+        if (!decode_one(cur, one)) break;
+        ins.push_back(one);
+        ip = one.next;
+        if (one.kind == K_JMP || one.kind == K_JCC) break;
+    }
+    if (!w_fast_ok(ins, entry)) return -1;
+    W w;
+    w.u8(0x02); w.u8(0x40);
+    auto pair = [&](int lo, int hi, int dst) {
+        w.get(lo); w.u8(0xad); w.get(hi); w.u8(0xad); w.i64c(32); w.u8(0x86); w.u8(0x84); w.set(dst);
+    };
+    pair(P_BLO, P_BHI, V_BASE);
+    pair(P_SLO, P_SHI, V_SIZE);
+    w.get(P_IO); w.u8(0x28); w.leb(0); w.leb(8); w.set(V_FLAGS);
+    w.get(P_IO); w.u8(0x29); w.leb(0); w.leb(16); w.set(V_STEPS);
+    w.get(P_IO); w.u8(0x29); w.leb(0); w.leb(24); w.set(V_LIMIT);
+    int guests[] = { 0, 1, 2, 5, 6, 7, 8, 9, 12, 13, 14, 15 };
+    int locs[] = { V_RAX, V_RCX, V_RDX, V_RBP, V_RSI, V_RDI, V_R8, V_R9, V_R12, V_R13, V_R14, V_R15 };
+    for (int i = 0; i < 12; i++) {
+        w.get(P_R); w.i32c(guests[i] * 8); w.u8(0x6a); w.memop(0x29); w.set(locs[i]);
+    }
+    w.u8(0x03); w.u8(0x40);
+    for (size_t i = 0; i + 1 < ins.size(); i++) if (!w_ins(w, ins[i])) return -1;
+    int nins = (int)ins.size();
+    w.get(V_STEPS); w.i64c(nins); w.u8(0x7c); w.set(V_STEPS);
+    int cc = ins.back().kind == K_JMP ? -1 : ins.back().cc;
+    if (cc >= 0) {
+        w_cc(w, cc); w.u8(0x45);
+        w.u8(0x04); w.u8(0x40);
+        w_exit(w, ins.back().next);
+        w.u8(0x0b);
+    }
+    w.get(V_STEPS); w.get(V_LIMIT); w.u8(0x5a);
+    w.u8(0x04); w.u8(0x40);
+    w_exit(w, entry);
+    w.u8(0x0b);
+    w.u8(0x0c); w.leb(0);
+    w.u8(0x0b);
+    w.u8(0x0b);
+    auto store_reg = [&](int guest, int loc) {
+        w.get(P_R); w.i32c(guest * 8); w.u8(0x6a); w.get(loc); w.u8(0x37); w.leb(0); w.leb(0);
+    };
+    for (int i = 0; i < 12; i++) store_reg(guests[i], locs[i]);
+    w.get(P_IO); w.get(V_FLAGS); w.u8(0xad); w.u8(0x37); w.leb(0); w.leb(8);
+    w.get(P_IO); w.get(V_STEPS); w.u8(0x37); w.leb(0); w.leb(16);
+    w.get(P_IO); w.get(V_RIP); w.u8(0x37); w.leb(0); w.leb(0);
+    w.i32c(1);
+    w.u8(0x0b);
+    std::vector<uint8_t> body;
+    body.push_back(2);
+    body.push_back(20); body.push_back(0x7e);
+    body.push_back(2); body.push_back(0x7f);
+    body.insert(body.end(), w.c.begin(), w.c.end());
+    std::vector<uint8_t> code;
+    code.push_back(1);
+    uint64_t bl = body.size();
+    do { uint8_t b = (uint8_t)(bl & 0x7f); bl >>= 7; if (bl) b |= 0x80; code.push_back(b); } while (bl);
+    code.insert(code.end(), body.begin(), body.end());
+    std::vector<uint8_t> mod = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
+    w_section(mod, 1, { 1, 0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f });
+    w_section(mod, 2, { 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 0, 1 });
+    w_section(mod, 3, { 1, 0 });
+    w_section(mod, 7, { 1, 3, 'r', 'u', 'n', 0, 0 });
+    w_section(mod, 10, code);
+    return nx_wasm_load(mod.data(), (int)mod.size());
+}
+
+struct WEnt { uint64_t rip; int fn; uint8_t hits; uint8_t never; };
+static WEnt wtab[16384];
+
+static WEnt* wslot(uint64_t rip) {
+    uint32_t i = (uint32_t)((rip >> 2) & 16383u);
+    for (int n = 0; n < 8; n++) {
+        WEnt* e = &wtab[(i + n) & 16383u];
+        if (e->rip == rip || e->rip == 0) return e;
+    }
+    return nullptr;
+}
+
+extern "C" int nx_jit_exec(uint64_t* R, uint64_t* io, uint8_t* mem, uint64_t mem_base, uint64_t mem_size, int is64) {
+    if (!R || !io || !mem || mem_size < 16) return 0;
+    uint64_t rip = io[0];
+    if (rip < mem_base || rip - mem_base >= mem_size) return 0;
+    if (io[2] >= io[3]) return 0;
+    WEnt* e = wslot(rip);
+    if (!e) return 0;
+    if (e->rip == 0) { e->rip = rip; e->hits = 0; e->never = 0; e->fn = -1; }
+    if (e->never) return 0;
+    if (e->fn < 0) {
+        if (e->hits < 4) { e->hits++; return 0; }
+        int id = compile_wasm(mem, mem_base, mem_size, rip, is64);
+        if (id < 0) { e->never = 1; return 0; }
+        e->fn = id;
+    }
+    uint64_t before = io[2];
+    nx_wasm_run(e->fn, (int)(uintptr_t)R, (int)(uintptr_t)io, (int)(uintptr_t)mem,
+        (int)(uint32_t)mem_base, (int)(uint32_t)(mem_base >> 32),
+        (int)(uint32_t)mem_size, (int)(uint32_t)(mem_size >> 32));
+    return io[2] != before;
+}
+
+extern "C" void nx_jit_reset() {
+    memset(wtab, 0, sizeof(wtab));
+    nx_wasm_clear();
+}
+}
+
+let const UI_W: int = 1024;
+let const UI_H: int = 768;
+let const UI_BAR: int = 52;
+let const CON_CW: int = 8;
+let const CON_LH: int = 14;
+let const CON_MAX: int = 4000;
+
+let CON_LINES: []string;
+let CON_PART: string = "";
+let CON_SCROLL: int = 0;
+let UI_FILE: string = "";
+let UI_DATA: string = "";
+let UI_ARGS: string = "";
+let UI_STATUS: string = "Open or drop a .nxw or .nxp file";
+let UI_STDIN_LINE: string = "";
+let UI_STDIN_WANT: bool = false;
+let UI_STDIN_QUEUE: []string;
+let UI_GUEST_FOCUS: bool = false;
+let UI_PENDING_RUN: bool = false;
+let UI_IN_FRAME: bool = false;
+let UI_LAST_FRAME: float = 0.0;
+let UI_CLOSED: bool = false;
+let UI_CURSOR_ON: bool = true;
+let PAGE_BARE: bool = false;
+// where the guest window was last drawn
+let UI_GX: int = 0;
+let UI_GY: int = 0;
+let UI_GW: int = 0;
+let UI_GH: int = 0;
+
+fn ui_asset(path: string, ok: *bool): string {
+    return nx_asset_load(path, ok);
+}
+
+fn ui_read_save(key: string, ok: *bool): string {
+    let good = false;
+    let s: string = nx_save_read(key, &good);
+    *ok = good;
+    return s;
+}
+
+fn ui_write_save(key: string, data: string): bool {
+    return nx_save_write(key, data) == 1;
+}
+
+fn ui_asset_size(path: string): int {
+    return nx_fetch_size(path);
+}
+
+fn ui_asset_span(path: string, off: int, n: int): string {
+    let ok = false;
+    return nx_fetch_span(path, off, n, &ok);
+}
+
+// ------------------------------------------------------------ console
+
+fn ui_console_append(s: string) {
+    if (len(s) > 0) nx_hb(s);
+    for (c in utf8_codes(s)) {
+        if (c == 10) {
+            CON_LINES.push(CON_PART);
+            CON_PART = "";
+        } else if (c == 13) {
+            // a lone CR rewinds the line (progress counters)
+            CON_PART = "";
+        } else if (c == 8) {
+            if (len(CON_PART) > 0) CON_PART = CON_PART.substring(0, len(CON_PART) - 1);
+        } else if (c == 9) {
+            CON_PART += " ";
+            while (len(CON_PART) % 8 != 0) CON_PART += " ";
+        } else if (c >= 32 && c < 127) {
+            CON_PART += (char)c;
+        } else if (c >= 127) {
+            CON_PART += "?";
+        }
+    }
+    if (len(CON_LINES) > CON_MAX) {
+        let keep: []string;
+        for (i in len(CON_LINES) - CON_MAX..<len(CON_LINES)) keep.push(CON_LINES[i]);
+        CON_LINES = keep;
+    }
+}
+
+fn ui_console_clear() {
+    CON_LINES.clear();
+    CON_PART = "";
+    CON_SCROLL = 0;
+}
+
+// wrapped display rows of the console, the last being the line in progress
+fn con_rows(cols: int, with_input: bool): []string {
+    let rows: []string;
+    let srcl: []string;
+    for (l in CON_LINES) srcl.push(l);
+    let last = CON_PART;
+    if (with_input) last += UI_STDIN_LINE + (UI_CURSOR_ON ? "_" : " ");
+    srcl.push(last);
+    for (l in srcl) {
+        if (len(l) <= cols) {
+            rows.push(l);
+            continue;
+        }
+        let at = 0;
+        while (at < len(l)) {
+            let n = len(l) - at < cols ? len(l) - at : cols;
+            rows.push(l.substring(at, n));
+            at += n;
+        }
+    }
+    return rows;
+}
+
+fn draw_console(x: int, y: int, w: int, h: int) {
+    gfx.fill(x, y, w, h, 18, 20, 24);
+    let cols = (w - 16) / CON_CW;
+    let vis = (h - 12) / CON_LH;
+    let rows = con_rows(cols, UI_STDIN_WANT || len(UI_STDIN_LINE) > 0);
+    let maxs = len(rows) - vis;
+    if (maxs < 0) maxs = 0;
+    let mx = gfx.mouse_x();
+    let my = gfx.mouse_y();
+    if (mx >= x && my >= y && mx < x + w && my < y + h) CON_SCROLL += gfx.wheel() * 3;
+    if (CON_SCROLL > maxs) CON_SCROLL = maxs;
+    if (CON_SCROLL < 0) CON_SCROLL = 0;
+    let first = len(rows) - vis - CON_SCROLL;
+    if (first < 0) first = 0;
+    for (k, vis) {
+        let i = first + k;
+        if (i >= len(rows)) break;
+        let r = rows[i];
+        let col = 220;
+        if (r.starts_with("[fault]") || r.starts_with("[unsupported]") || r.starts_with("error:")) gfx.text(x + 8, y + 6 + k * CON_LH, r, 255, 120, 110, 1);
+        else if (r.starts_with("[")) gfx.text(x + 8, y + 6 + k * CON_LH, r, 140, 190, 255, 1);
+        else gfx.text(x + 8, y + 6 + k * CON_LH, r, col, col, col, 1);
+    }
+    if (CON_SCROLL > 0) ui.caption(x + w - 120, y + 4, "scrolled up " + (string)CON_SCROLL);
+}
+
+// ------------------------------------------------------------ stdin
+
+// the guest wants input: hand over whatever lines the user has entered
+fn ui_stdin_take() {
+    UI_STDIN_WANT = true;
+    for (l in UI_STDIN_QUEUE) STDIN_BUF += l;
+    UI_STDIN_QUEUE.clear();
+}
+
+fn ui_stdin_keys() {
+    if (UI_GUEST_FOCUS) return;
+    let typed: string = gfx.typed();
+    for (c in utf8_codes(typed)) {
+        if (c >= 32 && c < 127) UI_STDIN_LINE += (char)c;
+    }
+    if (gfx.pressed("backspace") == 1 && len(UI_STDIN_LINE) > 0) UI_STDIN_LINE = UI_STDIN_LINE.substring(0, len(UI_STDIN_LINE) - 1);
+    if (gfx.pressed("enter") == 1 && RUN_ACTIVE) {
+        ui_console_append(UI_STDIN_LINE + "\n");
+        UI_STDIN_QUEUE.push(UI_STDIN_LINE + "\n");
+        UI_STDIN_LINE = "";
+        CON_SCROLL = 0;
+        if (UI_STDIN_WANT) ui_stdin_take();
+        UI_STDIN_WANT = false;
+    }
+    // Ctrl+D / Ctrl+Z: end of input
+    if (gfx.key("ctrl") == 1 && (gfx.pressed("d") == 1 || gfx.pressed("z") == 1) && RUN_ACTIVE) {
+        STDIN_EOF = true;
+        ui_console_append("^Z\n");
+    }
+}
+
+// ------------------------------------------------------------ programs
+
+fn ui_split_args(s: string): []string {
+    let out: []string;
+    let cur: string = "";
+    let quoted = false;
+    let have = false;
+    for (i in 0..<len(s)) {
+        let c = s[i];
+        if (c == '"') {
+            quoted = !quoted;
+            have = true;
+        } else if (c == ' ' && !quoted) {
+            if (have) out.push(cur);
+            cur = "";
+            have = false;
+        } else {
+            cur += c;
+            have = true;
+        }
+    }
+    if (have) out.push(cur);
+    return out;
+}
+
+fn ui_load_file(name: string, data: string) {
+    UI_FILE = name;
+    UI_DATA = data;
+    if (RUN_ACTIVE) HOST_STOP = true;
+    UI_PENDING_RUN = true;
+}
+
+fn ui_start() {
+    UI_PENDING_RUN = false;
+    if (len(UI_DATA) == 0) return;
+    ui_console_clear();
+    UI_STDIN_LINE = "";
+    UI_STDIN_QUEUE.clear();
+    UI_STDIN_WANT = false;
+    UI_GUEST_FOCUS = false;
+    disp_reset();
+    SAVE_PATH = UI_FILE;
+    if (run_start(UI_DATA, UI_FILE, ui_split_args(UI_ARGS))) {
+        UI_STATUS = "Running " + UI_FILE;
+    } else {
+        UI_STATUS = "Could not start " + UI_FILE;
+    }
+}
+
+fn ui_check_drop() {
+    let path: string = gfx.drop();
+    if (len(path) == 0) return;
+    let data: string = os.load(path);
+    let name = base_name(replace_all(path, "\\", "/"));
+    if (len(data) == 0) {
+        UI_STATUS = "Could not read " + name;
+        return;
+    }
+    if (ends_with_ci(name, ".exe") || ends_with_ci(name, ".dll")) {
+        UI_STATUS = name + " is a Windows file: convert it with exe2nxw first";
+        return;
+    }
+    ui_load_file(name, data);
+}
+
+// ------------------------------------------------------------ frame
+
+// Replay queued presses and releases to the guest, in order, before the polled
+// state goes in. (ox, oy) is where the guest is drawn, s its scale.
+fn ui_replay_mouse(ox: int, oy: int, s: float, w: int, h: int) {
+    nx_js_mouse_fb(gfx.width(), gfx.height());
+    let n = nx_js_mouse_count();
+    if (n == 0) return;
+    for (i, n) {
+        let kind = nx_js_mouse_field(i, 0);
+        let x = nx_js_mouse_field(i, 1) - ox;
+        let y = nx_js_mouse_field(i, 2) - oy;
+        let b = nx_js_mouse_field(i, 3);
+        if (!RUN_ACTIVE) continue;
+        let inside = x >= 0 && y >= 0 && x < w && y < h;
+        // a press counts only on the guest; a release always ends a press
+        if (kind == 1 && !inside && CAPTURE_HWND == 0) continue;
+        if (kind == 2 && MOUSE_BTN == 0) continue;
+        gui_mouse((int)((float)x / s), (int)((float)y / s), b, 0);
+    }
+    nx_js_mouse_clear();
+}
+
+
+// An exported HTML page: the canvas is the program. A window fills it; a
+// console program keeps the text screen.
+fn ui_frame_page() {
+    DISP_SCALE = 1.0;
+    gfx.poll();
+    if (gfx.closed() == 1) {
+        UI_CLOSED = true;
+        HOST_STOP = true;
+    }
+    // The scheduler asks for a frame more than once per guest frame. Uploading
+    // the same window again is most of the spare time under a 60 Hz clock.
+    if (!DISPLAY_DIRTY && DISP_IMG != 0 && gfx.width() == DISP_W && gfx.height() == DISP_H) {
+        ui_replay_mouse(0, 0, 1.0, DISP_W, DISP_H);
+        if (RUN_ACTIVE) disp_feed_input(0, 0, true, true);
+        return;
+    }
+    let img = disp_image();
+    if (img != 0) {
+        if (gfx.width() != DISP_W || gfx.height() != DISP_H) gfx.resize(DISP_W, DISP_H, 1);
+        gfx.fill(0, 0, DISP_W, DISP_H, 0, 0, 0);
+        gfx.blit(0, 0, img, 0, 0, DISP_W, DISP_H);
+        if (win_alive(MAIN_HWND) && WINS[MAIN_HWND].title != DISP_TITLE) {
+            DISP_TITLE = WINS[MAIN_HWND].title;
+            if (len(DISP_TITLE) > 0) gfx.title(DISP_TITLE);
+        }
+        ui_replay_mouse(0, 0, 1.0, DISP_W, DISP_H);
+        if (RUN_ACTIVE) disp_feed_input(0, 0, true, true);
+    } else {
+        draw_console(0, 0, gfx.width(), gfx.height());
+        ui_stdin_keys();
+    }
+    gfx.present();
+    UI_LAST_FRAME = now_ms();
+}
+
+// draw one frame of the page and take its input. Called from the main loop
+// and, while the guest runs, from the runtime's host_frame.
+let HB_AT: float = 0.0;
+let HB_STEPS: long = 0;
+
+fn ui_heartbeat() {
+    if (!RUN_ACTIVE) return;
+    let t = now_ms();
+    if (t - HB_AT < 2000.0) return;
+    HB_AT = t;
+    let dsteps = STEPS - HB_STEPS;
+    HB_STEPS = STEPS;
+    let where = "0x" + hex(RIP);
+    let mi = module_index_of_addr(RIP);
+    if (mi >= 0) where = MODS[mi].name + "+0x" + hex(RIP - MODS[mi].base);
+    let thr = "";
+    let ti = 0;
+    while (ti < len(THREADS) && ti < 4) {
+        thr = thr + (string)THREADS[ti].state + "@" + hex(THREADS[ti].rip) + " ";
+        ti += 1;
+    }
+    nx_hb("[hb] " + where + " api=" + API_FN + " read=" + (string)(long)READ_N + " dstp=" + (string)(long)dsteps + " stop=" + (string)CPU_STOP + " " + thr);
+}
+
+fn ui_frame() {
+    ui_heartbeat();
+    if (UI_IN_FRAME) return;
+    UI_IN_FRAME = true;
+    if (PAGE_BARE) {
+        ui_frame_page();
+        UI_IN_FRAME = false;
+        return;
+    }
+    // While a program runs, redraw the page when its window changed, or ten
+    // times a second for the rest of the page; in between only take input.
+    // A full frame is a canvas upload and a yield to the browser.
+    if (RUN_ACTIVE && UI_GW > 0 && !DISPLAY_DIRTY && now_ms() - UI_LAST_FRAME < 100.0) {
+        gfx.poll();
+        if (gfx.closed() == 1) {
+            UI_CLOSED = true;
+            HOST_STOP = true;
+        }
+        ui_replay_mouse(UI_GX, UI_GY, DISP_SCALE, UI_GW, UI_GH);
+        let mx = gfx.mouse_x() - UI_GX;
+        let my = gfx.mouse_y() - UI_GY;
+        let inside = mx >= 0 && my >= 0 && mx < UI_GW && my < UI_GH;
+        disp_feed_input(UI_GX, UI_GY, UI_GUEST_FOCUS, inside || CAPTURE_HWND != 0);
+        UI_IN_FRAME = false;
+        return;
+    }
+    UI_LAST_FRAME = now_ms();
+    UI_CURSOR_ON = ((int)(now_ms() / 500.0)) % 2 == 0;
+    gfx.poll();
+    if (gfx.closed() == 1) {
+        UI_CLOSED = true;
+        HOST_STOP = true;
+    }
+    ui.background();
+    // toolbar
+    gfx.fill(0, 0, UI_W, UI_BAR, 32, 36, 44);
+    if (ui.button(10, 10, 96, 32, "Open...")) gfx.opendialog("*.nxw;*.nxp");
+    ui.tooltip("Open a .nxw program or .nxp package (or drop one on the page)");
+    if (RUN_ACTIVE) {
+        if (ui.button(114, 10, 80, 32, "Stop", "danger")) HOST_STOP = true;
+    } else {
+        if (ui.button(114, 10, 80, 32, "Run", len(UI_DATA) > 0 ? "primary" : "secondary") && len(UI_DATA) > 0) UI_PENDING_RUN = true;
+    }
+    UI_ARGS = ui.textbox(204, 10, 300, UI_ARGS, "command-line arguments");
+    ui.text(518, 8, len(UI_FILE) > 0 ? UI_FILE : "nxrun", 15, 235, 238, 245);
+    ui.caption(518, 28, UI_STATUS);
+    ui_check_drop();
+
+    // guest window
+    let con_y = UI_BAR + 8;
+    let gx = 8;
+    let gy = UI_BAR + 8;
+    let img = 0;
+    let fw = 0;
+    let fh = 0;
+    if (disp_guest_size(&fw, &fh)) {
+        DISP_W = fw;
+        DISP_H = fh;
+        img = 1;
+    }
+    if (img != 0) {
+        // fit the whole guest window, keeping its shape; leave the console
+        // at least 80 pixels
+        let aw = UI_W - 16;
+        let ah = UI_H - UI_BAR - 8 - 10 - 80;
+        let s = 1.0;
+        if (DISP_W > aw) s = (float)aw / (float)DISP_W;
+        if ((float)DISP_H * s > (float)ah) s = (float)ah / (float)DISP_H;
+        DISP_SCALE = s;
+        let gw = (int)((float)DISP_W * s);
+        let gh = (int)((float)DISP_H * s);
+        gx = (UI_W - gw) / 2;
+        UI_GX = gx;
+        UI_GY = gy;
+        UI_GW = gw;
+        UI_GH = gh;
+        gfx.fill(gx - 2, gy - 2, gw + 4, gh + 4, UI_GUEST_FOCUS ? 90 : 60, UI_GUEST_FOCUS ? 150 : 64, UI_GUEST_FOCUS ? 255 : 72);
+        img = s == 1.0 ? disp_image() : disp_image_fit(gw, gh);
+        if (img != 0) gfx.blit(gx, gy, img);
+        con_y = gy + gh + 10;
+        let mx = gfx.mouse_x();
+        let my = gfx.mouse_y();
+        let inside = mx >= gx && my >= gy && mx < gx + gw && my < gy + gh;
+        if (gfx.mouse("left") == 1 || gfx.mouse("right") == 1) {
+            if (inside && !UI_GUEST_FOCUS) UI_GUEST_FOCUS = true;
+            else if (!inside && my > UI_BAR && UI_GUEST_FOCUS) UI_GUEST_FOCUS = false;
+        }
+        ui_replay_mouse(gx, gy, s, gw, gh);
+        if (RUN_ACTIVE) disp_feed_input(gx, gy, UI_GUEST_FOCUS, inside || CAPTURE_HWND != 0);
+        if (UI_GUEST_FOCUS) ui.caption(gx, con_y - 2, "Keyboard goes to the program. Click outside it to type in the console.");
+        if (UI_GUEST_FOCUS) con_y += 16;
+    } else {
+        UI_GUEST_FOCUS = false;
+        UI_GW = 0;
+        nx_js_mouse_clear();
+    }
+    ui_stdin_keys();
+    draw_console(8, con_y, UI_W - 16, UI_H - con_y - 8);
+    gfx.present();
+    UI_IN_FRAME = false;
+}
+
+fn ui_idle(ms: int) {
+    ui_frame();
+    time.sleep(ms < 1 ? 1 : (ms > 16 ? 16 : ms));
+}
+
+fn ui_main(): int {
+    HOST_ECHO = false;
+    PAGE_BARE = nx_has_page() != 0;
+    ui.open("nxrun", UI_W, UI_H);
+    ui.theme("dark");
+    gfx.maxfps(0);
+    nx_js_mouse_install();
+    DISP_QUEUED_BUTTONS = true;
+    if (PAGE_BARE) {
+        ui_console_append("Loading...\n");
+        ui_frame();
+        let ok = false;
+        let data: string = nx_page_load(&ok);
+        let name: string = nx_page_name();
+        if (ok && len(data) > 0) ui_load_file(len(name) > 0 ? name : "program.nxw", data);
+        else ui_console_append("Could not load the program\n");
+    }
+    let q_args: string = nx_query("args");
+    if (len(q_args) > 0) UI_ARGS = q_args;
+    let pkg: string = nx_query("pkg");
+    if (len(pkg) > 0) {
+        UI_STATUS = "Downloading " + pkg + "...";
+        ui_frame();
+        let ok = false;
+        let data: string = nx_fetch(pkg, &ok);
+        if (ok && len(data) > 0) {
+            let clean = replace_all(pkg.split("?")[0], "\\", "/");
+            let slash = clean.last_index_of("/");
+            if (slash >= 0) FS_ROOT = clean.substring(0, slash);
+            ui_load_file(base_name(clean), data);
+        }
+        else UI_STATUS = "Could not download " + pkg;
+    }
+    while (!UI_CLOSED) {
+        if (UI_PENDING_RUN && !RUN_ACTIVE) ui_start();
+        if (RUN_ACTIVE) {
+            if (!run_some(12.0)) {
+                UI_STATUS = UI_FILE + " ended";
+                UI_STDIN_WANT = false;
+                disp_release_keys();
+            }
+            if (now_ms() - UI_LAST_FRAME >= 16.0) ui_frame();
+        } else {
+            ui_frame();
+            time.sleep(16);
+        }
+    }
+    return 0;
+}

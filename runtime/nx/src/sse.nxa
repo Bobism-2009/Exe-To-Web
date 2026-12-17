@@ -1,0 +1,1574 @@
+// MMX / SSE / SSE2 / SSE3 / SSSE3 / SSE4.1 / SSE4.2 / AES-NI / PCLMUL.
+// Vector registers live in one byte array: XMM i at i*16, MMX i at 256+i*8,
+// scratch at VT0 / VT1 / VT2.
+#include <math.h>
+
+let const VT0: int = 320;
+let const VT1: int = 336;
+let const VT2: int = 352;
+
+let V: unsigned char[400];
+let AES_SBOX: []int;
+let AES_INV: []int;
+let CRC32C_T: []unsigned int;
+
+fn vec_reset() {
+    for (i, 400) V[i] = 0;
+    if (len(AES_SBOX) == 0) aes_init();
+    if (len(CRC32C_T) == 0) {
+        for (n, 256) {
+            let c = (unsigned int)n;
+            for (k, 8) {
+                if ((c & 1) != 0) c = 0x82f63b78 ^ (c >> 1); else c = c >> 1;
+            }
+            CRC32C_T.push(c);
+        }
+    }
+}
+
+fn vq(o: int): unsigned long {
+    let v: unsigned long = 0;
+    memcpy(&v, &V[o], 8);
+    return v;
+}
+
+fn vsq(o: int, v: unsigned long) {
+    let x = v;
+    memcpy(&V[o], &x, 8);
+}
+
+fn vd(o: int): unsigned long {
+    let v: unsigned int = 0;
+    memcpy(&v, &V[o], 4);
+    return (unsigned long)v;
+}
+
+fn vsd(o: int, v: unsigned long) {
+    let x = (unsigned int)v;
+    memcpy(&V[o], &x, 4);
+}
+
+fn vw(o: int): unsigned long {
+    return (unsigned long)V[o] | ((unsigned long)V[o + 1] << 8);
+}
+
+fn vsw(o: int, v: unsigned long) {
+    V[o] = (unsigned char)v;
+    V[o + 1] = (unsigned char)(v >> 8);
+}
+
+fn vcopy(dst: int, src: int, n: int) {
+    if (dst != src) memmove(&V[dst], &V[src], n);
+}
+
+fn vzero(o: int, n: int) {
+    memset(&V[o], 0, n);
+}
+
+fn vf(o: int): float32 {
+    return from_bits32((unsigned int)vd(o));
+}
+
+fn vsf(o: int, x: float32) {
+    vsd(o, (unsigned long)bits(x));
+}
+
+fn vg(o: int): float {
+    return from_bits64(vq(o));
+}
+
+fn vsg(o: int, x: float) {
+    vsq(o, bits(x));
+}
+
+// element es (1,2,4,8) at lane i
+fn lget(o: int, i: int, es: int): unsigned long {
+    let p = o + i * es;
+    if (es == 1) return (unsigned long)V[p];
+    if (es == 2) return vw(p);
+    if (es == 4) return vd(p);
+    return vq(p);
+}
+
+fn lset(o: int, i: int, es: int, v: unsigned long) {
+    let p = o + i * es;
+    if (es == 1) V[p] = (unsigned char)v;
+    else if (es == 2) vsw(p, v);
+    else if (es == 4) vsd(p, v);
+    else vsq(p, v);
+}
+
+fn vmem_load(a: unsigned long, o: int, n: int) {
+    for (i, n) V[o + i] = (unsigned char)rd8(a + (unsigned long)i);
+}
+
+fn vmem_store(a: unsigned long, o: int, n: int) {
+    if (in_mem(a, (unsigned long)n)) {
+        memcpy(&MEM[a - MEM_BASE], &V[o], n);
+        return;
+    }
+    for (i, n) wr8(a + (unsigned long)i, (unsigned long)V[o + i]);
+}
+
+fn xreg(i: int): int {
+    return i * 16;
+}
+
+fn mreg(i: int): int {
+    return 256 + (i & 7) * 8;
+}
+
+// register operand offset (MMX when mmx)
+fn sreg_off(mmx: bool): int {
+    return mmx ? mreg(m_reg) : xreg(m_reg);
+}
+
+// r/m operand offset; memory is loaded into VT0 (n bytes)
+fn srm_off(mmx: bool, n: int): int {
+    if (m_isreg) return mmx ? mreg(m_rm) : xreg(m_rm);
+    vzero(VT0, 16);
+    vmem_load(m_ea, VT0, n);
+    return VT0;
+}
+
+fn sat_s(v: long, es: int): unsigned long {
+    let hi: long = 127;
+    let lo: long = -128;
+    if (es == 2) {
+        hi = 32767;
+        lo = -32768;
+    } else if (es == 4) {
+        hi = 2147483647;
+        lo = -2147483648;
+    }
+    if (v > hi) return (unsigned long)hi & szmask(es);
+    if (v < lo) return (unsigned long)lo & szmask(es);
+    return (unsigned long)v & szmask(es);
+}
+
+fn sat_u(v: long, es: int): unsigned long {
+    let hi = (long)szmask(es);
+    if (v > hi) return (unsigned long)hi;
+    if (v < 0) return 0;
+    return (unsigned long)v;
+}
+
+// Integer lane ops. kind:
+//  0 add 1 sub 2 adds 3 addus 4 subs 5 subus 6 cmpeq 7 cmpgt 8 minu 9 maxu
+// 10 mins 11 maxs 12 avg 13 mullo 14 mulhs 15 mulhu 16 and 17 andn 18 or 19 xor
+// 20 sign 21 abs(src) 22 mulhrs
+fn lanes(kind: int, es: int, d: int, s: int, w: int) {
+    let n = w / es;
+    let m = szmask(es);
+    for (i, n) {
+        let a = lget(d, i, es);
+        let b = lget(s, i, es);
+        let sa = (long)sxn(a, es);
+        let sb2 = (long)sxn(b, es);
+        let r: unsigned long = 0;
+        switch (kind) {
+            case 0: r = (a + b) & m; break; 
+            case 1: r = (a - b) & m; break; 
+            case 2: r = sat_s(sa + sb2, es); break; 
+            case 3: r = sat_u((long)a + (long)b, es); break; 
+            case 4: r = sat_s(sa - sb2, es); break; 
+            case 5: r = sat_u((long)a - (long)b, es); break; 
+            case 6: r = a == b ? m : (unsigned long)0; break; 
+            case 7: r = sa > sb2 ? m : (unsigned long)0; break; 
+            case 8: r = a < b ? a : b; break; 
+            case 9: r = a > b ? a : b; break; 
+            case 10: r = sa < sb2 ? a : b; break; 
+            case 11: r = sa > sb2 ? a : b; break; 
+            case 12: r = (a + b + 1) >> 1; break; 
+            case 13: r = (unsigned long)(sa * sb2) & m; break; 
+            case 14: r = (unsigned long)((sa * sb2) >> (es * 8)) & m; break; 
+            case 15: r = ((a * b) >> (es * 8)) & m; break; 
+            case 16: r = a & b; break; 
+            case 17: r = ~a & b & m; break; 
+            case 18: r = a | b; break; 
+            case 19: r = a ^ b; break; 
+            case 20:
+                if (sb2 < 0) r = ((unsigned long)0 - a) & m;
+                else if (sb2 == 0) r = 0;
+                else r = a;
+                break;
+            
+            case 21: r = sb2 < 0 ? ((unsigned long)(0 - sb2) & m) : b; break; 
+            default: r = (unsigned long)((((sa * sb2) >> 14) + 1) >> 1) & m; 
+        }
+        lset(VT2, i, es, r);
+    }
+    vcopy(d, VT2, w);
+}
+
+// shifts by count; kind 0 sll 1 srl 2 sra
+fn lane_shift(kind: int, es: int, d: int, cnt: unsigned long, w: int) {
+    let n = w / es;
+    let bits = (unsigned long)(es * 8);
+    for (i, n) {
+        let a = lget(d, i, es);
+        let r: unsigned long = 0;
+        if (kind == 0) r = cnt >= bits ? (unsigned long)0 : (a << cnt) & szmask(es);
+        else if (kind == 1) r = cnt >= bits ? (unsigned long)0 : a >> cnt;
+        else {
+            let c = cnt >= bits ? bits - 1 : cnt;
+            r = (unsigned long)((long)sxn(a, es) >> c) & szmask(es);
+        }
+        lset(d, i, es, r);
+    }
+}
+
+fn unpack(es: int, d: int, s: int, w: int, high: bool) {
+    let half = w / es / 2;
+    let start = high ? half : 0;
+    for (i, half) {
+        lset(VT2, i * 2, es, lget(d, start + i, es));
+        lset(VT2, i * 2 + 1, es, lget(s, start + i, es));
+    }
+    vcopy(d, VT2, w);
+}
+
+// pack from es to es/2; kind 0 signed sat, 1 unsigned sat
+fn pack(es: int, d: int, s: int, w: int, unsigned_sat: bool) {
+    let n = w / es;
+    let oes = es / 2;
+    for (i, n) {
+        let a = (long)sxn(lget(d, i, es), es);
+        let b = (long)sxn(lget(s, i, es), es);
+        lset(VT2, i, oes, unsigned_sat ? sat_u(a, oes) : sat_s(a, oes));
+        lset(VT2, n + i, oes, unsigned_sat ? sat_u(b, oes) : sat_s(b, oes));
+    }
+    vcopy(d, VT2, w);
+}
+
+// ----------------------------------------------------------- float helpers
+
+fn round_mx(x: float, mode: int): float {
+    if (mode == 1) return floor(x);
+    if (mode == 2) return ceil(x);
+    if (mode == 3) return trunc(x);
+    return nearbyint(x);
+}
+
+fn mx_mode(): int {
+    return (int)((MXCSR >> 13) & 3);
+}
+
+fn f2i(x: float, is64: bool, truncate: bool): unsigned long {
+    if (isnan(x)) return is64 ? 0x8000000000000000 : (unsigned long)0x80000000;
+    let r = truncate ? trunc(x) : round_mx(x, mx_mode());
+    if (is64) {
+        if (r >= 9223372036854775808.0 || r < -9223372036854775808.0) return 0x8000000000000000;
+        return (unsigned long)(long)r;
+    }
+    if (r > 2147483647.0 || r < -2147483648.0) return (unsigned long)0x80000000;
+    return (unsigned long)(unsigned int)(int)r;
+}
+
+fn fcmp_pred(a: float, b: float, p: int): bool {
+    let un = isnan(a) || isnan(b);
+    switch (p & 7) {
+        case 0: return !un && a == b;
+        case 1: return !un && a < b;
+        case 2: return !un && a <= b;
+        case 3: return un;
+        case 4: return un || a != b;
+        case 5: return un || !(a < b);
+        case 6: return un || !(a <= b);
+        default: return !un;
+    }
+    return false;
+}
+
+// kind: 0 add 1 mul 2 sub 3 min 4 div 5 max 6 sqrt
+fn fop(kind: int, a: float, b: float): float {
+    switch (kind) {
+        case 0: return a + b;
+        case 1: return a * b;
+        case 2: return a - b;
+        case 3: return a < b ? a : b;
+        case 4: return a / b;
+        case 5: return a > b ? a : b;
+        default: return sqrt(b);
+    }
+    return 0.0;
+}
+
+fn fop32(kind: int, a: float32, b: float32): float32 {
+    switch (kind) {
+        case 0: return a + b;
+        case 1: return a * b;
+        case 2: return a - b;
+        case 3: return a < b ? a : b;
+        case 4: return a / b;
+        case 5: return a > b ? a : b;
+        default: return (float32)sqrt((float)b);
+    }
+    return a;
+}
+
+// packed / scalar float arithmetic. dbl: lanes are doubles. scalar: lane 0 only.
+fn farith(kind: int, d: int, s: int, dbl: bool, scalar: bool) {
+    if (dbl) {
+        let n = scalar ? 1 : 2;
+        for (i, n) vsg(d + i * 8, fop(kind, vg(d + i * 8), vg(s + i * 8)));
+    } else {
+        let n = scalar ? 1 : 4;
+        for (i, n) vsf(d + i * 4, fop32(kind, vf(d + i * 4), vf(s + i * 4)));
+    }
+}
+
+fn fcompare(d: int, s: int, dbl: bool, scalar: bool, pred: int) {
+    if (dbl) {
+        let n = scalar ? 1 : 2;
+        for (i, n) vsq(d + i * 8, fcmp_pred(vg(d + i * 8), vg(s + i * 8), pred) ? 0xffffffffffffffff : (unsigned long)0);
+    } else {
+        let n = scalar ? 1 : 4;
+        for (i, n) vsd(d + i * 4, fcmp_pred((float)vf(d + i * 4), (float)vf(s + i * 4), pred) ? 0xffffffff : (unsigned long)0);
+    }
+}
+
+fn comis(a: float, b: float) {
+    FL &= ~(unsigned int)F_ARITH;
+    if (isnan(a) || isnan(b)) FL |= F_ZF | F_PF | F_CF;
+    else if (a < b) FL |= F_CF;
+    else if (a == b) FL |= F_ZF;
+}
+
+fn sse_is_op(op: int): bool {
+    if (op >= 0x10 && op <= 0x17) return true;
+    if (op >= 0x28 && op <= 0x2f) return true;
+    if (op >= 0x50 && op <= 0x7f) return true;
+    if (op == 0xc2 || (op >= 0xc4 && op <= 0xc6)) return true;
+    if (op >= 0xd0) return true;
+    return false;
+}
+
+// write the r/m destination (xmm reg or memory) from offset o, n bytes
+fn store_rm(mmx: bool, o: int, n: int) {
+    if (m_isreg) vcopy(mmx ? mreg(m_rm) : xreg(m_rm), o, n);
+    else vmem_store(m_ea, o, n);
+}
+
+fn sse_exec(op: int) {
+    let p66 = d_66;
+    let pf3 = d_rep == 0xf3;
+    let pf2 = d_rep == 0xf2;
+    let mmx = !p66 && !pf3 && !pf2;
+    // integer ops in 60-7F / D0-FF use MMX without 66
+    switch (op) {
+        case 0x10:
+        case 0x11:
+            modrm(0);
+            let n = 16;
+            if (pf3) n = 4;
+            if (pf2) n = 8;
+            let r = xreg(m_reg);
+            if (op == 0x10) {
+                if (m_isreg) {
+                    vcopy(r, xreg(m_rm), n);
+                } else {
+                    vzero(VT0, 16);
+                    vmem_load(m_ea, VT0, n);
+                    vcopy(r, VT0, 16);
+                }
+            } else {
+                if (m_isreg) vcopy(xreg(m_rm), r, n); else vmem_store(m_ea, r, n);
+            }
+            return;
+        
+        case 0x12:
+            modrm(0);
+            let r = xreg(m_reg);
+            if (pf2) {
+                let s = srm_off(false, 8);
+                vcopy(VT1, s, 8);
+                vcopy(r, VT1, 8);
+                vcopy(r + 8, VT1, 8);
+            } else if (pf3) {
+                let s = srm_off(false, 16);
+                vcopy(VT1, s, 16);
+                vsd(r, vd(VT1));
+                vsd(r + 4, vd(VT1));
+                vsd(r + 8, vd(VT1 + 8));
+                vsd(r + 12, vd(VT1 + 8));
+            } else if (m_isreg && !p66) {
+                vcopy(r, xreg(m_rm) + 8, 8);
+            } else {
+                vmem_load(m_ea, r, 8);
+            }
+            return;
+        
+        case 0x13:
+            modrm(0);
+            vmem_store(m_ea, xreg(m_reg), 8);
+            return;
+        
+        case 0x14:
+        case 0x15:
+            modrm(0);
+            let s = srm_off(false, 16);
+            unpack(p66 ? 8 : 4, xreg(m_reg), s, 16, op == 0x15);
+            return;
+        
+        case 0x16:
+            modrm(0);
+            let r = xreg(m_reg);
+            if (pf3) {
+                let s = srm_off(false, 16);
+                vcopy(VT1, s, 16);
+                vsd(r, vd(VT1 + 4));
+                vsd(r + 4, vd(VT1 + 4));
+                vsd(r + 8, vd(VT1 + 12));
+                vsd(r + 12, vd(VT1 + 12));
+            } else if (m_isreg) {
+                vcopy(r + 8, xreg(m_rm), 8);
+            } else {
+                vmem_load(m_ea, r + 8, 8);
+            }
+            return;
+        
+        case 0x17:
+            modrm(0);
+            vmem_store(m_ea, xreg(m_reg) + 8, 8);
+            return;
+        
+        case 0x28:
+        case 0x29:
+        case 0x2b:
+            modrm(0);
+            if (op == 0x28) {
+                let s = srm_off(false, 16);
+                vcopy(xreg(m_reg), s, 16);
+            } else {
+                store_rm(false, xreg(m_reg), 16);
+            }
+            return;
+        
+        case 0x2a:
+            modrm(0);
+            let r = xreg(m_reg);
+            if (pf3 || pf2) {
+                let is64 = (d_rex & 8) != 0;
+                let v = rrm(is64 ? 8 : 4);
+                let x = is64 ? (float)(long)v : (float)(int)(unsigned int)v;
+                if (pf3) vsf(r, (float32)x); else vsg(r, x);
+            } else {
+                let s = srm_off(true, 8);
+                vcopy(VT1, s, 8);
+                if (p66) {
+                    vsg(r, (float)(int)(unsigned int)vd(VT1));
+                    vsg(r + 8, (float)(int)(unsigned int)vd(VT1 + 4));
+                } else {
+                    vsf(r, (float32)(int)(unsigned int)vd(VT1));
+                    vsf(r + 4, (float32)(int)(unsigned int)vd(VT1 + 4));
+                }
+            }
+            return;
+        
+        case 0x2c:
+        case 0x2d:
+            modrm(0);
+            let tr = op == 0x2c;
+            if (pf3 || pf2) {
+                let is64 = (d_rex & 8) != 0;
+                let s = srm_off(false, pf2 ? 8 : 4);
+                let x = pf2 ? vg(s) : (float)vf(s);
+                wreg(m_reg, is64 ? 8 : 4, f2i(x, is64, tr));
+            } else {
+                let s = srm_off(false, p66 ? 16 : 8);
+                vcopy(VT1, s, 16);
+                let d = mreg(m_reg);
+                if (p66) {
+                    vsd(d, f2i(vg(VT1), false, tr));
+                    vsd(d + 4, f2i(vg(VT1 + 8), false, tr));
+                } else {
+                    vsd(d, f2i((float)vf(VT1), false, tr));
+                    vsd(d + 4, f2i((float)vf(VT1 + 4), false, tr));
+                }
+            }
+            return;
+        
+        case 0x2e:
+        case 0x2f:
+            modrm(0);
+            let s = srm_off(false, p66 ? 8 : 4);
+            let r = xreg(m_reg);
+            if (p66) comis(vg(r), vg(s)); else comis((float)vf(r), (float)vf(s));
+            return;
+        
+        case 0x50:
+            modrm(0);
+            let s = xreg(m_rm);
+            let v: unsigned long = 0;
+            if (p66) {
+                v = (vq(s) >> 63) | ((vq(s + 8) >> 63) << 1);
+            } else {
+                for (i, 4) v |= (vd(s + i * 4) >> 31) << i;
+            }
+            wreg(m_reg, 4, v);
+            return;
+        
+        case 0x51:
+        case 0x58:
+        case 0x59:
+        case 0x5c:
+        case 0x5d:
+        case 0x5e:
+        case 0x5f:
+            modrm(0);
+            let dbl = p66 || pf2;
+            let scalar = pf3 || pf2;
+            let s = srm_off(false, scalar ? (dbl ? 8 : 4) : 16);
+            let kind = 6;
+            if (op == 0x58) kind = 0;
+            else if (op == 0x59) kind = 1;
+            else if (op == 0x5c) kind = 2;
+            else if (op == 0x5d) kind = 3;
+            else if (op == 0x5e) kind = 4;
+            else if (op == 0x5f) kind = 5;
+            farith(kind, xreg(m_reg), s, dbl, scalar);
+            return;
+        
+        case 0x52:
+        case 0x53:
+            modrm(0);
+            let s = srm_off(false, pf3 ? 4 : 16);
+            vcopy(VT1, s, 16);
+            let d = xreg(m_reg);
+            let n = pf3 ? 1 : 4;
+            for (i, n) {
+                let x = (float)vf(VT1 + i * 4);
+                let r = op == 0x52 ? 1.0 / sqrt(x) : 1.0 / x;
+                vsf(d + i * 4, (float32)r);
+            }
+            return;
+        
+        case 0x54:
+        case 0x55:
+        case 0x56:
+        case 0x57:
+            modrm(0);
+            let s = srm_off(false, 16);
+            let kind = 16;
+            if (op == 0x55) kind = 17;
+            else if (op == 0x56) kind = 18;
+            else if (op == 0x57) kind = 19;
+            lanes(kind, 8, xreg(m_reg), s, 16);
+            return;
+        
+        case 0x5a:
+            modrm(0);
+            let d = xreg(m_reg);
+            if (pf3) {
+                let s = srm_off(false, 4);
+                vsg(d, (float)vf(s));
+            } else if (pf2) {
+                let s = srm_off(false, 8);
+                vsf(d, (float32)vg(s));
+            } else if (p66) {
+                let s = srm_off(false, 16);
+                vcopy(VT1, s, 16);
+                vsf(d, (float32)vg(VT1));
+                vsf(d + 4, (float32)vg(VT1 + 8));
+                vsq(d + 8, 0);
+            } else {
+                let s = srm_off(false, 8);
+                vcopy(VT1, s, 8);
+                vsg(d, (float)vf(VT1));
+                vsg(d + 8, (float)vf(VT1 + 4));
+            }
+            return;
+        
+        case 0x5b:
+            modrm(0);
+            let s = srm_off(false, 16);
+            vcopy(VT1, s, 16);
+            let d = xreg(m_reg);
+            for (i, 4) {
+                if (p66 || pf3) vsd(d + i * 4, f2i((float)vf(VT1 + i * 4), false, pf3));
+                else vsf(d + i * 4, (float32)(int)(unsigned int)vd(VT1 + i * 4));
+            }
+            return;
+        
+        case 0x60:
+        case 0x61:
+        case 0x62:
+        case 0x68:
+        case 0x69:
+        case 0x6a:
+        case 0x6c:
+        case 0x6d:
+            modrm(0);
+            let w = mmx ? 8 : 16;
+            let s = srm_off(mmx, w);
+            let es = 1;
+            if (op == 0x61 || op == 0x69) es = 2;
+            else if (op == 0x62 || op == 0x6a) es = 4;
+            else if (op == 0x6c || op == 0x6d) es = 8;
+            unpack(es, sreg_off(mmx), s, w, op >= 0x68);
+            return;
+        
+        case 0x63:
+        case 0x67:
+        case 0x6b:
+            modrm(0);
+            let w = mmx ? 8 : 16;
+            let s = srm_off(mmx, w);
+            if (op == 0x63) pack(2, sreg_off(mmx), s, w, false);
+            else if (op == 0x67) pack(2, sreg_off(mmx), s, w, true);
+            else pack(4, sreg_off(mmx), s, w, false);
+            return;
+        
+        case 0x64:
+        case 0x65:
+        case 0x66:
+        case 0x74:
+        case 0x75:
+        case 0x76:
+            modrm(0);
+            let w = mmx ? 8 : 16;
+            let s = srm_off(mmx, w);
+            let es = 1 << (op & 3);
+            lanes(op >= 0x74 ? 6 : 7, es, sreg_off(mmx), s, w);
+            return;
+        
+        case 0x6e:
+            modrm(0);
+            let is64 = (d_rex & 8) != 0;
+            let v = rrm(is64 ? 8 : 4);
+            let d = sreg_off(mmx);
+            vzero(d, mmx ? 8 : 16);
+            vsq(d, v);
+            return;
+        
+        case 0x6f:
+            modrm(0);
+            let w = mmx ? 8 : 16;
+            let s = srm_off(mmx, w);
+            vcopy(sreg_off(mmx), s, w);
+            return;
+        
+        case 0x70:
+            modrm(1);
+            let w = mmx ? 8 : 16;
+            let s = srm_off(mmx, w);
+            let imm = (int)f8();
+            vcopy(VT1, s, 16);
+            let d = sreg_off(mmx);
+            if (mmx) {
+                for (i, 4) vsw(VT2 + i * 2, vw(VT1 + ((imm >> (i * 2)) & 3) * 2));
+                vcopy(d, VT2, 8);
+            } else if (p66) {
+                for (i, 4) vsd(VT2 + i * 4, vd(VT1 + ((imm >> (i * 2)) & 3) * 4));
+                vcopy(d, VT2, 16);
+            } else if (pf3) {
+                vcopy(VT2, VT1, 8);
+                for (i, 4) vsw(VT2 + 8 + i * 2, vw(VT1 + 8 + ((imm >> (i * 2)) & 3) * 2));
+                vcopy(d, VT2, 16);
+            } else {
+                vcopy(VT2 + 8, VT1 + 8, 8);
+                for (i, 4) vsw(VT2 + i * 2, vw(VT1 + ((imm >> (i * 2)) & 3) * 2));
+                vcopy(d, VT2, 16);
+            }
+            return;
+        
+        case 0x71:
+        case 0x72:
+        case 0x73:
+            modrm(1);
+            let sub = m_reg & 7;
+            let cnt = f8();
+            let w = mmx ? 8 : 16;
+            let d = mmx ? mreg(m_rm) : xreg(m_rm);
+            let es = op == 0x71 ? 2 : (op == 0x72 ? 4 : 8);
+            if (op == 0x73 && (sub == 3 || sub == 7)) {
+                let c = (int)(cnt > 16 ? 16 : cnt);
+                vcopy(VT1, d, 16);
+                vzero(VT2, 16);
+                for (i, 16) {
+                    if (sub == 3) {
+                        if (i + c < 16) V[VT2 + i] = V[VT1 + i + c];
+                    } else {
+                        if (i - c >= 0) V[VT2 + i] = V[VT1 + i - c];
+                    }
+                }
+                vcopy(d, VT2, 16);
+                return;
+            }
+            let kind = sub == 2 ? 1 : (sub == 4 ? 2 : 0);
+            lane_shift(kind, es, d, cnt, w);
+            return;
+        
+        case 0x7c:
+        case 0x7d:
+            modrm(0);
+            let s = srm_off(false, 16);
+            vcopy(VT1, s, 16);
+            let d = xreg(m_reg);
+            vcopy(VT2, d, 16);
+            let sub = op == 0x7d;
+            if (p66) {
+                let a = sub ? vg(VT2) - vg(VT2 + 8) : vg(VT2) + vg(VT2 + 8);
+                let b = sub ? vg(VT1) - vg(VT1 + 8) : vg(VT1) + vg(VT1 + 8);
+                vsg(d, a);
+                vsg(d + 8, b);
+            } else {
+                let r0 = sub ? vf(VT2) - vf(VT2 + 4) : vf(VT2) + vf(VT2 + 4);
+                let r1 = sub ? vf(VT2 + 8) - vf(VT2 + 12) : vf(VT2 + 8) + vf(VT2 + 12);
+                let r2 = sub ? vf(VT1) - vf(VT1 + 4) : vf(VT1) + vf(VT1 + 4);
+                let r3 = sub ? vf(VT1 + 8) - vf(VT1 + 12) : vf(VT1 + 8) + vf(VT1 + 12);
+                vsf(d, (float32)r0);
+                vsf(d + 4, (float32)r1);
+                vsf(d + 8, (float32)r2);
+                vsf(d + 12, (float32)r3);
+            }
+            return;
+        
+        case 0x7e:
+            modrm(0);
+            if (pf3) {
+                let s = srm_off(false, 8);
+                let v = vq(s);
+                let d = xreg(m_reg);
+                vsq(d, v);
+                vsq(d + 8, 0);
+                return;
+            }
+            let is64 = (d_rex & 8) != 0;
+            let src = sreg_off(mmx);
+            if (is64) wrm(8, vq(src)); else wrm(4, vd(src));
+            return;
+        
+        case 0x7f:
+            modrm(0);
+            store_rm(mmx, sreg_off(mmx), mmx ? 8 : 16);
+            return;
+        
+        case 0xc2:
+            modrm(1);
+            let dbl = p66 || pf2;
+            let scalar = pf3 || pf2;
+            let s = srm_off(false, scalar ? (dbl ? 8 : 4) : 16);
+            let pred = (int)f8();
+            fcompare(xreg(m_reg), s, dbl, scalar, pred);
+            return;
+        
+        case 0xc4:
+            modrm(1);
+            let v = rrm(2);
+            let imm = (int)f8();
+            let d = sreg_off(mmx);
+            let lanesn = mmx ? 4 : 8;
+            vsw(d + (imm % lanesn) * 2, v);
+            return;
+        
+        case 0xc5:
+            modrm(1);
+            let s = mmx ? mreg(m_rm) : xreg(m_rm);
+            let imm = (int)f8();
+            let lanesn = mmx ? 4 : 8;
+            wreg(m_reg, 4, vw(s + (imm % lanesn) * 2));
+            return;
+        
+        case 0xc6:
+            modrm(1);
+            let s = srm_off(false, 16);
+            let imm = (int)f8();
+            vcopy(VT1, s, 16);
+            let d = xreg(m_reg);
+            vcopy(VT2, d, 16);
+            if (p66) {
+                vsq(d, vq(VT2 + (imm & 1) * 8));
+                vsq(d + 8, vq(VT1 + ((imm >> 1) & 1) * 8));
+            } else {
+                vsd(d, vd(VT2 + (imm & 3) * 4));
+                vsd(d + 4, vd(VT2 + ((imm >> 2) & 3) * 4));
+                vsd(d + 8, vd(VT1 + ((imm >> 4) & 3) * 4));
+                vsd(d + 12, vd(VT1 + ((imm >> 6) & 3) * 4));
+            }
+            return;
+        
+        case 0xd0:
+            modrm(0);
+            let s = srm_off(false, 16);
+            let d = xreg(m_reg);
+            if (p66) {
+                vsg(d, vg(d) - vg(s));
+                vsg(d + 8, vg(d + 8) + vg(s + 8));
+            } else {
+                for (i, 4) {
+                    let a = vf(d + i * 4);
+                    let b = vf(s + i * 4);
+                    vsf(d + i * 4, (float32)((i & 1) == 0 ? a - b : a + b));
+                }
+            }
+            return;
+        
+        case 0xd6:
+            modrm(0);
+            if (p66) {
+                if (m_isreg) {
+                    vsq(xreg(m_rm), vq(xreg(m_reg)));
+                    vsq(xreg(m_rm) + 8, 0);
+                } else {
+                    vmem_store(m_ea, xreg(m_reg), 8);
+                }
+            } else if (pf3) {
+                let d = xreg(m_reg);
+                vsq(d, vq(mreg(m_rm)));
+                vsq(d + 8, 0);
+            } else {
+                vsq(mreg(m_reg), vq(xreg(m_rm)));
+            }
+            return;
+        
+        case 0xd7:
+            modrm(0);
+            let s = mmx ? mreg(m_rm) : xreg(m_rm);
+            let n = mmx ? 8 : 16;
+            let v: unsigned long = 0;
+            for (i, n) v |= (unsigned long)((V[s + i] >> 7) & 1) << i;
+            wreg(m_reg, 4, v);
+            return;
+        
+        case 0xe6:
+            modrm(0);
+            let d = xreg(m_reg);
+            if (pf3) {
+                let s = srm_off(false, 8);
+                vcopy(VT1, s, 8);
+                vsg(d, (float)(int)(unsigned int)vd(VT1));
+                vsg(d + 8, (float)(int)(unsigned int)vd(VT1 + 4));
+            } else {
+                let s = srm_off(false, 16);
+                vcopy(VT1, s, 16);
+                vsd(d, f2i(vg(VT1), false, p66));
+                vsd(d + 4, f2i(vg(VT1 + 8), false, p66));
+                vsq(d + 8, 0);
+            }
+            return;
+        
+        case 0xe7:
+            modrm(0);
+            vmem_store(m_ea, sreg_off(mmx), mmx ? 8 : 16);
+            return;
+        
+        case 0xf0:
+            modrm(0);
+            vmem_load(m_ea, xreg(m_reg), 16);
+            return;
+        
+        case 0xf7:
+            modrm(0);
+            let s = sreg_off(mmx);
+            let msk = mmx ? mreg(m_rm) : xreg(m_rm);
+            let n = mmx ? 8 : 16;
+            let base = (areg(7) + src_seg_base()) & AMASK;
+            for (i, n) {
+                if ((V[msk + i] & 0x80) != 0) wr8(base + (unsigned long)i, (unsigned long)V[s + i]);
+            }
+            return;
+        
+        default:
+    }
+    // remaining integer SIMD ops D1-FF
+    modrm(0);
+    let w = mmx ? 8 : 16;
+    let s = srm_off(mmx, w);
+    let d = sreg_off(mmx);
+    switch (op) {
+        case 0xd1: lane_shift(1, 2, d, vq(s), w); return; 
+        case 0xd2: lane_shift(1, 4, d, vq(s), w); return; 
+        case 0xd3: lane_shift(1, 8, d, vq(s), w); return; 
+        case 0xd4: lanes(0, 8, d, s, w); return; 
+        case 0xd5: lanes(13, 2, d, s, w); return; 
+        case 0xd8: lanes(5, 1, d, s, w); return; 
+        case 0xd9: lanes(5, 2, d, s, w); return; 
+        case 0xda: lanes(8, 1, d, s, w); return; 
+        case 0xdb: lanes(16, 8, d, s, w); return; 
+        case 0xdc: lanes(3, 1, d, s, w); return; 
+        case 0xdd: lanes(3, 2, d, s, w); return; 
+        case 0xde: lanes(9, 1, d, s, w); return; 
+        case 0xdf: lanes(17, 8, d, s, w); return; 
+        case 0xe0: lanes(12, 1, d, s, w); return; 
+        case 0xe1: lane_shift(2, 2, d, vq(s), w); return; 
+        case 0xe2: lane_shift(2, 4, d, vq(s), w); return; 
+        case 0xe3: lanes(12, 2, d, s, w); return; 
+        case 0xe4: lanes(15, 2, d, s, w); return; 
+        case 0xe5: lanes(14, 2, d, s, w); return; 
+        case 0xe8: lanes(4, 1, d, s, w); return; 
+        case 0xe9: lanes(4, 2, d, s, w); return; 
+        case 0xea: lanes(10, 2, d, s, w); return; 
+        case 0xeb: lanes(18, 8, d, s, w); return; 
+        case 0xec: lanes(2, 1, d, s, w); return; 
+        case 0xed: lanes(2, 2, d, s, w); return; 
+        case 0xee: lanes(11, 2, d, s, w); return; 
+        case 0xef: lanes(19, 8, d, s, w); return; 
+        case 0xf1: lane_shift(0, 2, d, vq(s), w); return; 
+        case 0xf2: lane_shift(0, 4, d, vq(s), w); return; 
+        case 0xf3: lane_shift(0, 8, d, vq(s), w); return; 
+        case 0xf4:
+            for (i, w / 8) vsq(VT2 + i * 8, (vq(d + i * 8) & 0xffffffff) * (vq(s + i * 8) & 0xffffffff));
+            vcopy(d, VT2, w);
+            return;
+        
+        case 0xf5:
+            for (i, w / 4) {
+                let a0 = (long)sx16(vw(d + i * 4));
+                let a1 = (long)sx16(vw(d + i * 4 + 2));
+                let b0 = (long)sx16(vw(s + i * 4));
+                let b1 = (long)sx16(vw(s + i * 4 + 2));
+                vsd(VT2 + i * 4, (unsigned long)(a0 * b0 + a1 * b1));
+            }
+            vcopy(d, VT2, w);
+            return;
+        
+        case 0xf6:
+            for (g, w / 8) {
+                let sum: unsigned long = 0;
+                for (i, 8) {
+                    let a = (long)V[d + g * 8 + i];
+                    let b = (long)V[s + g * 8 + i];
+                    sum += (unsigned long)(a > b ? a - b : b - a);
+                }
+                vsq(VT2 + g * 8, sum);
+            }
+            vcopy(d, VT2, w);
+            return;
+        
+        case 0xf8: lanes(1, 1, d, s, w); return; 
+        case 0xf9: lanes(1, 2, d, s, w); return; 
+        case 0xfa: lanes(1, 4, d, s, w); return; 
+        case 0xfb: lanes(1, 8, d, s, w); return; 
+        case 0xfc: lanes(0, 1, d, s, w); return; 
+        case 0xfd: lanes(0, 2, d, s, w); return; 
+        case 0xfe: lanes(0, 4, d, s, w); return; 
+        default:
+            cpu_badop("0F " + hex((unsigned long)op));
+        
+    }
+}
+
+// ------------------------------------------------------------------ 0F 38
+
+fn exec_0f38(op: int) {
+    let p66 = d_66;
+    let mmx = !p66;
+    if (op == 0xf0 || op == 0xf1) {
+        modrm(0);
+        if (d_rep == 0xf2) {
+            let s = op == 0xf0 ? 1 : (d_opsz == 2 ? 2 : (d_opsz == 8 ? 8 : 4));
+            let v = rrm(s);
+            let c = (unsigned int)(R[m_reg] & 0xffffffff);
+            for (i, s) {
+                c = CRC32C_T[(int)((c ^ (unsigned int)(v >> (i * 8))) & 0xff)] ^ (c >> 8);
+            }
+            R[m_reg] = (unsigned long)c;
+            return;
+        }
+        // movbe
+        let sz = d_opsz;
+        if (op == 0xf0) wreg(m_reg, sz, bswap(rrm(sz), sz)); else wrm(sz, bswap(rreg(m_reg, sz), sz));
+        return;
+    }
+    modrm(0);
+    let w = mmx ? 8 : 16;
+    let s = srm_off(mmx, w);
+    let d = sreg_off(mmx);
+    vcopy(VT1, s, 16);
+    s = VT1;
+    switch (op) {
+        case 0x00:
+            for (i, w) {
+                let b = (int)V[s + i];
+                if ((b & 0x80) != 0) V[VT2 + i] = 0;
+                else V[VT2 + i] = V[d + (b & (w - 1))];
+            }
+            vcopy(d, VT2, w);
+            return;
+        
+        case 0x01:
+        case 0x02:
+        case 0x03:
+        case 0x05:
+        case 0x06:
+        case 0x07:
+            let es = (op == 0x02 || op == 0x06) ? 4 : 2;
+            let n = w / es;
+            let half = n / 2;
+            let sub = op >= 0x05;
+            let satur = op == 0x03 || op == 0x07;
+            for (i, half) {
+                let a = (long)sxn(lget(d, i * 2, es), es);
+                let b = (long)sxn(lget(d, i * 2 + 1, es), es);
+                let r = sub ? a - b : a + b;
+                lset(VT2, i, es, satur ? sat_s(r, es) : (unsigned long)r & szmask(es));
+                let c = (long)sxn(lget(s, i * 2, es), es);
+                let e = (long)sxn(lget(s, i * 2 + 1, es), es);
+                let r2 = sub ? c - e : c + e;
+                lset(VT2, half + i, es, satur ? sat_s(r2, es) : (unsigned long)r2 & szmask(es));
+            }
+            vcopy(d, VT2, w);
+            return;
+        
+        case 0x04:
+            for (i, w / 2) {
+                let a0 = (long)V[d + i * 2];
+                let a1 = (long)V[d + i * 2 + 1];
+                let b0 = (long)sx8((unsigned long)V[s + i * 2]);
+                let b1 = (long)sx8((unsigned long)V[s + i * 2 + 1]);
+                vsw(VT2 + i * 2, sat_s(a0 * b0 + a1 * b1, 2));
+            }
+            vcopy(d, VT2, w);
+            return;
+        
+        case 0x08: lanes(20, 1, d, s, w); return; 
+        case 0x09: lanes(20, 2, d, s, w); return; 
+        case 0x0a: lanes(20, 4, d, s, w); return; 
+        case 0x0b: lanes(22, 2, d, s, w); return; 
+        case 0x1c: lanes(21, 1, d, s, w); return; 
+        case 0x1d: lanes(21, 2, d, s, w); return; 
+        case 0x1e: lanes(21, 4, d, s, w); return; 
+        default:
+    }
+    if (!p66) {
+        cpu_badop("0F 38 " + hex((unsigned long)op));
+        return;
+    }
+    let x0 = xreg(0);
+    switch (op) {
+        case 0x10:
+            for (i, 16) V[VT2 + i] = (V[x0 + i] & 0x80) != 0 ? V[s + i] : V[d + i];
+            vcopy(d, VT2, 16);
+            return;
+        
+        case 0x14:
+            for (i, 4) vsd(VT2 + i * 4, (vd(x0 + i * 4) >> 31) != 0 ? vd(s + i * 4) : vd(d + i * 4));
+            vcopy(d, VT2, 16);
+            return;
+        
+        case 0x15:
+            for (i, 2) vsq(VT2 + i * 8, (vq(x0 + i * 8) >> 63) != 0 ? vq(s + i * 8) : vq(d + i * 8));
+            vcopy(d, VT2, 16);
+            return;
+        
+        case 0x17:
+            let a0 = vq(d) & vq(s);
+            let a1 = vq(d + 8) & vq(s + 8);
+            let b0 = ~vq(d) & vq(s);
+            let b1 = ~vq(d + 8) & vq(s + 8);
+            FL &= ~(unsigned int)F_ARITH;
+            if ((a0 | a1) == 0) FL |= F_ZF;
+            if ((b0 | b1) == 0) FL |= F_CF;
+            return;
+        
+        case 0x20:
+        case 0x21:
+        case 0x22:
+        case 0x23:
+        case 0x24:
+        case 0x25:
+        case 0x30:
+        case 0x31:
+        case 0x32:
+        case 0x33:
+        case 0x34:
+        case 0x35:
+            let k = op & 0xf;
+            let signed = op < 0x30;
+            let ses = 1;
+            let des = 2;
+            if (k == 1) des = 4;
+            else if (k == 2) des = 8;
+            else if (k == 3) { ses = 2; des = 4; }
+            else if (k == 4) { ses = 2; des = 8; }
+            else if (k == 5) { ses = 4; des = 8; }
+            let n = 16 / des;
+            for (i, n) {
+                let v = lget(s, i, ses);
+                lset(VT2, i, des, signed ? sxn(v, ses) & szmask(des) : v);
+            }
+            vcopy(d, VT2, 16);
+            return;
+        
+        case 0x28:
+            for (i, 2) vsq(VT2 + i * 8, (unsigned long)((long)sx32(vd(d + i * 8)) * (long)sx32(vd(s + i * 8))));
+            vcopy(d, VT2, 16);
+            return;
+        
+        case 0x29: lanes(6, 8, d, s, 16); return; 
+        case 0x2a:
+            vcopy(d, s, 16);
+            return;
+        
+        case 0x2b:
+            pack(4, d, s, 16, true);
+            return;
+        
+        case 0x37: lanes(7, 8, d, s, 16); return; 
+        case 0x38: lanes(10, 1, d, s, 16); return; 
+        case 0x39: lanes(10, 4, d, s, 16); return; 
+        case 0x3a: lanes(8, 2, d, s, 16); return; 
+        case 0x3b: lanes(8, 4, d, s, 16); return; 
+        case 0x3c: lanes(11, 1, d, s, 16); return; 
+        case 0x3d: lanes(11, 4, d, s, 16); return; 
+        case 0x3e: lanes(9, 2, d, s, 16); return; 
+        case 0x3f: lanes(9, 4, d, s, 16); return; 
+        case 0x40: lanes(13, 4, d, s, 16); return; 
+        case 0x41:
+            let best: unsigned long = 0xffff;
+            let idx: unsigned long = 0;
+            for (i, 8) {
+                let v = vw(s + i * 2);
+                if (v < best) {
+                    best = v;
+                    idx = (unsigned long)i;
+                }
+            }
+            vzero(d, 16);
+            vsw(d, best);
+            vsw(d + 2, idx);
+            return;
+        
+        case 0xdb:
+            aes_inv_mix(s, d);
+            return;
+        
+        case 0xdc:
+        case 0xdd:
+        case 0xde:
+        case 0xdf:
+            aes_round(op, d, s);
+            return;
+        
+        default:
+            cpu_badop("66 0F 38 " + hex((unsigned long)op));
+        
+    }
+}
+
+// ------------------------------------------------------------------ 0F 3A
+
+fn exec_0f3a(op: int) {
+    let p66 = d_66;
+    if (op == 0x0f && !p66) {
+        modrm(1);
+        let s = srm_off(true, 8);
+        vcopy(VT1, s, 8);
+        let imm = (int)f8();
+        let d = mreg(m_reg);
+        vcopy(VT2, VT1, 8);
+        vcopy(VT2 + 8, d, 8);
+        vzero(VT0, 16);
+        for (i, 8) {
+            if (imm + i < 16) V[VT0 + i] = V[VT2 + imm + i];
+        }
+        vcopy(d, VT0, 8);
+        return;
+    }
+    if (!p66) {
+        cpu_badop("0F 3A " + hex((unsigned long)op));
+        return;
+    }
+    // ops whose r/m is a GPR or memory destination
+    if (op >= 0x14 && op <= 0x17) {
+        modrm(1);
+        let imm = (int)f8();
+        let src = xreg(m_reg);
+        if (op == 0x14) wrm(m_isreg ? 4 : 1, (unsigned long)V[src + (imm & 15)]);
+        else if (op == 0x15) wrm(m_isreg ? 4 : 2, vw(src + (imm & 7) * 2));
+        else if (op == 0x16 && (d_rex & 8) != 0) wrm(8, vq(src + (imm & 1) * 8));
+        else wrm(4, vd(src + (imm & 3) * 4));
+        return;
+    }
+    if (op == 0x20 || op == 0x22) {
+        modrm(1);
+        let is64 = op == 0x22 && (d_rex & 8) != 0;
+        let v = op == 0x20 ? rrm(1) : rrm(is64 ? 8 : 4);
+        let imm = (int)f8();
+        let d = xreg(m_reg);
+        if (op == 0x20) V[d + (imm & 15)] = (unsigned char)v;
+        else if (is64) vsq(d + (imm & 1) * 8, v);
+        else vsd(d + (imm & 3) * 4, v);
+        return;
+    }
+    modrm(1);
+    let s = srm_off(false, op == 0x21 ? 4 : (op == 0x0a ? 4 : (op == 0x0b ? 8 : 16)));
+    vcopy(VT1, s, 16);
+    s = VT1;
+    let imm = (int)f8();
+    let d = xreg(m_reg);
+    switch (op) {
+        case 0x08:
+        case 0x09:
+        case 0x0a:
+        case 0x0b:
+            let mode = (imm & 4) != 0 ? mx_mode() : (imm & 3);
+            if (op == 0x08) for (i, 4) vsf(d + i * 4, (float32)round_mx((float)vf(s + i * 4), mode));
+            else if (op == 0x09) for (i, 2) vsg(d + i * 8, round_mx(vg(s + i * 8), mode));
+            else if (op == 0x0a) vsf(d, (float32)round_mx((float)vf(s), mode));
+            else vsg(d, round_mx(vg(s), mode));
+            return;
+        
+        case 0x0c:
+            for (i, 4) {
+                if (((imm >> i) & 1) != 0) vsd(d + i * 4, vd(s + i * 4));
+            }
+            return;
+        
+        case 0x0d:
+            for (i, 2) {
+                if (((imm >> i) & 1) != 0) vsq(d + i * 8, vq(s + i * 8));
+            }
+            return;
+        
+        case 0x0e:
+            for (i, 8) {
+                if (((imm >> i) & 1) != 0) vsw(d + i * 2, vw(s + i * 2));
+            }
+            return;
+        
+        case 0x0f:
+            vcopy(VT2, s, 16);
+            vcopy(VT2 + 16, d, 16);
+            vzero(VT0, 16);
+            for (i, 16) {
+                if (imm + i < 32) V[VT0 + i] = V[VT2 + imm + i];
+            }
+            vcopy(d, VT0, 16);
+            return;
+        
+        case 0x21:
+            let src = m_isreg ? vd(s + ((imm >> 6) & 3) * 4) : vd(s);
+            vsd(d + ((imm >> 4) & 3) * 4, src);
+            for (i, 4) {
+                if (((imm >> i) & 1) != 0) vsd(d + i * 4, 0);
+            }
+            return;
+        
+        case 0x40:
+            let sum: float32 = 0.0;
+            for (i, 4) {
+                if (((imm >> (4 + i)) & 1) != 0) sum = (float32)(sum + vf(d + i * 4) * vf(s + i * 4));
+            }
+            for (i, 4) vsf(d + i * 4, ((imm >> i) & 1) != 0 ? sum : (float32)0.0);
+            return;
+        
+        case 0x41:
+            let sum = 0.0;
+            for (i, 2) {
+                if (((imm >> (4 + i)) & 1) != 0) sum = sum + vg(d + i * 8) * vg(s + i * 8);
+            }
+            for (i, 2) vsg(d + i * 8, ((imm >> i) & 1) != 0 ? sum : 0.0);
+            return;
+        
+        case 0x44:
+            let a = vq(d + (imm & 1) * 8);
+            let b = vq(s + ((imm >> 4) & 1) * 8);
+            let lo: unsigned long = 0;
+            let hi: unsigned long = 0;
+            for (i, 64) {
+                if (((b >> i) & 1) != 0) {
+                    lo ^= a << i;
+                    if (i > 0) hi ^= a >> (64 - i);
+                }
+            }
+            vsq(d, lo);
+            vsq(d + 8, hi);
+            return;
+        
+        case 0x60:
+        case 0x61:
+        case 0x62:
+        case 0x63:
+            pcmpstr(op, d, s, imm);
+            return;
+        
+        case 0xdf:
+            let x1 = vd(s + 4);
+            let x3 = vd(s + 12);
+            let sw1 = aes_subword(x1);
+            let sw3 = aes_subword(x3);
+            let rc = (unsigned long)imm;
+            vsd(d, sw1);
+            vsd(d + 4, (((sw1 >> 8) | (sw1 << 24)) & 0xffffffff) ^ rc);
+            vsd(d + 8, sw3);
+            vsd(d + 12, (((sw3 >> 8) | (sw3 << 24)) & 0xffffffff) ^ rc);
+            return;
+        
+        default:
+            cpu_badop("66 0F 3A " + hex((unsigned long)op));
+        
+    }
+}
+
+// SSE4.2 string compare
+fn pcmpstr(op: int, d: int, s: int, imm: int) {
+    let words = (imm & 1) != 0;
+    let signed = (imm & 2) != 0;
+    let agg = (imm >> 2) & 3;
+    let pol = (imm >> 4) & 3;
+    let n = words ? 8 : 16;
+    let es = words ? 2 : 1;
+    let la = n;
+    let lb = n;
+    let explicit = op == 0x60 || op == 0x61;
+    if (explicit) {
+        let ra = (long)sx32(R[0]);
+        let rb = (long)sx32(R[2]);
+        if ((d_rex & 8) != 0) {
+            ra = (long)R[0];
+            rb = (long)R[2];
+        }
+        if (ra < 0) ra = 0 - ra;
+        if (rb < 0) rb = 0 - rb;
+        la = ra > (long)n ? n : (int)ra;
+        lb = rb > (long)n ? n : (int)rb;
+    } else {
+        la = n;
+        for (i, n) {
+            if (lget(d, i, es) == 0) {
+                la = i;
+                break;
+            }
+        }
+        lb = n;
+        for (i, n) {
+            if (lget(s, i, es) == 0) {
+                lb = i;
+                break;
+            }
+        }
+    }
+    let res: unsigned int = 0;
+    for (j, n) {
+        let bj = signed ? (long)sxn(lget(s, j, es), es) : (long)lget(s, j, es);
+        let bit = false;
+        if (agg == 0) {
+            for (i, la) {
+                let ai = signed ? (long)sxn(lget(d, i, es), es) : (long)lget(d, i, es);
+                if (j < lb && ai == bj) bit = true;
+            }
+        } else if (agg == 1) {
+            let i = 0;
+            while (i + 1 < la) {
+                let lo = signed ? (long)sxn(lget(d, i, es), es) : (long)lget(d, i, es);
+                let hi = signed ? (long)sxn(lget(d, i + 1, es), es) : (long)lget(d, i + 1, es);
+                if (j < lb && bj >= lo && bj <= hi) bit = true;
+                i += 2;
+            }
+        } else if (agg == 2) {
+            let av = j < la;
+            let bv = j < lb;
+            if (av && bv) {
+                let ai = signed ? (long)sxn(lget(d, j, es), es) : (long)lget(d, j, es);
+                bit = ai == bj;
+            } else {
+                bit = !av && !bv;
+            }
+        } else {
+            bit = true;
+            let k = 0;
+            while (k < n - j && k < la) {
+                let ak = signed ? (long)sxn(lget(d, k, es), es) : (long)lget(d, k, es);
+                let bk = signed ? (long)sxn(lget(s, j + k, es), es) : (long)lget(s, j + k, es);
+                if (j + k >= lb) break;
+                if (ak != bk) {
+                    bit = false;
+                    break;
+                }
+                k += 1;
+            }
+            if (j >= lb && la > 0) bit = false;
+            if (la == 0) bit = true;
+        }
+        if (bit) res |= (unsigned int)1 << j;
+    }
+    let full = (unsigned int)((1 << n) - 1);
+    if (pol == 1) res = ~res & full;
+    else if (pol == 3) {
+        let mask_valid = (unsigned int)((1 << lb) - 1);
+        res = res ^ mask_valid;
+    }
+    res &= full;
+    FL &= ~(unsigned int)F_ARITH;
+    if (res != 0) FL |= F_CF;
+    if (lb < n) FL |= F_ZF;
+    if (la < n) FL |= F_SF;
+    if ((res & 1) != 0) FL |= F_OF;
+    if (op == 0x61 || op == 0x63) {
+        let idx = n;
+        if (res != 0) {
+            if ((imm & 0x40) != 0) {
+                let i = n - 1;
+                while (i >= 0) {
+                    if (((res >> i) & 1) != 0) {
+                        idx = i;
+                        break;
+                    }
+                    i -= 1;
+                }
+            } else {
+                for (i, n) {
+                    if (((res >> i) & 1) != 0) {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
+        }
+        R[1] = (unsigned long)idx;
+    } else {
+        let x = xreg(0);
+        vzero(x, 16);
+        if ((imm & 0x40) != 0) {
+            for (i, n) lset(x, i, es, ((res >> i) & 1) != 0 ? szmask(es) : (unsigned long)0);
+        } else {
+            vsq(x, (unsigned long)res);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ AES
+
+fn aes_xt(b: int): int {
+    let r = b << 1;
+    if ((b & 0x80) != 0) r ^= 0x11b;
+    return r & 0xff;
+}
+
+fn aes_mul(a: int, b: int): int {
+    let r = 0;
+    let x = a;
+    let y = b;
+    while (y != 0) {
+        if ((y & 1) != 0) r ^= x;
+        x = aes_xt(x);
+        y = y >> 1;
+    }
+    return r;
+}
+
+fn aes_init() {
+    // multiplicative inverse + affine transform
+    let inv: []int;
+    for (i, 256) inv.push(0);
+    for (a, 256) {
+        if (a == 0) continue;
+        for (b, 256) {
+            if (aes_mul(a, b) == 1) {
+                inv[a] = b;
+                break;
+            }
+        }
+    }
+    for (i, 256) {
+        AES_SBOX.push(0);
+        AES_INV.push(0);
+    }
+    for (i, 256) {
+        let x = inv[i];
+        let s = x;
+        for (k, 4) {
+            x = ((x << 1) | (x >> 7)) & 0xff;
+            s ^= x;
+        }
+        s ^= 0x63;
+        AES_SBOX[i] = s;
+        AES_INV[s] = i;
+    }
+}
+
+fn aes_subword(w: unsigned long): unsigned long {
+    let r: unsigned long = 0;
+    for (i, 4) r |= (unsigned long)AES_SBOX[(int)((w >> (i * 8)) & 0xff)] << (i * 8);
+    return r;
+}
+
+fn aes_round(op: int, d: int, s: int) {
+    let enc = op == 0xdc || op == 0xdd;
+    let last = op == 0xdd || op == 0xdf;
+    let st: int[16];
+    let t: int[16];
+    for (i, 16) st[i] = (int)V[d + i];
+    // (inverse) shift rows + (inverse) sub bytes
+    for (c, 4) {
+        for (r, 4) {
+            let from = enc ? ((c + r) % 4) * 4 + r : ((c - r + 4) % 4) * 4 + r;
+            let b = st[from];
+            t[c * 4 + r] = enc ? AES_SBOX[b] : AES_INV[b];
+        }
+    }
+    if (!last) {
+        for (c, 4) {
+            let a0 = t[c * 4];
+            let a1 = t[c * 4 + 1];
+            let a2 = t[c * 4 + 2];
+            let a3 = t[c * 4 + 3];
+            if (enc) {
+                st[c * 4] = aes_mul(a0, 2) ^ aes_mul(a1, 3) ^ a2 ^ a3;
+                st[c * 4 + 1] = a0 ^ aes_mul(a1, 2) ^ aes_mul(a2, 3) ^ a3;
+                st[c * 4 + 2] = a0 ^ a1 ^ aes_mul(a2, 2) ^ aes_mul(a3, 3);
+                st[c * 4 + 3] = aes_mul(a0, 3) ^ a1 ^ a2 ^ aes_mul(a3, 2);
+            } else {
+                st[c * 4] = aes_mul(a0, 14) ^ aes_mul(a1, 11) ^ aes_mul(a2, 13) ^ aes_mul(a3, 9);
+                st[c * 4 + 1] = aes_mul(a0, 9) ^ aes_mul(a1, 14) ^ aes_mul(a2, 11) ^ aes_mul(a3, 13);
+                st[c * 4 + 2] = aes_mul(a0, 13) ^ aes_mul(a1, 9) ^ aes_mul(a2, 14) ^ aes_mul(a3, 11);
+                st[c * 4 + 3] = aes_mul(a0, 11) ^ aes_mul(a1, 13) ^ aes_mul(a2, 9) ^ aes_mul(a3, 14);
+            }
+        }
+        for (i, 16) t[i] = st[i];
+    }
+    for (i, 16) V[d + i] = (unsigned char)(t[i] ^ (int)V[s + i]);
+}
+
+fn aes_inv_mix(s: int, d: int) {
+    let t: int[16];
+    for (i, 16) t[i] = (int)V[s + i];
+    for (c, 4) {
+        let a0 = t[c * 4];
+        let a1 = t[c * 4 + 1];
+        let a2 = t[c * 4 + 2];
+        let a3 = t[c * 4 + 3];
+        V[d + c * 4] = (unsigned char)(aes_mul(a0, 14) ^ aes_mul(a1, 11) ^ aes_mul(a2, 13) ^ aes_mul(a3, 9));
+        V[d + c * 4 + 1] = (unsigned char)(aes_mul(a0, 9) ^ aes_mul(a1, 14) ^ aes_mul(a2, 11) ^ aes_mul(a3, 13));
+        V[d + c * 4 + 2] = (unsigned char)(aes_mul(a0, 13) ^ aes_mul(a1, 9) ^ aes_mul(a2, 14) ^ aes_mul(a3, 11));
+        V[d + c * 4 + 3] = (unsigned char)(aes_mul(a0, 11) ^ aes_mul(a1, 13) ^ aes_mul(a2, 9) ^ aes_mul(a3, 14));
+    }
+}
+
+// ------------------------------------------------------------------ FXSAVE
+
+fn fxsave(a: unsigned long) {
+    for (i, 512) wr8(a + (unsigned long)i, 0);
+    wr16(a, (unsigned long)FPU_CW);
+    wr16(a + 2, (unsigned long)fpu_sw());
+    let tw: unsigned long = 0;
+    for (i, 8) {
+        if (FPU_TAG[i] == 0) tw |= (unsigned long)1 << i;
+    }
+    wr8(a + 4, tw);
+    wr32(a + 24, (unsigned long)MXCSR);
+    wr32(a + 28, 0xffff);
+    for (i, 8) {
+        fpu_store80(a + 32 + (unsigned long)(i * 16), fpu_st(i));
+    }
+    let nx = X64 ? 16 : 8;
+    for (i, nx) vmem_store(a + 160 + (unsigned long)(i * 16), xreg(i), 16);
+}
+
+fn fxrstor(a: unsigned long) {
+    FPU_CW = (int)rd16(a);
+    fpu_set_sw((int)rd16(a + 2));
+    let tw = rd8(a + 4);
+    for (i, 8) {
+        let v = fpu_load80(a + 32 + (unsigned long)(i * 16));
+        let phys = (FPU_TOP + i) & 7;
+        FPU_R[phys] = v;
+    }
+    for (i, 8) FPU_TAG[i] = ((tw >> i) & 1) != 0 ? 0 : 1;
+    MXCSR = rd32(a + 24);
+    let nx = X64 ? 16 : 8;
+    for (i, nx) vmem_load(a + 160 + (unsigned long)(i * 16), xreg(i), 16);
+}

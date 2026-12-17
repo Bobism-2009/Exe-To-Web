@@ -1,0 +1,88 @@
+// Native command line: nxrun <program.nxw|.nxp> [args...]
+fn cli_main(args: []string): int {
+    if (len(args) < 2) {
+        host_print("usage: nxrun <program.nxw|program.nxp> [args...] [--headless] [--close-after ms] [--shot out.bmp] [--trace]\n");
+        return 2;
+    }
+    let path = args[1];
+    let flags: []string;
+    let rest: []string;
+    let skip = false;
+    let skip2 = false;
+    for (i, a in args) {
+        if (i < 2) continue;
+        if (skip2) {
+            skip2 = false;
+            continue;
+        }
+        if (skip) {
+            skip = false;
+            continue;
+        }
+        if (a == "--trace") API_TRACE = true;
+        else if (a == "--headless") GUI_HEADLESS = true;
+        else if (a == "--close-after" && i + 1 < len(args)) {
+            let used = 0;
+            let v: float = nx_strtod(args[i + 1], &used);
+            GUI_CLOSE_AFTER = v;
+            skip = true;
+        } else if (a == "--shot" && i + 1 < len(args)) {
+            GUI_SHOT = args[i + 1];
+            skip = true;
+        } else if (a == "--shots" && i + 2 < len(args)) {
+            GUI_SHOT_DIR = args[i + 1];
+            let used = 0;
+            GUI_SHOT_EVERY = nx_strtod(args[i + 2], &used);
+            skip2 = true;
+            skip = true;
+        } else if (a == "--input" && i + 1 < len(args)) {
+            GUI_SCRIPT = args[i + 1];
+            skip = true;
+        } else if (a == "--stats") {
+            GUI_STATS = true;
+        }
+        else if (a == "--no-frameskip") D9_FRAMESKIP = false;
+        else if (a == "--threads" && i + 1 < len(args)) {
+            let used = 0;
+            D9_THREADS = (int)nx_strtod(args[i + 1], &used);
+            skip = true;
+        }
+        else if (a == "--trace-frame" && i + 1 < len(args)) {
+            let used = 0;
+            D9_TRACE_AT = (int)nx_strtod(args[i + 1], &used);
+            skip = true;
+        }
+        else if (a == "--save" && i + 1 < len(args)) {
+            SAVE_PATH = args[i + 1];
+            skip = true;
+        }
+        else if (a == "--dump-shaders" && i + 1 < len(args)) {
+            D3D_SHADER_DUMP = args[i + 1];
+            skip = true;
+        } else if (a == "--prof" && i + 1 < len(args)) {
+            PROF_OUT = args[i + 1];
+            skip = true;
+        }
+        else rest.push(a);
+    }
+    let ok = false;
+    let data = host_read_file(path, &ok);
+    if (!ok) {
+        host_print("error: cannot read " + path + "\n");
+        return 1;
+    }
+    let full = replace_all(path, "\\", "/");
+    let slash = full.last_index_of("/");
+    let name = full;
+    if (slash >= 0) {
+        FS_ROOT = full.substring(0, slash);
+        name = full.substring(slash + 1, -1);
+    } else {
+        FS_ROOT = ".";
+    }
+    if (len(SAVE_PATH) == 0) SAVE_PATH = full + ".save";
+    prof_start();
+    let rc = run_to_end(data, name, rest);
+    prof_dump();
+    return rc;
+}

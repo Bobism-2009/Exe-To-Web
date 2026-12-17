@@ -1,0 +1,3699 @@
+// kernel32 / ntdll
+
+// ------------------------------------------------------------ environment and paths
+
+let ENV_NAMES: map[string]string;
+let ENV_VALS: map[string]string;
+let ENV_ORDER: []string;
+let CWD: string = "C:\\NXW";
+let STD_H: []unsigned long;
+let START_MS: float = 0.0;
+let READ_N: unsigned long = 0;
+let OPEN_LOG: int = 0;
+// Game timers move with the wall clock, but a slow software frame cannot
+// skip a multi-second fade in one step.
+let TICK_READY: bool = false;
+let TICK_LAST: float = 0.0;
+let TICK_VIRT: float = 0.0;
+
+fn game_ms(): float {
+    let wall = now_ms() - START_MS;
+    if (!TICK_READY) {
+        TICK_READY = true;
+        TICK_LAST = wall;
+        return 0.0;
+    }
+    let d = wall - TICK_LAST;
+    TICK_LAST = wall;
+    if (d < 0.0) d = 0.0;
+    if (d > 250.0) d = 250.0;
+    if (TICK_DEBT > 0.0) {
+        let pay = d < TICK_DEBT ? d : TICK_DEBT;
+        d -= pay;
+        TICK_DEBT -= pay;
+    }
+    TICK_VIRT = TICK_VIRT + d;
+    return TICK_VIRT;
+}
+
+// A short timed idle wait while the emulation runs below real time only
+// burns host time the guest needs. Jump the clock over it instead and take
+// the jump back out of the next clock deltas, so game time still follows
+// the wall clock.
+let TICK_DEBT: float = 0.0;
+let IDLE_LAST: float = 0.0;
+
+fn idle_warp(timeout: unsigned long): bool {
+    let now = now_ms();
+    let gap = now - IDLE_LAST;
+    IDLE_LAST = now;
+    if (timeout == 0 || timeout > 100 || gap < 40.0 || TICK_DEBT > 200.0) return false;
+    game_ms();
+    TICK_VIRT += (float)timeout;
+    TICK_DEBT += (float)timeout;
+    return true;
+}
+let VM_REGIONS: map[unsigned long]unsigned long;
+let TLS_USED: map[int]bool;
+let FLS_USED: map[int]bool;
+let TIMER_DUE: map[unsigned long]float;
+let TIMER_PERIOD: map[unsigned long]float;
+let ENV_BLOCK_A: unsigned long = 0;
+let ENV_BLOCK_W: unsigned long = 0;
+let WIN_DIR: string = "C:\\Windows";
+
+struct CondWait {
+    phase: int;
+    gen: unsigned long;
+    rec: unsigned long;
+}
+
+let COND_WAITS: map[int]CondWait;
+
+fn env_set(name: string, value: string) {
+    let k = lower(name);
+    if (!ENV_NAMES.has(k)) ENV_ORDER.push(k);
+    ENV_NAMES[k] = name;
+    ENV_VALS[k] = value;
+}
+
+fn env_unset(name: string) {
+    let k = lower(name);
+    if (!ENV_NAMES.has(k)) return;
+    ENV_NAMES.remove(k);
+    ENV_VALS.remove(k);
+    let keep: []string;
+    for (e in ENV_ORDER) {
+        if (e != k) keep.push(e);
+    }
+    ENV_ORDER = keep;
+}
+
+fn env_has(name: string): bool {
+    return ENV_NAMES.has(lower(name));
+}
+
+fn env_get(name: string): string {
+    let k = lower(name);
+    if (ENV_VALS.has(k)) return ENV_VALS[k];
+    return "";
+}
+
+fn env_list(): []string {
+    let out: []string;
+    for (k in ENV_ORDER) out.push(ENV_NAMES[k] + "=" + ENV_VALS[k]);
+    return out;
+}
+
+fn env_defaults() {
+    ENV_NAMES.clear();
+    ENV_VALS.clear();
+    ENV_ORDER.clear();
+    env_set("ALLUSERSPROFILE", "C:\\ProgramData");
+    env_set("APPDATA", "C:\\Users\\Nexa\\AppData\\Roaming");
+    env_set("COMPUTERNAME", "NEXA");
+    env_set("ComSpec", "C:\\Windows\\system32\\cmd.exe");
+    env_set("HOMEDRIVE", "C:");
+    env_set("HOMEPATH", "\\Users\\Nexa");
+    env_set("LOCALAPPDATA", "C:\\Users\\Nexa\\AppData\\Local");
+    env_set("NUMBER_OF_PROCESSORS", "2");
+    env_set("OS", "Windows_NT");
+    env_set("Path", "C:\\Windows\\system32;C:\\Windows;C:\\NXW");
+    env_set("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    env_set("PROCESSOR_ARCHITECTURE", PE64 ? "AMD64" : "x86");
+    env_set("ProgramData", "C:\\ProgramData");
+    env_set("ProgramFiles", "C:\\Program Files");
+    env_set("PUBLIC", "C:\\Users\\Public");
+    env_set("SystemDrive", "C:");
+    env_set("SystemRoot", "C:\\Windows");
+    env_set("TEMP", "C:\\Users\\Nexa\\AppData\\Local\\Temp");
+    env_set("TMP", "C:\\Users\\Nexa\\AppData\\Local\\Temp");
+    env_set("USERDOMAIN", "NEXA");
+    env_set("USERNAME", "Nexa");
+    env_set("USERPROFILE", "C:\\Users\\Nexa");
+    env_set("windir", "C:\\Windows");
+}
+
+fn expand_env(s: string): string {
+    let out: string = "";
+    let i = 0;
+    let n = len(s);
+    while (i < n) {
+        if (s[i] == '%') {
+            let j = s.index_of("%", i + 1);
+            if (j > i + 1) {
+                let name = s.substring(i + 1, j - i - 1);
+                if (env_has(name)) {
+                    out += env_get(name);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out += s[i];
+        i += 1;
+    }
+    return out;
+}
+
+fn is_abs_path(p: string): bool {
+    if (len(p) >= 2 && p[1] == ':') return true;
+    if (len(p) >= 1 && (p[0] == '\\' || p[0] == '/')) return true;
+    return false;
+}
+
+// Absolute Windows-style path for p (relative paths resolve against CWD).
+fn full_path(p: string): string {
+    if (len(p) == 0) return CWD;
+    let s = p;
+    if (!is_abs_path(s)) s = CWD + "\\" + s;
+    else if (s[0] == '\\' || s[0] == '/') {
+        if (!(len(s) > 1 && (s[1] == '\\' || s[1] == '/'))) s = "C:" + s;
+    }
+    let norm = replace_all(s, "/", "\\");
+    // resolve . and ..
+    let drive = norm.substring(0, 2);
+    let rest = norm.substring(2, -1);
+    let parts = rest.split("\\");
+    let st: []string;
+    for (seg in parts) {
+        if (seg == "" || seg == ".") continue;
+        if (seg == "..") {
+            if (len(st) > 0) st.pop();
+            continue;
+        }
+        st.push(seg);
+    }
+    let r = drive;
+    for (seg in st) r += "\\" + seg;
+    if (len(st) == 0) r += "\\";
+    if (len(p) > 1 && (p.ends_with("\\") || p.ends_with("/")) && len(st) > 0) r += "\\";
+    return r;
+}
+
+// ------------------------------------------------------------ text conversion
+
+// ANSI code page text (bytes) -> UTF-8 (Windows-1252 treated as Latin-1)
+fn ansi_to_utf8(s: string): string {
+    let ascii = true;
+    for (c in s) {
+        if ((int)(unsigned char)c >= 128) {
+            ascii = false;
+            break;
+        }
+    }
+    if (ascii) return s;
+    let out: string = "";
+    for (c in s) out += utf8_of_code((unsigned int)(unsigned char)c);
+    return out;
+}
+
+fn utf8_to_ansi(s: string): string {
+    let out: string = "";
+    for (cp in utf8_codes(s)) {
+        if (cp < 256) out += (char)cp;
+        else out += "?";
+    }
+    return out;
+}
+
+// UTF-16 units of a UTF-8 string
+fn utf16_units(s: string): []unsigned int {
+    let out: []unsigned int;
+    for (cp in utf8_codes(s)) {
+        if (cp >= 0x10000) {
+            let v = cp - 0x10000;
+            out.push(0xd800 + (v >> 10));
+            out.push(0xdc00 + (v & 0x3ff));
+        } else {
+            out.push(cp);
+        }
+    }
+    return out;
+}
+
+fn read_wstr_n(p: unsigned long, n: long): string {
+    if (n < 0) return read_wstr(p, 1 << 24);
+    let units: []unsigned int;
+    for (i, (int)n) units.push(rd16(p + (unsigned long)(i * 2)));
+    let out: string = "";
+    let i = 0;
+    while (i < len(units)) {
+        let c = units[i];
+        if (c >= 0xd800 && c < 0xdc00 && i + 1 < len(units) && units[i + 1] >= 0xdc00 && units[i + 1] < 0xe000) {
+            out += utf8_of_code(0x10000 + ((c - 0xd800) << 10) + (units[i + 1] - 0xdc00));
+            i += 2;
+            continue;
+        }
+        out += utf8_of_code(c);
+        i += 1;
+    }
+    return out;
+}
+
+fn read_bytes_n(p: unsigned long, n: long): string {
+    if (n < 0) return read_cstr(p, 1 << 24);
+    return mem_read_str(p, (unsigned long)n);
+}
+
+// write a string (UTF-8) as 8-bit ANSI with NUL; returns byte count without NUL
+fn write_ansi(p: unsigned long, s: string): unsigned long {
+    let a = utf8_to_ansi(s);
+    write_cstr(p, a);
+    return (unsigned long)len(a);
+}
+
+// "A"/"W" string argument as UTF-8
+fn arg_tstr(i: int, wide: bool): string {
+    if (wide) return arg_wstr(i);
+    return ansi_to_utf8(arg_str(i));
+}
+
+// copy a result string to an A/W buffer of `cap` chars. Windows semantics:
+// returns chars written (no NUL) or, when too small, the size needed incl. NUL.
+fn ret_tstr(buf: unsigned long, cap: unsigned long, s: string, wide: bool): unsigned long {
+    let need = wide ? (unsigned long)len(utf16_units(s)) : (unsigned long)len(utf8_to_ansi(s));
+    if (buf == 0 || cap <= need) return need + 1;
+    if (wide) write_wstr(buf, s); else write_ansi(buf, s);
+    return need;
+}
+
+// ------------------------------------------------------------ handles
+
+fn std_handle_index(h: unsigned long): int {
+    for (i, v in STD_H) {
+        if (v == h) return i;
+    }
+    return -1;
+}
+
+fn is_console_handle(h: unsigned long): bool {
+    return KOBJ.has(h) && KOBJ[h].kind == KO_CONSOLE;
+}
+
+fn file_handle_fs(h: unsigned long): int {
+    if (KOBJ.has(h) && KOBJ[h].kind == KO_FILE) return KOBJ[h].target;
+    return -1;
+}
+
+fn kclose(h: unsigned long): bool {
+    if (!KOBJ.has(h)) {
+        set_last_error(6);
+        return false;
+    }
+    let o = KOBJ[h];
+    if (o.refs > 1) {
+        KOBJ[h].refs = o.refs - 1;
+        return true;
+    }
+    if (o.kind == KO_FILE) fs_close(o.target);
+    if (o.kind == KO_CONSOLE) return true;
+    if (len(o.name) > 0 && NAMED_OBJ.has(o.name) && NAMED_OBJ[o.name] == h) NAMED_OBJ.remove(o.name);
+    TIMER_DUE.remove(h);
+    close_handle(h);
+    return true;
+}
+
+fn named_object(name: string, kind: int): unsigned long {
+    if (len(name) == 0) return 0;
+    if (NAMED_OBJ.has(name)) {
+        let h = NAMED_OBJ[name];
+        if (KOBJ.has(h) && KOBJ[h].kind == kind) {
+            KOBJ[h].refs += 1;
+            set_last_error(183);
+            return h;
+        }
+    }
+    return 0;
+}
+
+fn new_named(kind: int, name: string): unsigned long {
+    let h = new_handle(kind);
+    if (len(name) > 0) {
+        KOBJ[h].name = name;
+        NAMED_OBJ[name] = h;
+    }
+    set_last_error(0);
+    return h;
+}
+
+// Try to acquire a waitable object for the current thread. true = signaled (consumed).
+fn obj_try_acquire(h: unsigned long): bool {
+    if (h == 0xffffffff || h == 0xffffffffffffffff) return false;
+    if (!KOBJ.has(h)) return true;
+    let o = KOBJ[h];
+    if (TIMER_DUE.has(h)) {
+        if (now_ms() >= TIMER_DUE[h]) {
+            if (TIMER_PERIOD.has(h) && TIMER_PERIOD[h] > 0.0) TIMER_DUE[h] = now_ms() + TIMER_PERIOD[h];
+            else TIMER_DUE.remove(h);
+            if (!o.manual) return true;
+            KOBJ[h].signaled = true;
+        }
+    }
+    if (o.kind == KO_EVENT) {
+        if (!o.signaled) return false;
+        if (!o.manual) KOBJ[h].signaled = false;
+        return true;
+    }
+    if (o.kind == KO_MUTEX) {
+        if (o.owner == -1 || o.owner == CUR_THREAD) {
+            KOBJ[h].owner = CUR_THREAD;
+            KOBJ[h].recursion = o.recursion + 1;
+            KOBJ[h].signaled = false;
+            return true;
+        }
+        if (o.owner >= 0 && o.owner < len(THREADS) && THREADS[o.owner].state == TH_DONE) {
+            KOBJ[h].owner = CUR_THREAD;
+            KOBJ[h].recursion = 1;
+            return true;
+        }
+        return false;
+    }
+    if (o.kind == KO_SEM) {
+        if (o.count <= 0) return false;
+        KOBJ[h].count = o.count - 1;
+        return true;
+    }
+    if (o.kind == KO_THREAD) {
+        if (o.target < 0) return true;
+        return THREADS[o.target].state == TH_DONE;
+    }
+    if (o.kind == KO_CONSOLE) {
+        return len(STDIN_BUF) > 0;
+    }
+    return true;
+}
+
+fn obj_peek(h: unsigned long): bool {
+    if (!KOBJ.has(h)) return true;
+    let o = KOBJ[h];
+    if (TIMER_DUE.has(h)) return now_ms() >= TIMER_DUE[h];
+    if (o.kind == KO_EVENT) return o.signaled;
+    if (o.kind == KO_MUTEX) return o.owner == -1 || o.owner == CUR_THREAD;
+    if (o.kind == KO_SEM) return o.count > 0;
+    if (o.kind == KO_THREAD) return o.target < 0 || THREADS[o.target].state == TH_DONE;
+    return true;
+}
+
+fn wait_single(h: unsigned long, ms: unsigned long): unsigned long {
+    if (h == 0xffffffff || h == 0xffffffffffffffff || h == 0xfffffffe || h == 0xfffffffffffffffe) {
+        // waiting on the own process/thread: never signaled
+        if (api_wait_expired(ms)) return 0x102;
+        return api_block();
+    }
+    if (!KOBJ.has(h)) {
+        set_last_error(6);
+        return 0xffffffff;
+    }
+    if (obj_try_acquire(h)) return 0;
+    if (api_wait_expired(ms)) return 0x102;
+    return api_block();
+}
+
+fn wait_multiple(n: unsigned long, arr: unsigned long, all: bool, ms: unsigned long): unsigned long {
+    let hs: []unsigned long;
+    for (i, (int)n) hs.push(rdptr(arr + (unsigned long)i * ptr_size()));
+    if (all) {
+        let ok = true;
+        for (h in hs) {
+            if (!obj_peek(h)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            for (h in hs) obj_try_acquire(h);
+            return 0;
+        }
+    } else {
+        for (i, h in hs) {
+            if (obj_try_acquire(h)) return (unsigned long)i;
+        }
+    }
+    if (api_wait_expired(ms)) return 0x102;
+    return api_block();
+}
+
+// ------------------------------------------------------------ critical sections / locks
+
+fn cs_off_owner(): unsigned long {
+    return PE64 ? 16 : 12;
+}
+
+fn cs_off_rec(): unsigned long {
+    return PE64 ? 12 : 8;
+}
+
+fn cur_tid(): unsigned long {
+    return THREADS[CUR_THREAD].tid;
+}
+
+fn cs_try(cs: unsigned long): bool {
+    let owner = rdptr(cs + cs_off_owner());
+    let tid = cur_tid();
+    if (owner == 0 || owner == tid) {
+        wrptr(cs + cs_off_owner(), tid);
+        wr32(cs + cs_off_rec(), (unsigned long)rd32(cs + cs_off_rec()) + 1);
+        wr32(cs + (PE64 ? 8 : 4), 0);
+        return true;
+    }
+    // owner thread gone? take it over
+    let ti = thread_index_by_tid(owner);
+    if (ti < 0 || THREADS[ti].state == TH_DONE) {
+        wrptr(cs + cs_off_owner(), tid);
+        wr32(cs + cs_off_rec(), 1);
+        return true;
+    }
+    return false;
+}
+
+fn cs_leave(cs: unsigned long) {
+    let rec = (unsigned long)rd32(cs + cs_off_rec());
+    if (rec <= 1) {
+        wr32(cs + cs_off_rec(), 0);
+        wrptr(cs + cs_off_owner(), 0);
+        wr32(cs + (PE64 ? 8 : 4), 0xffffffff);
+    } else {
+        wr32(cs + cs_off_rec(), rec - 1);
+    }
+}
+
+fn cs_init(cs: unsigned long) {
+    mem_fill(cs, 0, PE64 ? (unsigned long)40 : (unsigned long)24);
+    wrptr(cs, 0xffffffffffffffff & (PE64 ? 0xffffffffffffffff : 0xffffffff));
+    wr32(cs + (PE64 ? 8 : 4), 0xffffffff);
+}
+
+// SRW lock word: 1 = exclusive, 2*n = n shared owners
+fn srw_try(l: unsigned long, excl: bool): bool {
+    let v = rdptr(l);
+    if (excl) {
+        if (v != 0) return false;
+        wrptr(l, 1);
+        return true;
+    }
+    if ((v & 1) != 0) return false;
+    wrptr(l, v + 2);
+    return true;
+}
+
+fn srw_release(l: unsigned long, excl: bool) {
+    let v = rdptr(l);
+    if (excl || v <= 2) wrptr(l, 0);
+    else wrptr(l, v - 2);
+}
+
+// SleepConditionVariable*: kind 0 = CS, 1 = SRW exclusive, 2 = SRW shared
+fn cond_sleep(cv: unsigned long, lock: unsigned long, ms: unsigned long, kind: int): unsigned long {
+    let tid = (int)cur_tid();
+    if (!COND_WAITS.has(tid) || api_first_try()) {
+        let w: CondWait;
+        w.phase = 0;
+        w.gen = rdptr(cv);
+        w.rec = 0;
+        if (kind == 0) {
+            w.rec = (unsigned long)rd32(lock + cs_off_rec());
+            wr32(lock + cs_off_rec(), 0);
+            wrptr(lock + cs_off_owner(), 0);
+        } else {
+            srw_release(lock, kind == 1);
+        }
+        COND_WAITS[tid] = w;
+        api_wait_expired(ms);
+        return api_block();
+    }
+    let w = COND_WAITS[tid];
+    let timed_out = false;
+    if (w.phase == 0) {
+        let woke = rdptr(cv) != w.gen;
+        if (!woke) {
+            if (!api_wait_expired(ms)) return api_block();
+            timed_out = true;
+        }
+        COND_WAITS[tid].phase = timed_out ? 2 : 1;
+    }
+    // re-acquire the lock
+    let got = false;
+    if (kind == 0) {
+        let owner = rdptr(lock + cs_off_owner());
+        if (owner == 0 || owner == cur_tid()) {
+            wrptr(lock + cs_off_owner(), cur_tid());
+            wr32(lock + cs_off_rec(), w.rec == 0 ? (unsigned long)1 : w.rec);
+            got = true;
+        }
+    } else {
+        got = srw_try(lock, kind == 1);
+    }
+    if (!got) return api_block();
+    let ph = COND_WAITS[tid].phase;
+    COND_WAITS.remove(tid);
+    if (ph == 2) {
+        set_last_error(1460);
+        return 0;
+    }
+    return 1;
+}
+
+// ------------------------------------------------------------ time
+
+fn unix_ms_now(): float {
+    return (float)time.unix_ms();
+}
+
+fn filetime_now(): unsigned long {
+    return (unsigned long)((long)unix_ms_now() + 11644473600000) * 10000;
+}
+
+// SYSTEMTIME from a FILETIME value
+fn write_systemtime(p: unsigned long, ft: unsigned long) {
+    let ms_total = (long)(ft / 10000) - 11644473600000;
+    let secs = ms_total / 1000;
+    let ms = ms_total % 1000;
+    if (ms < 0) {
+        ms += 1000;
+        secs -= 1;
+    }
+    let tmp = heap_alloc(64, true);
+    write_tm(tmp, secs);
+    wr16(p, (unsigned long)rd32(tmp + 20) + 1900);
+    wr16(p + 2, (unsigned long)rd32(tmp + 16) + 1);
+    wr16(p + 4, (unsigned long)rd32(tmp + 24));
+    wr16(p + 6, (unsigned long)rd32(tmp + 12));
+    wr16(p + 8, (unsigned long)rd32(tmp + 8));
+    wr16(p + 10, (unsigned long)rd32(tmp + 4));
+    wr16(p + 12, (unsigned long)rd32(tmp));
+    wr16(p + 14, (unsigned long)ms);
+    heap_free(tmp);
+}
+
+fn read_systemtime(p: unsigned long): unsigned long {
+    let y = (long)rd16(p);
+    let mo = (long)rd16(p + 2);
+    let d = (long)rd16(p + 6);
+    let h = (long)rd16(p + 8);
+    let mi = (long)rd16(p + 10);
+    let s = (long)rd16(p + 12);
+    let ms = (long)rd16(p + 14);
+    let days = days_from_civil(y, mo, d);
+    let t = ((days * 86400 + h * 3600 + mi * 60 + s) * 1000 + ms + 11644473600000) * 10000;
+    return (unsigned long)t;
+}
+
+// ------------------------------------------------------------ files
+
+fn create_file(name: string, access: unsigned long, disp: unsigned long, flags: unsigned long): unsigned long {
+    let lname = lower(name);
+    if (lname == "conin$" || lname == "\\\\.\\conin$") return STD_H[0];
+    if (lname == "conout$" || lname == "\\\\.\\conout$") return STD_H[1];
+    if (lname == "nul" || lname == "\\\\.\\nul") {
+        let h = new_handle(KO_OTHER);
+        return h;
+    }
+    let p = full_path(name);
+    if (fs_is_dir(p)) {
+        if ((flags & 0x02000000) != 0) {
+            let h = new_handle(KO_OTHER);
+            KOBJ[h].name = "";
+            return h;
+        }
+        set_last_error(5);
+        return 0xffffffffffffffff;
+    }
+    let fh = fs_open(p, (unsigned int)access, (unsigned int)disp);
+    if (OPEN_LOG < 20) {
+        OPEN_LOG += 1;
+        con_log("[open] " + p + " fh=" + (string)fh + "\n");
+    }
+    if (fh == 0) {
+        set_last_error((unsigned long)fs_last_error);
+        return 0xffffffffffffffff;
+    }
+    let h = new_handle(KO_FILE);
+    KOBJ[h].target = fh;
+    set_last_error((unsigned long)fs_last_error);
+    return h;
+}
+
+fn invalid_handle(): unsigned long {
+    return PE64 ? 0xffffffffffffffff : (unsigned long)0xffffffff;
+}
+
+fn write_find_data(p: unsigned long, fh: int, i: int, wide: bool) {
+    let name = fs_find_name(fh, i);
+    let attr = fs_find_attr(fh, i);
+    let size = fs_find_size(fh, i);
+    mem_fill(p, 0, wide ? (unsigned long)592 : (unsigned long)320);
+    wr32(p, (unsigned long)attr);
+    let ft = filetime_now();
+    for (k, 3) wr64(p + 4 + (unsigned long)(k * 8), ft);
+    wr32(p + 28, (unsigned long)size >> 32);
+    wr32(p + 32, (unsigned long)size & 0xffffffff);
+    if (wide) write_wstr(p + 44, name); else write_ansi(p + 44, name);
+}
+
+fn file_attr_data(p: unsigned long, path: string) {
+    let a = fs_attributes(path);
+    mem_fill(p, 0, 36);
+    wr32(p, (unsigned long)a);
+    let ft = filetime_now();
+    for (k, 3) wr64(p + 4 + (unsigned long)(k * 8), ft);
+    let size = fs_size_of(path);
+    if (size < 0) size = 0;
+    wr32(p + 28, (unsigned long)size >> 32);
+    wr32(p + 32, (unsigned long)size & 0xffffffff);
+}
+
+// ReadFile/ReadConsole on stdin; returns bytes, or -1 to block
+fn console_read(buf: unsigned long, n: unsigned long, wide: bool): long {
+    if (!stdin_need_line()) return -1;
+    let take = (int)n;
+    if (take > len(STDIN_BUF)) take = len(STDIN_BUF);
+    let nl = STDIN_BUF.index_of("\n");
+    if (nl >= 0 && nl + 1 < take) take = nl + 1;
+    let s = STDIN_BUF.substring(0, take);
+    STDIN_BUF = STDIN_BUF.substring(take, -1);
+    // console line input gives CRLF
+    if (s.ends_with("\n") && !s.ends_with("\r\n")) {
+        s = s.substring(0, len(s) - 1) + "\r\n";
+        if ((unsigned long)len(s) > n) {
+            s = s.substring(0, len(s) - 1);
+            STDIN_BUF = "\n" + STDIN_BUF;
+        }
+    }
+    if (wide) {
+        let units = utf16_units(s);
+        for (i, u in units) wr16(buf + (unsigned long)(i * 2), (unsigned long)u);
+        return (long)len(units);
+    }
+    mem_write_str(buf, s);
+    return (long)len(s);
+}
+
+// ------------------------------------------------------------ resources
+
+fn res_name_match(base: unsigned long, entry: unsigned long, want: unsigned long, want_str: string): bool {
+    let name = (unsigned long)rd32(entry);
+    if ((name & 0x80000000) != 0) {
+        if (len(want_str) == 0) return false;
+        let sp = base + (name & 0x7fffffff);
+        let n = rd16(sp);
+        let s = read_wstr_n(sp + 2, (long)n);
+        return lower(s) == lower(want_str);
+    }
+    return len(want_str) == 0 && name == want;
+}
+
+// resource identifier argument: integer id or string (with "#123" form)
+fn res_id(v: unsigned long, wide: bool, id_out: *unsigned long): string {
+    if (v < 0x10000) {
+        *id_out = v;
+        return "";
+    }
+    let s = wide ? read_wstr(v, 512) : read_cstr(v, 512);
+    if (s.starts_with("#")) {
+        let used = 0;
+        let neg = false;
+        *id_out = parse_int_prefix(s.substring(1, -1), 10, &used, &neg);
+        return "";
+    }
+    *id_out = 0;
+    return s;
+}
+
+fn res_find_in_dir(base: unsigned long, dir: unsigned long, id: unsigned long, name: string, any: bool): unsigned long {
+    let named = rd16(dir + 12);
+    let ids = rd16(dir + 14);
+    let total = (int)(named + ids);
+    for (i, total) {
+        let e = dir + 16 + (unsigned long)(i * 8);
+        if (any || res_name_match(base, e, id, name)) return e;
+    }
+    return 0;
+}
+
+// Returns the address of the IMAGE_RESOURCE_DATA_ENTRY (the HRSRC), or 0.
+fn find_resource(mi: int, type_v: unsigned long, name_v: unsigned long, lang: unsigned long, wide: bool): unsigned long {
+    if (mi < 0 || MODS[mi].synthetic) return 0;
+    let mb = MODS[mi].base;
+    let pe = mb + (unsigned long)rd32(mb + 0x3c);
+    let opt = pe + 24;
+    let is64 = rd16(opt) == 0x20b;
+    let dd = opt + (is64 ? 112 : 96);
+    let rva = (unsigned long)rd32(dd + 2 * 8);
+    if (rva == 0) return 0;
+    let root = mb + rva;
+    let tid: unsigned long = 0;
+    let tname = res_id(type_v, wide, &tid);
+    let nid: unsigned long = 0;
+    let nname = res_id(name_v, wide, &nid);
+    let e1 = res_find_in_dir(root, root, tid, tname, false);
+    if (e1 == 0) return 0;
+    let off1 = (unsigned long)rd32(e1 + 4);
+    if ((off1 & 0x80000000) == 0) return 0;
+    let d2 = root + (off1 & 0x7fffffff);
+    let e2 = res_find_in_dir(root, d2, nid, nname, false);
+    if (e2 == 0) return 0;
+    let off2 = (unsigned long)rd32(e2 + 4);
+    if ((off2 & 0x80000000) == 0) return root + off2;
+    let d3 = root + (off2 & 0x7fffffff);
+    let e3 = res_find_in_dir(root, d3, lang, "", lang == 0);
+    if (e3 == 0) e3 = res_find_in_dir(root, d3, 0, "", true);
+    if (e3 == 0) return 0;
+    let off3 = (unsigned long)rd32(e3 + 4);
+    return root + (off3 & 0x7fffffff);
+}
+
+fn resource_data(mi: int, hrsrc: unsigned long): unsigned long {
+    if (hrsrc == 0 || mi < 0) return 0;
+    return MODS[mi].base + (unsigned long)rd32(hrsrc);
+}
+
+fn resource_module_of(h: unsigned long): int {
+    let mi = module_index_of_handle(h);
+    if (mi < 0) mi = module_index_of_addr(h);
+    return mi;
+}
+
+// ------------------------------------------------------------ misc helpers
+
+let FAMILY_KNOWN: map[string]bool;
+
+fn family_known(dll: string): bool {
+    let fam = dll_family(dll) + "!";
+    if (FAMILY_KNOWN.has(fam)) return FAMILY_KNOWN[fam];
+    let found = false;
+    for (k in API_INDEX.keys()) {
+        if (k.starts_with(fam)) {
+            found = true;
+            break;
+        }
+    }
+    FAMILY_KNOWN[fam] = found;
+    if (!found) con_log("[loader] LoadLibrary: " + dll + " is not available");
+    return found;
+}
+
+fn load_library(name0: string): unsigned long {
+    let name = base_name(replace_all(name0, "/", "\\"));
+    let bs = name.last_index_of("\\");
+    if (bs >= 0) name = name.substring(bs + 1, -1);
+    if (len(name) == 0) return 0;
+    let mi = find_mod(name);
+    if (mi >= 0) return MODS[mi].base;
+    if (!family_known(name)) {
+        set_last_error(126);
+        return 0;
+    }
+    mi = ensure_system_module(name);
+    return MODS[mi].base;
+}
+
+fn module_path(mi: int): string {
+    if (mi == ENTRY_MOD) return PROGRAM_PATH;
+    if (MODS[mi].synthetic) return WIN_DIR + "\\System32\\" + MODS[mi].name;
+    return "C:\\NXW\\" + MODS[mi].name;
+}
+
+// Raise an exception from inside an API handler (RaiseException, C++ throw):
+// the handler context resumes after the call.
+fn raise_from_api(code: unsigned long, flags: unsigned long, n: unsigned long, params: unsigned long, nargs: int) {
+    RIP = pop_ptr();
+    if (!PE64) R[4] = (R[4] + (unsigned long)(nargs * 4)) & 0xffffffff;
+    raise_exception(code, flags, RIP, n, params);
+    API_ACTION = ACT_JUMP;
+}
+
+fn locale_info(lctype: unsigned long): string {
+    let t = lctype & 0x0fffffff & ~(unsigned long)0x80000000;
+    let days: []string = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    let months: []string = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    if (t >= 0x2a && t <= 0x30) return days[(int)(t - 0x2a)];
+    if (t >= 0x31 && t <= 0x37) return days[(int)(t - 0x31)].substring(0, 3);
+    if (t >= 0x38 && t <= 0x43) return months[(int)(t - 0x38)];
+    if (t >= 0x44 && t <= 0x4f) return months[(int)(t - 0x44)].substring(0, 3);
+    switch ((int)t) {
+        case 0x1: return "0409";
+        case 0x2: return "English (United States)";
+        case 0x3: return "ENU";
+        case 0x5: return "1";
+        case 0x6: return "United States";
+        case 0x7: return "USA";
+        case 0xb: return "437";
+        case 0xc: return ",";
+        case 0xd: return "0";
+        case 0xe: return ".";
+        case 0xf: return ",";
+        case 0x10: return "3;0";
+        case 0x11: return "2";
+        case 0x12: return "1";
+        case 0x14: return "$";
+        case 0x15: return "USD";
+        case 0x16: return ".";
+        case 0x17: return ",";
+        case 0x18: return "3;0";
+        case 0x19: return "2";
+        case 0x1b: return "0";
+        case 0x1c: return "0";
+        case 0x1d: return "/";
+        case 0x1e: return ":";
+        case 0x1f: return "M/d/yyyy";
+        case 0x20: return "dddd, MMMM d, yyyy";
+        case 0x21: return "0";
+        case 0x22: return "0";
+        case 0x23: return "0";
+        case 0x24: return "0";
+        case 0x25: return "0";
+        case 0x26: return "0";
+        case 0x28: return "AM";
+        case 0x29: return "PM";
+        case 0x50: return "";
+        case 0x51: return "-";
+        case 0x59: return "en";
+        case 0x5a: return "US";
+        case 0x5c: return "en-US";
+        case 0x1001: return "English";
+        case 0x1002: return "United States";
+        case 0x1003: return "h:mm:ss tt";
+        case 0x1004: return "1252";
+        case 0x100c: return "6";
+        case 0x100d: return "0";
+        case 0x1009: return "1";
+        case 0x1014: return "0";
+        case 0x1015: return "0";
+        case 0x1074: return "English";
+        default: return "";
+    }
+    return "";
+}
+
+fn cmp_text(a: string, b: string, ci: bool): int {
+    let x = ci ? lower(a) : a;
+    let y = ci ? lower(b) : b;
+    if (x < y) return 1;
+    if (x > y) return 3;
+    return 2;
+}
+
+fn sysinfo(p: unsigned long) {
+    if (PE64) {
+        mem_fill(p, 0, 48);
+        wr16(p, 9);
+        wr32(p + 4, 0x1000);
+        wr64(p + 8, 0x10000);
+        wr64(p + 16, 0x7ffffffeffff);
+        wr64(p + 24, 3);
+        wr32(p + 32, 2);
+        wr32(p + 36, 8664);
+        wr32(p + 40, 0x10000);
+        wr16(p + 44, 6);
+        wr16(p + 46, 0x3a09);
+    } else {
+        mem_fill(p, 0, 36);
+        wr16(p, 0);
+        wr32(p + 4, 0x1000);
+        wr32(p + 8, 0x10000);
+        wr32(p + 12, 0x7ffeffff);
+        wr32(p + 16, 3);
+        wr32(p + 20, 2);
+        wr32(p + 24, 586);
+        wr32(p + 28, 0x10000);
+        wr16(p + 32, 6);
+        wr16(p + 34, 0x3a09);
+    }
+}
+
+fn region_query(a: unsigned long, mbi: unsigned long) {
+    let page = a & ~(unsigned long)0xfff;
+    let base = page;
+    let alloc_base = page;
+    let size: unsigned long = 0x1000;
+    let state: unsigned long = 0x1000;
+    let prot: unsigned long = 4;
+    let typ: unsigned long = 0x20000;
+    let mi = module_index_of_addr(a);
+    if (mi >= 0) {
+        alloc_base = MODS[mi].base;
+        size = MODS[mi].base + MODS[mi].size - page;
+        prot = 0x40;
+        typ = 0x1000000;
+    } else if (a >= STACK_TOP - 0x800000 && a < STACK_TOP) {
+        alloc_base = STACK_TOP - (PE64 ? (unsigned long)0x800000 : (unsigned long)0x400000);
+        size = STACK_TOP - page;
+    } else if (a >= HEAP_START && a < HEAP_TOP) {
+        alloc_base = HEAP_START;
+        size = HEAP_TOP - page;
+        for (k, v in VM_REGIONS) {
+            if (a >= k && a < k + v) {
+                alloc_base = k;
+                size = k + v - page;
+            }
+        }
+    } else {
+        state = 0x10000;
+        prot = 1;
+        typ = 0;
+        alloc_base = 0;
+        size = 0x10000;
+    }
+    if (PE64) {
+        wr64(mbi, base);
+        wr64(mbi + 8, alloc_base);
+        wr32(mbi + 16, prot);
+        wr32(mbi + 20, 0);
+        wr64(mbi + 24, size);
+        wr32(mbi + 32, state);
+        wr32(mbi + 36, prot);
+        wr32(mbi + 40, typ);
+        wr32(mbi + 44, 0);
+    } else {
+        wr32(mbi, base);
+        wr32(mbi + 4, alloc_base);
+        wr32(mbi + 8, prot);
+        wr32(mbi + 12, size);
+        wr32(mbi + 16, state);
+        wr32(mbi + 20, prot);
+        wr32(mbi + 24, typ);
+    }
+}
+
+fn tls_slot_addr(i: int): unsigned long {
+    let teb = THREADS[CUR_THREAD].teb;
+    if (i < 64) return teb + (PE64 ? (unsigned long)0x1480 : (unsigned long)0xe10) + (unsigned long)i * ptr_size();
+    return teb + 0x1800 + (unsigned long)(i - 64) * ptr_size();
+}
+
+fn fls_slot_addr(i: int): unsigned long {
+    let teb = THREADS[CUR_THREAD].teb;
+    return teb + 0x1a00 + (unsigned long)i * ptr_size();
+}
+
+
+// 64-bit value argument that takes 2 slots on 32-bit (index = first slot)
+fn arg64(i: int): unsigned long {
+    if (PE64) return arg(i);
+    return arg32(i) | (arg32(i + 1) << 32);
+}
+
+fn ret64(v: unsigned long): unsigned long {
+    API_HI = v >> 32;
+    API_SET_HI = true;
+    return v;
+}
+
+fn format_message(flags: unsigned long, id: unsigned long): string {
+    let msg = "";
+    switch ((int)(id & 0xffff)) {
+        case 0: msg = "The operation completed successfully.";
+        case 2: msg = "The system cannot find the file specified.";
+        case 3: msg = "The system cannot find the path specified.";
+        case 5: msg = "Access is denied.";
+        case 6: msg = "The handle is invalid.";
+        case 8: msg = "Not enough memory resources are available to process this command.";
+        case 87: msg = "The parameter is incorrect.";
+        case 120: msg = "This function is not supported on this system.";
+        case 122: msg = "The data area passed to a system call is too small.";
+        case 126: msg = "The specified module could not be found.";
+        case 127: msg = "The specified procedure could not be found.";
+        case 183: msg = "Cannot create a file when that file already exists.";
+        default: msg = "Unknown error " + (string)(long)id + ".";
+    }
+    return msg + "\r\n";
+}
+
+// ------------------------------------------------------------ registration
+
+// Short sleeps pace a frame: the wait fills whatever part of the interval the
+// frame has not already used, so Sleep(16) stays on a 60 Hz clock.
+let SLEEP_ANCHOR: float = 0.0;
+
+fn sleep_ms(ms: unsigned long): unsigned long {
+    if (ms == 0) {
+        SWITCH_REQ = true;
+        return 0;
+    }
+    if (api_first_try()) {
+        let now = now_ms();
+        let target = now + (float)ms;
+        if (ms <= 50) {
+            if (SLEEP_ANCHOR == 0.0) SLEEP_ANCHOR = now;
+            let paced = SLEEP_ANCHOR + (float)ms;
+            if (paced <= now) {
+                SLEEP_ANCHOR = now;
+                return 0;
+            }
+            target = paced;
+        }
+        THREADS[CUR_THREAD].wait_deadline = target;
+    }
+    if (now_ms() >= THREADS[CUR_THREAD].wait_deadline) {
+        if (ms <= 50) SLEEP_ANCHOR = THREADS[CUR_THREAD].wait_deadline;
+        return 0;
+    }
+    return api_block();
+}
+
+let ATOM_STRS: []string;
+
+fn atom_intern(s: string): unsigned long {
+    if (len(s) == 0) return 0;
+    let k = lower(s);
+    for (i, len(ATOM_STRS)) {
+        if (lower(ATOM_STRS[i]) == k) return 0xc000 + (unsigned long)i;
+    }
+    ATOM_STRS.push(s);
+    return 0xc000 + (unsigned long)(len(ATOM_STRS) - 1);
+}
+
+fn atom_lookup(s: string): unsigned long {
+    let k = lower(s);
+    for (i, len(ATOM_STRS)) {
+        if (lower(ATOM_STRS[i]) == k) return 0xc000 + (unsigned long)i;
+    }
+    return 0;
+}
+
+fn atom_name(a: unsigned long): string {
+    if (a < 0xc000) return "";
+    let i = (int)(a - 0xc000);
+    if (i < 0 || i >= len(ATOM_STRS)) return "";
+    return ATOM_STRS[i];
+}
+
+// ------------------------------------------------------------ INI files
+// Private profile files live in the guest file system (and so in the save
+// bundle). Each file is parsed once and kept until its text changes.
+
+struct IniSec {
+    name: string;
+    keys: []string;
+    vals: []string;
+}
+
+let INI_SECS: map[string][]IniSec;
+let INI_TEXT: map[string]string;
+
+fn ini_trim(s: string): string {
+    let a = 0;
+    let b = len(s);
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a += 1;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b -= 1;
+    return s.substring(a, b - a);
+}
+
+// guest path of an INI: a bare name lives in the Windows directory
+fn ini_path(fp: unsigned long, wide: bool): string {
+    if (fp == 0) return "C:\\Windows\\win.ini";
+    let f = wide ? read_wstr(fp, 520) : ansi_to_utf8(read_cstr(fp, 520));
+    if (f.index_of("\\") < 0 && f.index_of("/") < 0) f = "C:\\Windows\\" + f;
+    return f;
+}
+
+fn ini_parse(text: string): []IniSec {
+    let out: []IniSec;
+    let cur: IniSec;
+    cur.name = "";
+    let have = false;
+    for (raw in text.split("\n")) {
+        let line = ini_trim(raw);
+        if (len(line) == 0 || line[0] == ';') continue;
+        if (line[0] == '[') {
+            if (have) out.push(cur);
+            let close = line.index_of("]");
+            let nc: IniSec;
+            nc.name = close > 0 ? line.substring(1, close - 1) : line.substring(1, -1);
+            cur = nc;
+            have = true;
+            continue;
+        }
+        if (!have) continue;
+        let eq = line.index_of("=");
+        if (eq < 0) {
+            cur.keys.push(line);
+            cur.vals.push("");
+        } else {
+            cur.keys.push(ini_trim(line.substring(0, eq)));
+            cur.vals.push(ini_trim(line.substring(eq + 1, -1)));
+        }
+    }
+    if (have) out.push(cur);
+    return out;
+}
+
+// the parsed file, refreshed when the file text changed underneath
+fn ini_load(path: string): string {
+    let k = fs_key(path);
+    let text: string = fs_has_file(path) ? fs_get(path) : "";
+    if (!INI_TEXT.has(k) || INI_TEXT[k] != text) {
+        INI_SECS[k] = ini_parse(text);
+        INI_TEXT[k] = text;
+    }
+    return k;
+}
+
+fn ini_store(path: string, k: string) {
+    let text: string = "";
+    let secs = &INI_SECS[k];
+    for (i, len(*secs)) {
+        if (i > 0) text += "\r\n";
+        text += "[" + (*secs)[i].name + "]\r\n";
+        for (j, len((*secs)[i].keys)) text += (*secs)[i].keys[j] + "=" + (*secs)[i].vals[j] + "\r\n";
+    }
+    fs_seed(path, text);
+    INI_TEXT[k] = text;
+    save_mark(fs_key(path));
+}
+
+fn ini_find_sec(k: string, name: string): int {
+    let ln = lower(name);
+    let secs = &INI_SECS[k];
+    for (i, len(*secs)) {
+        if (lower((*secs)[i].name) == ln) return i;
+    }
+    return -1;
+}
+
+fn ini_find_key(k: string, si: int, key: string): int {
+    let lk = lower(key);
+    let sec = &INI_SECS[k][si];
+    for (j, len(sec->keys)) {
+        if (lower(sec->keys[j]) == lk) return j;
+    }
+    return -1;
+}
+
+fn ini_unquote(v: string): string {
+    let n = len(v);
+    if (n >= 2 && ((v[0] == '"' && v[n - 1] == '"') || (v[0] == '\'' && v[n - 1] == '\''))) return v.substring(1, n - 2);
+    return v;
+}
+
+// Copy NUL-separated items (list) or one string to an A/W buffer of cap chars.
+fn ini_out(buf: unsigned long, cap: unsigned long, items: []string, list: bool, wide: bool): unsigned long {
+    if (buf == 0 || cap == 0) return 0;
+    let u: []unsigned int;
+    for (it in items) {
+        if (wide) {
+            for (c in utf16_units(it)) u.push(c);
+        } else {
+            let a = utf8_to_ansi(it);
+            for (i, len(a)) u.push((unsigned int)(((int)a[i]) & 255));
+        }
+        if (list) u.push(0);
+    }
+    let unit = wide ? (unsigned long)2 : (unsigned long)1;
+    let n = (unsigned long)len(u);
+    let ret: unsigned long = 0;
+    if (list) {
+        // the list ends with a second NUL; a cut list still ends with two
+        if (n + 1 <= cap) {
+            ret = n == 0 ? (unsigned long)0 : n - 1;
+        } else {
+            n = cap >= 2 ? cap - 2 : (unsigned long)0;
+            ret = n;
+        }
+        for (i, (int)n) {
+            if (wide) wr16(buf + (unsigned long)i * unit, (unsigned long)u[i]); else wr8(buf + (unsigned long)i, (unsigned long)u[i]);
+        }
+        let tail = n;
+        if (wide) {
+            wr16(buf + tail * unit, 0);
+            if (tail + 1 < cap) wr16(buf + (tail + 1) * unit, 0);
+        } else {
+            wr8(buf + tail, 0);
+            if (tail + 1 < cap) wr8(buf + tail + 1, 0);
+        }
+        if (n + 1 > cap || cap < 2) return cap >= 2 ? cap - 2 : (unsigned long)0;
+        return ret;
+    }
+    if (n > cap - 1) n = cap - 1;
+    for (i, (int)n) {
+        if (wide) wr16(buf + (unsigned long)i * unit, (unsigned long)u[i]); else wr8(buf + (unsigned long)i, (unsigned long)u[i]);
+    }
+    if (wide) wr16(buf + n * unit, 0); else wr8(buf + n, 0);
+    return n;
+}
+
+fn ini_str_arg(p: unsigned long, wide: bool): string {
+    if (p == 0) return "";
+    return wide ? read_wstr(p, 65536) : ansi_to_utf8(read_cstr(p, 65536));
+}
+
+fn ini_get_string(wide: bool, app: unsigned long, key: unsigned long, def: unsigned long, buf: unsigned long, cap: unsigned long, file: unsigned long): unsigned long {
+    let path = ini_path(file, wide);
+    let k = ini_load(path);
+    let items: []string;
+    if (app == 0) {
+        for (sec in INI_SECS[k]) items.push(sec.name);
+        return ini_out(buf, cap, items, true, wide);
+    }
+    let si = ini_find_sec(k, ini_str_arg(app, wide));
+    if (key == 0) {
+        if (si >= 0) {
+            for (kk in INI_SECS[k][si].keys) items.push(kk);
+        }
+        return ini_out(buf, cap, items, true, wide);
+    }
+    let kj = si >= 0 ? ini_find_key(k, si, ini_str_arg(key, wide)) : -1;
+    if (kj >= 0) {
+        items.push(ini_unquote(INI_SECS[k][si].vals[kj]));
+    } else {
+        let d = ini_str_arg(def, wide);
+        let b = len(d);
+        while (b > 0 && d[b - 1] == ' ') b -= 1;
+        items.push(d.substring(0, b));
+    }
+    return ini_out(buf, cap, items, false, wide);
+}
+
+fn ini_get_int(wide: bool, app: unsigned long, key: unsigned long, def: unsigned long, file: unsigned long): unsigned long {
+    let path = ini_path(file, wide);
+    let k = ini_load(path);
+    let si = ini_find_sec(k, ini_str_arg(app, wide));
+    let kj = si >= 0 ? ini_find_key(k, si, ini_str_arg(key, wide)) : -1;
+    if (kj < 0) return def & 0xffffffff;
+    let v = ini_trim(ini_unquote(INI_SECS[k][si].vals[kj]));
+    let neg = false;
+    let i = 0;
+    if (i < len(v) && (v[i] == '-' || v[i] == '+')) {
+        neg = v[i] == '-';
+        i += 1;
+    }
+    let n: long = 0;
+    let digits = 0;
+    while (i < len(v) && v[i] >= '0' && v[i] <= '9') {
+        n = n * 10 + (long)((int)v[i] - 48);
+        i += 1;
+        digits += 1;
+    }
+    if (digits == 0) return 0;
+    if (neg) n = -n;
+    return (unsigned long)n & 0xffffffff;
+}
+
+fn ini_write(wide: bool, app: unsigned long, key: unsigned long, val: unsigned long, file: unsigned long): unsigned long {
+    if (app == 0) return key == 0 && val == 0 ? (unsigned long)1 : (unsigned long)0;
+    let path = ini_path(file, wide);
+    let k = ini_load(path);
+    let sname = ini_str_arg(app, wide);
+    let si = ini_find_sec(k, sname);
+    if (key == 0) {
+        if (si >= 0) {
+            INI_SECS[k].remove(si);
+            ini_store(path, k);
+        }
+        return 1;
+    }
+    let kname = ini_str_arg(key, wide);
+    if (val == 0) {
+        if (si >= 0) {
+            let kj = ini_find_key(k, si, kname);
+            if (kj >= 0) {
+                INI_SECS[k][si].keys.remove(kj);
+                INI_SECS[k][si].vals.remove(kj);
+                ini_store(path, k);
+            }
+        }
+        return 1;
+    }
+    let v = ini_str_arg(val, wide);
+    if (si < 0) {
+        let ns: IniSec;
+        ns.name = sname;
+        INI_SECS[k].push(ns);
+        si = len(INI_SECS[k]) - 1;
+    }
+    let kj = ini_find_key(k, si, kname);
+    if (kj >= 0) {
+        if (INI_SECS[k][si].vals[kj] == v) return 1;
+        INI_SECS[k][si].vals[kj] = v;
+    } else {
+        INI_SECS[k][si].keys.push(kname);
+        INI_SECS[k][si].vals.push(v);
+    }
+    ini_store(path, k);
+    return 1;
+}
+
+fn reg_kernel() {
+    let k = "kernel32";
+    for (nm in ["GetPrivateProfileStringA", "GetPrivateProfileStringW"]) {
+        api(k, nm, 6, fn (): unsigned long {
+            let wide = API_FN.ends_with("W");
+            return ini_get_string(wide, arg(0), arg(1), arg(2), arg(3), arg32(4), arg(5));
+        });
+    }
+    for (nm in ["GetProfileStringA", "GetProfileStringW"]) {
+        api(k, nm, 5, fn (): unsigned long {
+            let wide = API_FN.ends_with("W");
+            return ini_get_string(wide, arg(0), arg(1), arg(2), arg(3), arg32(4), 0);
+        });
+    }
+    for (nm in ["GetPrivateProfileIntA", "GetPrivateProfileIntW"]) {
+        api(k, nm, 4, fn (): unsigned long {
+            let wide = API_FN.ends_with("W");
+            return ini_get_int(wide, arg(0), arg(1), arg32(2), arg(3));
+        });
+    }
+    for (nm in ["GetProfileIntA", "GetProfileIntW"]) {
+        api(k, nm, 3, fn (): unsigned long {
+            let wide = API_FN.ends_with("W");
+            return ini_get_int(wide, arg(0), arg(1), arg32(2), 0);
+        });
+    }
+    for (nm in ["WritePrivateProfileStringA", "WritePrivateProfileStringW"]) {
+        api(k, nm, 4, fn (): unsigned long {
+            let wide = API_FN.ends_with("W");
+            return ini_write(wide, arg(0), arg(1), arg(2), arg(3));
+        });
+    }
+    for (nm in ["WriteProfileStringA", "WriteProfileStringW"]) {
+        api(k, nm, 3, fn (): unsigned long {
+            let wide = API_FN.ends_with("W");
+            return ini_write(wide, arg(0), arg(1), arg(2), 0);
+        });
+    }
+    // ---- process / modules
+    api(k, "ExitProcess", 1, fn (): unsigned long {
+        process_exit(arg32(0), "ExitProcess code", false);
+        return 0;
+    });
+    api(k, "TerminateProcess", 2, fn (): unsigned long {
+        let h = arg(0);
+        if (h == 0xffffffff || h == 0xffffffffffffffff) {
+            process_exit(arg32(1), "ExitProcess code", false);
+            return 1;
+        }
+        return 0;
+    });
+    api(k, "FatalAppExitA", 2, fn (): unsigned long {
+        con_log("[FatalAppExit] " + arg_str(1));
+        process_exit(255, "ExitProcess code", false);
+        return 0;
+    });
+    api(k, "FatalExit", 1, fn (): unsigned long {
+        process_exit(arg32(0), "ExitProcess code", false);
+        return 0;
+    });
+    api(k, "GetExitCodeProcess", 2, fn (): unsigned long {
+        wr32(arg(1), 259);
+        return 1;
+    });
+    api(k, "GetCurrentProcess", 0, fn (): unsigned long { return invalid_handle(); });
+    api(k, "GetCurrentThread", 0, fn (): unsigned long { return PE64 ? 0xfffffffffffffffe : (unsigned long)0xfffffffe; });
+    api(k, "GetCurrentProcessId", 0, fn (): unsigned long { return 0x1000; });
+    api(k, "GetCurrentThreadId", 0, fn (): unsigned long { return cur_tid(); });
+    api(k, "GetProcessId", 1, fn (): unsigned long { return 0x1000; });
+    api(k, "GetThreadId", 1, fn (): unsigned long {
+        let t = thread_index_by_handle(arg(0));
+        if (t < 0) return cur_tid();
+        return THREADS[t].tid;
+    });
+    api(k, "GetCurrentProcessorNumber", 0, fn (): unsigned long { return 0; });
+    api(k, "GetCommandLineA", 0, fn (): unsigned long { return CRT_CMDLINE; });
+    api(k, "GetCommandLineW", 0, fn (): unsigned long { return CRT_WCMDLINE; });
+    for (nm in ["GetStartupInfoA", "GetStartupInfoW"]) {
+        api(k, nm, 1, fn (): unsigned long {
+            let n: unsigned long = PE64 ? 104 : 68;
+            mem_fill(arg(0), 0, n);
+            wr32(arg(0), n);
+            return 0;
+        });
+    }
+    api(k, "GetStdHandle", 1, fn (): unsigned long {
+        let n = arg32(0);
+        if (n == 0xfffffff6) return STD_H[0];
+        if (n == 0xfffffff5) return STD_H[1];
+        if (n == 0xfffffff4) return STD_H[2];
+        return invalid_handle();
+    });
+    api(k, "SetStdHandle", 2, fn (): unsigned long { return 1; });
+    for (nm in ["GetModuleHandleA", "GetModuleHandleW"]) {
+        api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (arg(0) == 0) return MODS[ENTRY_MOD].base;
+            let name = arg_tstr(0, API_P == 1);
+            let mi = find_mod(name);
+            if (mi >= 0) return MODS[mi].base;
+            let b = dll_bare(name);
+            if (b == "kernel32" || b == "ntdll" || b == "kernelbase" || (family_known(name) && find_mod(name) < 0)) {
+                return MODS[ensure_system_module(name)].base;
+            }
+            set_last_error(126);
+            return 0;
+        });
+    }
+    for (nm in ["GetModuleHandleExA", "GetModuleHandleExW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let flags = arg32(0);
+            let out = arg(2);
+            let h: unsigned long = 0;
+            if ((flags & 4) != 0) {
+                let mi = module_index_of_addr(arg(1));
+                if (mi >= 0) h = MODS[mi].base;
+            } else if (arg(1) == 0) {
+                h = MODS[ENTRY_MOD].base;
+            } else {
+                let mi = find_mod(arg_tstr(1, API_P == 1));
+                if (mi >= 0) h = MODS[mi].base;
+            }
+            if (out != 0) wrptr(out, h);
+            if (h == 0) {
+                set_last_error(126);
+                return 0;
+            }
+            return 1;
+        });
+    }
+    for (nm in ["GetModuleFileNameA", "GetModuleFileNameW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let mi = module_index_of_handle(arg(0));
+            if (mi < 0) {
+                set_last_error(126);
+                return 0;
+            }
+            let s = module_path(mi);
+            let wide = API_P == 1;
+            let cap = arg32(2);
+            let n = wide ? (unsigned long)len(utf16_units(s)) : (unsigned long)len(s);
+            if (n >= cap) {
+                if (cap > 0) {
+                    let cut = s.substring(0, (int)cap - 1);
+                    if (wide) write_wstr(arg(1), cut); else write_ansi(arg(1), cut);
+                }
+                set_last_error(122);
+                return cap;
+            }
+            if (wide) write_wstr(arg(1), s); else write_ansi(arg(1), s);
+            return n;
+        });
+    }
+    for (nm in ["LoadLibraryA", "LoadLibraryW"]) {
+        api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return load_library(arg_tstr(0, API_P == 1)); });
+    }
+    for (nm in ["LoadLibraryExA", "LoadLibraryExW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return load_library(arg_tstr(0, API_P == 1)); });
+    }
+    api(k, "FreeLibrary", 1, fn (): unsigned long { return 1; });
+    api(k, "FreeLibraryAndExitThread", 2, fn (): unsigned long {
+        thread_finish(CUR_THREAD, arg32(1));
+        SWITCH_REQ = true;
+        API_ACTION = ACT_STOP;
+        return 0;
+    });
+    api(k, "DisableThreadLibraryCalls", 1, fn (): unsigned long { return 1; });
+    api(k, "GetProcAddress", 2, fn (): unsigned long {
+        let p = arg(1);
+        let r: unsigned long = 0;
+        if (p < 0x10000) r = get_proc_address(arg(0), "", (int)p);
+        else r = get_proc_address(arg(0), arg_str(1), -1);
+        if (r == 0) set_last_error(127);
+        return r;
+    });
+    api(k, "SetDllDirectoryA", 1, fn (): unsigned long { return 1; });
+    api(k, "SetDllDirectoryW", 1, fn (): unsigned long { return 1; });
+    api(k, "SetDefaultDllDirectories", 1, fn (): unsigned long { return 1; });
+    api(k, "AddDllDirectory", 1, fn (): unsigned long { return 1; });
+    api(k, "CreateProcessA", 10, fn (): unsigned long {
+        set_last_error(2);
+        return 0;
+    });
+    api(k, "CreateProcessW", 10, fn (): unsigned long {
+        set_last_error(2);
+        return 0;
+    });
+    api(k, "WinExec", 2, fn (): unsigned long { return 2; });
+    api(k, "OpenProcess", 3, fn (): unsigned long {
+        set_last_error(5);
+        return 0;
+    });
+    api(k, "GetPriorityClass", 1, fn (): unsigned long { return 0x20; });
+    api(k, "SetPriorityClass", 2, fn (): unsigned long { return 1; });
+    api(k, "GetProcessAffinityMask", 3, fn (): unsigned long {
+        wrptr(arg(1), 3);
+        wrptr(arg(2), 3);
+        return 1;
+    });
+    api(k, "SetProcessAffinityMask", 2, fn (): unsigned long { return 1; });
+    api(k, "SetProcessPriorityBoost", 2, fn (): unsigned long { return 1; });
+    api(k, "GetProcessTimes", 5, fn (): unsigned long {
+        let t = (unsigned long)((now_ms() - START_MS) * 10000.0);
+        wr64(arg(1), filetime_now() - t);
+        wr64(arg(2), 0);
+        wr64(arg(3), 0);
+        wr64(arg(4), t);
+        return 1;
+    });
+    api(k, "GetThreadTimes", 5, fn (): unsigned long {
+        let t = (unsigned long)((now_ms() - START_MS) * 10000.0);
+        wr64(arg(1), filetime_now() - t);
+        wr64(arg(2), 0);
+        wr64(arg(3), 0);
+        wr64(arg(4), t);
+        return 1;
+    });
+    api(k, "QueryProcessCycleTime", 2, fn (): unsigned long {
+        wr64(arg(1), STEPS * 4);
+        return 1;
+    });
+    api(k, "QueryThreadCycleTime", 2, fn (): unsigned long {
+        wr64(arg(1), STEPS * 4);
+        return 1;
+    });
+    api(k, "GetProcessWorkingSetSize", 3, fn (): unsigned long {
+        wrptr(arg(1), 0x100000);
+        wrptr(arg(2), 0x10000000);
+        return 1;
+    });
+    api(k, "SetProcessWorkingSetSize", 3, fn (): unsigned long { return 1; });
+    api(k, "GetProcessVersion", 1, fn (): unsigned long { return 0xa0000; });
+    api(k, "GetCurrentPackageId", 2, fn (): unsigned long { return 15700; });
+    api(k, "GetCurrentPackageFullName", 2, fn (): unsigned long { return 15700; });
+    api(k, "IsWow64Process", 2, fn (): unsigned long {
+        wr32(arg(1), 0);
+        return 1;
+    });
+    api(k, "IsWow64Process2", 3, fn (): unsigned long {
+        wr16(arg(1), 0);
+        if (arg(2) != 0) wr16(arg(2), PE64 ? (unsigned long)0x8664 : (unsigned long)0x14c);
+        return 1;
+    });
+
+    // ---- errors / debugging / exceptions
+    api(k, "GetLastError", 0, fn (): unsigned long { return get_last_error(); });
+    api(k, "SetLastError", 1, fn (): unsigned long {
+        set_last_error(arg32(0));
+        return 0;
+    });
+    api(k, "SetLastErrorEx", 2, fn (): unsigned long {
+        set_last_error(arg32(0));
+        return 0;
+    });
+    api(k, "SetErrorMode", 1, fn (): unsigned long { return 0; });
+    api(k, "GetErrorMode", 0, fn (): unsigned long { return 0; });
+    api(k, "SetThreadErrorMode", 2, fn (): unsigned long {
+        if (arg(1) != 0) wr32(arg(1), 0);
+        return 1;
+    });
+    api(k, "IsDebuggerPresent", 0, fn (): unsigned long { return 0; });
+    api(k, "CheckRemoteDebuggerPresent", 2, fn (): unsigned long {
+        wr32(arg(1), 0);
+        return 1;
+    });
+    api(k, "OutputDebugStringA", 1, fn (): unsigned long {
+        if (API_TRACE) con_log("[debug] " + arg_str(0));
+        return 0;
+    });
+    api(k, "OutputDebugStringW", 1, fn (): unsigned long {
+        if (API_TRACE) con_log("[debug] " + arg_wstr(0));
+        return 0;
+    });
+    api(k, "DebugBreak", 0, fn (): unsigned long {
+        raise_from_api(0x80000003, 0, 0, 0, 0);
+        return 0;
+    });
+    api(k, "SetUnhandledExceptionFilter", 1, fn (): unsigned long {
+        let old = UNHANDLED_FILTER;
+        UNHANDLED_FILTER = arg(0);
+        return old;
+    });
+    api(k, "UnhandledExceptionFilter", 1, fn (): unsigned long { return 1; });
+    api(k, "AddVectoredExceptionHandler", 2, fn (): unsigned long {
+        if (arg32(0) != 0) VEH_LIST.insert(0, arg(1)); else VEH_LIST.push(arg(1));
+        return arg(1);
+    });
+    api(k, "RemoveVectoredExceptionHandler", 1, fn (): unsigned long {
+        for (i, h in VEH_LIST) {
+            if (h == arg(0)) {
+                VEH_LIST.remove(i);
+                return 1;
+            }
+        }
+        return 0;
+    });
+    api(k, "AddVectoredContinueHandler", 2, fn (): unsigned long { return arg(1); });
+    api(k, "RemoveVectoredContinueHandler", 1, fn (): unsigned long { return 1; });
+    api(k, "RaiseException", 4, fn (): unsigned long {
+        raise_from_api(arg32(0), arg32(1), arg32(2), arg(3), 4);
+        return 0;
+    });
+    api(k, "RaiseFailFastException", 3, fn (): unsigned long {
+        process_exit(0xc0000409, "ExitProcess code", false);
+        return 0;
+    });
+    api(k, "RtlCaptureContext", 1, fn (): unsigned long {
+        write_context(arg(0), rdptr(R[4]));
+        return 0;
+    });
+    api(k, "RtlUnwind", 4, fn (): unsigned long {
+        let target = arg(0);
+        let ret_val = arg(3);
+        let rec = arg(2);
+        if (rec == 0) {
+            rec = heap_alloc(0x60, true);
+            wr32(rec, 0xc0000027);
+        }
+        wr32(rec + 4, (unsigned long)rd32(rec + 4) | 2);
+        let ctx = heap_alloc(CTX_SIZE32, true);
+        write_context(ctx, rdptr(R[4]));
+        let frame = (unsigned long)rd32(FS_BASE);
+        let guard = 0;
+        // our own stack frame must survive the nested handler calls
+        let saved_sp = R[4];
+        while (frame != 0xffffffff && frame != 0 && frame != target && guard < 256) {
+            let handler = (unsigned long)rd32(frame + 4);
+            let disp = heap_alloc(16, true);
+            R[4] = saved_sp;
+            let a: []unsigned long = [rec, frame, ctx, disp];
+            call_guest(handler, a);
+            if (CPU_STOP != STOP_NONE) return 0;
+            frame = (unsigned long)rd32(frame);
+            wr32(FS_BASE, frame);
+            guard += 1;
+        }
+        R[4] = saved_sp;
+        return ret_val;
+    });
+    api(k, "RtlUnwindEx", 6, fn (): unsigned long { return 0; });
+    api(k, "RtlVirtualUnwind", 8, fn (): unsigned long { return 0; });
+    api(k, "RtlLookupFunctionEntry", 3, fn (): unsigned long { return 0; });
+    api(k, "RtlPcToFileHeader", 2, fn (): unsigned long {
+        let mi = module_index_of_addr(arg(0));
+        let b = mi >= 0 ? MODS[mi].base : (unsigned long)0;
+        wrptr(arg(1), b);
+        return b;
+    });
+    api(k, "RtlAddFunctionTable", 3, fn (): unsigned long { return 1; });
+    api(k, "RtlDeleteFunctionTable", 1, fn (): unsigned long { return 1; });
+    api(k, "RtlCaptureStackBackTrace", 4, fn (): unsigned long { return 0; });
+    for (nm in ["EncodePointer", "DecodePointer", "EncodeSystemPointer", "DecodeSystemPointer", "RtlEncodePointer", "RtlDecodePointer"]) {
+        api(k, nm, 1, fn (): unsigned long { return arg(0); });
+    }
+    for (nm in ["FormatMessageA", "FormatMessageW"]) {
+        api_p(k, nm, 7, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let flags = arg32(0);
+            let wide = API_P == 1;
+            let s: string = "";
+            if ((flags & 0x400) != 0 && arg(1) != 0) s = arg_tstr(1, wide);
+            else s = format_message(flags, arg32(2));
+            let buf = arg(4);
+            if ((flags & 0x100) != 0) {
+                let p = heap_alloc((unsigned long)(len(s) + 1) * 2, true);
+                if (wide) write_wstr(p, s); else write_ansi(p, s);
+                wrptr(buf, p);
+                return (unsigned long)len(s);
+            }
+            if ((unsigned long)len(s) + 1 > arg32(5)) {
+                set_last_error(122);
+                return 0;
+            }
+            if (wide) write_wstr(buf, s); else write_ansi(buf, s);
+            return (unsigned long)len(s);
+        });
+    }
+    api(k, "Beep", 2, fn (): unsigned long { return 1; });
+
+    // ---- memory
+    api(k, "VirtualAlloc", 4, fn (): unsigned long {
+        let a = arg(0);
+        let size = align_up(arg(1), 0x1000);
+        if (a != 0) {
+            for (base, n in VM_REGIONS) {
+                if (a >= base && a < base + n) {
+                    if ((arg32(2) & 0x1000) != 0) mem_fill(a & ~(unsigned long)0xfff, 0, 0);
+                    return a & ~(unsigned long)0xfff;
+                }
+            }
+            if (a >= MODS[ENTRY_MOD].base && a < IMAGE_END) return a & ~(unsigned long)0xfff;
+        }
+        let p = heap_alloc_aligned(size, 0x10000);
+        if (p == 0) {
+            set_last_error(8);
+            return 0;
+        }
+        VM_REGIONS[p] = size;
+        return p;
+    });
+    api(k, "VirtualAllocEx", 5, fn (): unsigned long {
+        let p = heap_alloc_aligned(align_up(arg(2), 0x1000), 0x10000);
+        VM_REGIONS[p] = align_up(arg(2), 0x1000);
+        return p;
+    });
+    api(k, "VirtualFree", 3, fn (): unsigned long {
+        if ((arg32(2) & 0x8000) != 0 && VM_REGIONS.has(arg(0))) {
+            VM_REGIONS.remove(arg(0));
+            heap_free(arg(0));
+        }
+        return 1;
+    });
+    api(k, "VirtualFreeEx", 4, fn (): unsigned long { return 1; });
+    api(k, "VirtualProtect", 4, fn (): unsigned long {
+        if (arg(3) != 0) wr32(arg(3), 0x40);
+        return 1;
+    });
+    api(k, "VirtualProtectEx", 5, fn (): unsigned long {
+        if (arg(4) != 0) wr32(arg(4), 0x40);
+        return 1;
+    });
+    api(k, "VirtualQuery", 3, fn (): unsigned long {
+        region_query(arg(0), arg(1));
+        return PE64 ? 48 : 28;
+    });
+    api(k, "VirtualQueryEx", 4, fn (): unsigned long {
+        region_query(arg(1), arg(2));
+        return PE64 ? 48 : 28;
+    });
+    api(k, "VirtualLock", 2, fn (): unsigned long { return 1; });
+    api(k, "VirtualUnlock", 2, fn (): unsigned long { return 1; });
+    api(k, "FlushInstructionCache", 3, fn (): unsigned long { return 1; });
+    api(k, "GetProcessHeap", 0, fn (): unsigned long { return 0x50000; });
+    api(k, "GetProcessHeaps", 2, fn (): unsigned long {
+        if (arg32(0) > 0) wrptr(arg(1), 0x50000);
+        return 1;
+    });
+    api(k, "HeapCreate", 3, fn (): unsigned long { return 0x50010; });
+    api(k, "HeapDestroy", 1, fn (): unsigned long { return 1; });
+    api(k, "HeapAlloc", 3, fn (): unsigned long {
+        let p = heap_alloc(arg(2), (arg32(1) & 8) != 0);
+        if (p == 0) set_last_error(8);
+        return p;
+    });
+    api(k, "HeapReAlloc", 4, fn (): unsigned long {
+        let old = heap_size(arg(2));
+        if ((arg32(1) & 0x10) != 0 && arg(3) > old) return 0;
+        let p = heap_realloc(arg(2), arg(3));
+        if (p != 0 && (arg32(1) & 8) != 0 && arg(3) > old) mem_fill(p + old, 0, arg(3) - old);
+        return p;
+    });
+    api(k, "HeapFree", 3, fn (): unsigned long {
+        heap_free(arg(2));
+        return 1;
+    });
+    api(k, "HeapSize", 3, fn (): unsigned long {
+        if (!HEAP_SIZES.has(arg(2))) return invalid_handle();
+        return heap_size(arg(2));
+    });
+    api(k, "HeapValidate", 3, fn (): unsigned long { return 1; });
+    api(k, "HeapCompact", 2, fn (): unsigned long { return 0x100000; });
+    api(k, "HeapLock", 1, fn (): unsigned long { return 1; });
+    api(k, "HeapUnlock", 1, fn (): unsigned long { return 1; });
+    api(k, "HeapWalk", 2, fn (): unsigned long {
+        set_last_error(259);
+        return 0;
+    });
+    api(k, "HeapSetInformation", 4, fn (): unsigned long { return 1; });
+    api(k, "HeapQueryInformation", 5, fn (): unsigned long {
+        if (arg(2) != 0 && arg32(3) >= 4) wr32(arg(2), 2);
+        return 1;
+    });
+    for (nm in ["GlobalAlloc", "LocalAlloc"]) {
+        api(k, nm, 2, fn (): unsigned long { return heap_alloc(arg(1), (arg32(0) & 0x40) != 0); });
+    }
+    for (nm in ["GlobalReAlloc", "LocalReAlloc"]) {
+        api(k, nm, 3, fn (): unsigned long {
+            let old = heap_size(arg(0));
+            let p = heap_realloc(arg(0), arg(1));
+            if (p != 0 && (arg32(2) & 0x40) != 0 && arg(1) > old) mem_fill(p + old, 0, arg(1) - old);
+            return p;
+        });
+    }
+    for (nm in ["GlobalFree", "LocalFree"]) {
+        api(k, nm, 1, fn (): unsigned long {
+            heap_free(arg(0));
+            return 0;
+        });
+    }
+    for (nm in ["GlobalLock", "LocalLock", "GlobalHandle", "LocalHandle"]) {
+        api(k, nm, 1, fn (): unsigned long { return arg(0); });
+    }
+    for (nm in ["GlobalUnlock", "LocalUnlock"]) {
+        api(k, nm, 1, fn (): unsigned long { return 0; });
+    }
+    for (nm in ["GlobalSize", "LocalSize"]) {
+        api(k, nm, 1, fn (): unsigned long { return heap_size(arg(0)); });
+    }
+    api(k, "GlobalFlags", 1, fn (): unsigned long { return 0; });
+    for (nm in ["GlobalAddAtomA", "GlobalAddAtomW", "AddAtomA", "AddAtomW"]) {
+        api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            return atom_intern(arg_tstr(0, API_P == 1));
+        });
+    }
+    for (nm in ["GlobalFindAtomA", "GlobalFindAtomW", "FindAtomA", "FindAtomW"]) {
+        api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            return atom_lookup(arg_tstr(0, API_P == 1));
+        });
+    }
+    for (nm in ["GlobalGetAtomNameA", "GlobalGetAtomNameW", "GetAtomNameA", "GetAtomNameW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let s = atom_name(arg(0));
+            if (len(s) == 0) return 0;
+            let n = ret_tstr(arg(1), arg(2), s, API_P == 1);
+            if (n > arg(2)) return 0;
+            return n;
+        });
+    }
+    for (nm in ["GlobalDeleteAtom", "DeleteAtom"]) {
+        api(k, nm, 1, fn (): unsigned long { return 0; });
+    }
+    api(k, "GlobalMemoryStatusEx", 1, fn (): unsigned long {
+        let p = arg(0);
+        wr32(p, 64);
+        wr32(p + 4, 20);
+        wr64(p + 8, 0x200000000);
+        wr64(p + 16, 0x180000000);
+        wr64(p + 24, 0x300000000);
+        wr64(p + 32, 0x280000000);
+        wr64(p + 40, PE64 ? (unsigned long)0x7ffffffe0000 : (unsigned long)0x7ffe0000);
+        wr64(p + 48, PE64 ? (unsigned long)0x7ff000000000 : (unsigned long)0x60000000);
+        wr64(p + 56, 0);
+        return 1;
+    });
+    api(k, "GlobalMemoryStatus", 1, fn (): unsigned long {
+        let p = arg(0);
+        let ps = ptr_size();
+        wr32(p, PE64 ? (unsigned long)56 : (unsigned long)32);
+        wr32(p + 4, 20);
+        wrptr(p + 8, 0x7fffffff);
+        wrptr(p + 8 + ps, 0x60000000);
+        wrptr(p + 8 + ps * 2, 0x7fffffff);
+        wrptr(p + 8 + ps * 3, 0x70000000);
+        wrptr(p + 8 + ps * 4, 0x7ffe0000);
+        wrptr(p + 8 + ps * 5, 0x60000000);
+        return 0;
+    });
+    api(k, "IsBadReadPtr", 2, fn (): unsigned long { return in_mem(arg(0), arg(1) == 0 ? (unsigned long)1 : arg(1)) ? (unsigned long)0 : (unsigned long)1; });
+    api(k, "IsBadWritePtr", 2, fn (): unsigned long { return in_mem(arg(0), arg(1) == 0 ? (unsigned long)1 : arg(1)) ? (unsigned long)0 : (unsigned long)1; });
+    api(k, "IsBadCodePtr", 1, fn (): unsigned long { return in_mem(arg(0), 1) ? (unsigned long)0 : (unsigned long)1; });
+    api(k, "IsBadStringPtrA", 2, fn (): unsigned long { return in_mem(arg(0), 1) ? (unsigned long)0 : (unsigned long)1; });
+    api(k, "IsBadStringPtrW", 2, fn (): unsigned long { return in_mem(arg(0), 2) ? (unsigned long)0 : (unsigned long)1; });
+    api(k, "RtlZeroMemory", 2, fn (): unsigned long {
+        mem_fill(arg(0), 0, arg(1));
+        return 0;
+    });
+    api(k, "RtlFillMemory", 3, fn (): unsigned long {
+        mem_fill(arg(0), (int)(arg32(2) & 0xff), arg(1));
+        return 0;
+    });
+    for (nm in ["RtlMoveMemory", "RtlCopyMemory"]) {
+        api(k, nm, 3, fn (): unsigned long {
+            mem_copy(arg(0), arg(1), arg(2));
+            return 0;
+        });
+    }
+    api(k, "RtlCompareMemory", 3, fn (): unsigned long {
+        let i: unsigned long = 0;
+        while (i < arg(2) && rd8(arg(0) + i) == rd8(arg(1) + i)) i += 1;
+        return i;
+    });
+
+    // ---- synchronization
+    for (nm in ["InitializeCriticalSection", "InitializeCriticalSectionAndSpinCount", "InitializeCriticalSectionEx"]) {
+        let n = nm == "InitializeCriticalSection" ? 1 : (nm == "InitializeCriticalSectionEx" ? 3 : 2);
+        api(k, nm, n, fn (): unsigned long {
+            cs_init(arg(0));
+            return 1;
+        });
+    }
+    api(k, "DeleteCriticalSection", 1, fn (): unsigned long { return 0; });
+    api(k, "SetCriticalSectionSpinCount", 2, fn (): unsigned long { return 0; });
+    api(k, "EnterCriticalSection", 1, fn (): unsigned long {
+        if (cs_try(arg(0))) return 0;
+        return api_block();
+    });
+    api(k, "TryEnterCriticalSection", 1, fn (): unsigned long { return cs_try(arg(0)) ? (unsigned long)1 : (unsigned long)0; });
+    api(k, "LeaveCriticalSection", 1, fn (): unsigned long {
+        cs_leave(arg(0));
+        return 0;
+    });
+    api(k, "InitializeSRWLock", 1, fn (): unsigned long {
+        wrptr(arg(0), 0);
+        return 0;
+    });
+    api(k, "AcquireSRWLockExclusive", 1, fn (): unsigned long { return srw_try(arg(0), true) ? (unsigned long)0 : api_block(); });
+    api(k, "AcquireSRWLockShared", 1, fn (): unsigned long { return srw_try(arg(0), false) ? (unsigned long)0 : api_block(); });
+    api(k, "TryAcquireSRWLockExclusive", 1, fn (): unsigned long { return srw_try(arg(0), true) ? (unsigned long)1 : (unsigned long)0; });
+    api(k, "TryAcquireSRWLockShared", 1, fn (): unsigned long { return srw_try(arg(0), false) ? (unsigned long)1 : (unsigned long)0; });
+    api(k, "ReleaseSRWLockExclusive", 1, fn (): unsigned long {
+        srw_release(arg(0), true);
+        return 0;
+    });
+    api(k, "ReleaseSRWLockShared", 1, fn (): unsigned long {
+        srw_release(arg(0), false);
+        return 0;
+    });
+    api(k, "InitializeConditionVariable", 1, fn (): unsigned long {
+        wrptr(arg(0), 0);
+        return 0;
+    });
+    api(k, "SleepConditionVariableCS", 3, fn (): unsigned long { return cond_sleep(arg(0), arg(1), arg32(2), 0); });
+    api(k, "SleepConditionVariableSRW", 4, fn (): unsigned long { return cond_sleep(arg(0), arg(1), arg32(2), (arg32(3) & 1) != 0 ? 2 : 1); });
+    for (nm in ["WakeConditionVariable", "WakeAllConditionVariable"]) {
+        api(k, nm, 1, fn (): unsigned long {
+            wrptr(arg(0), rdptr(arg(0)) + 2);
+            return 0;
+        });
+    }
+    api(k, "InitOnceInitialize", 1, fn (): unsigned long {
+        wrptr(arg(0), 0);
+        return 0;
+    });
+    api(k, "InitOnceExecuteOnce", 4, fn (): unsigned long {
+        let once = arg(0);
+        let st = rdptr(once);
+        if (st == 2) return 1;
+        if (st == 1) return api_block();
+        wrptr(once, 1);
+        let r = call_guest3(arg(1), once, arg(2), arg(3));
+        wrptr(once, (r & 0xffffffff) != 0 ? (unsigned long)2 : (unsigned long)0);
+        return (r & 0xffffffff) != 0 ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(k, "InitOnceBeginInitialize", 4, fn (): unsigned long {
+        let once = arg(0);
+        let st = rdptr(once);
+        if (st == 2) {
+            if (arg(2) != 0) wr32(arg(2), 0);
+            if (arg(3) != 0) wrptr(arg(3), 0);
+            return 1;
+        }
+        if ((arg32(1) & 2) != 0) {
+            if (arg(2) != 0) wr32(arg(2), 1);
+            return 1;
+        }
+        if (st == 1) return api_block();
+        wrptr(once, 1);
+        if (arg(2) != 0) wr32(arg(2), 1);
+        return 1;
+    });
+    api(k, "InitOnceComplete", 3, fn (): unsigned long {
+        wrptr(arg(0), (arg32(1) & 4) != 0 ? (unsigned long)0 : (unsigned long)2);
+        return 1;
+    });
+    api(k, "WaitOnAddress", 4, fn (): unsigned long {
+        let a = arg(0);
+        let n = arg(2);
+        let cmpv = rdn(arg(1), (int)n);
+        if (rdn(a, (int)n) != cmpv) return 1;
+        if (api_wait_expired(arg32(3))) {
+            set_last_error(1460);
+            return 0;
+        }
+        return api_block();
+    });
+    api(k, "WakeByAddressSingle", 1, fn (): unsigned long { return 0; });
+    api(k, "WakeByAddressAll", 1, fn (): unsigned long { return 0; });
+    for (nm in ["CreateEventA", "CreateEventW"]) {
+        api_p(k, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let name = arg_tstr(3, API_P == 1);
+            let h = named_object(name, KO_EVENT);
+            if (h != 0) return h;
+            h = new_named(KO_EVENT, name);
+            KOBJ[h].manual = arg32(1) != 0;
+            KOBJ[h].signaled = arg32(2) != 0;
+            return h;
+        });
+    }
+    for (nm in ["CreateEventExA", "CreateEventExW"]) {
+        api_p(k, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let name = arg_tstr(1, API_P == 1);
+            let h = named_object(name, KO_EVENT);
+            if (h != 0) return h;
+            h = new_named(KO_EVENT, name);
+            KOBJ[h].manual = (arg32(2) & 1) != 0;
+            KOBJ[h].signaled = (arg32(2) & 2) != 0;
+            return h;
+        });
+    }
+    for (nm in ["OpenEventA", "OpenEventW", "OpenMutexA", "OpenMutexW", "OpenSemaphoreA", "OpenSemaphoreW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let name = arg_tstr(2, API_P == 1);
+            if (NAMED_OBJ.has(name)) {
+                let h = NAMED_OBJ[name];
+                KOBJ[h].refs += 1;
+                return h;
+            }
+            set_last_error(2);
+            return 0;
+        });
+    }
+    api(k, "SetEvent", 1, fn (): unsigned long {
+        if (!KOBJ.has(arg(0))) return 0;
+        KOBJ[arg(0)].signaled = true;
+        return 1;
+    });
+    api(k, "ResetEvent", 1, fn (): unsigned long {
+        if (!KOBJ.has(arg(0))) return 0;
+        KOBJ[arg(0)].signaled = false;
+        return 1;
+    });
+    api(k, "PulseEvent", 1, fn (): unsigned long {
+        if (!KOBJ.has(arg(0))) return 0;
+        KOBJ[arg(0)].signaled = false;
+        return 1;
+    });
+    for (nm in ["CreateMutexA", "CreateMutexW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let name = arg_tstr(2, API_P == 1);
+            let h = named_object(name, KO_MUTEX);
+            if (h != 0) return h;
+            h = new_named(KO_MUTEX, name);
+            if (arg32(1) != 0) {
+                KOBJ[h].owner = CUR_THREAD;
+                KOBJ[h].recursion = 1;
+            }
+            return h;
+        });
+    }
+    for (nm in ["CreateMutexExA", "CreateMutexExW"]) {
+        api_p(k, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let name = arg_tstr(1, API_P == 1);
+            let h = named_object(name, KO_MUTEX);
+            if (h != 0) return h;
+            h = new_named(KO_MUTEX, name);
+            if ((arg32(2) & 1) != 0) {
+                KOBJ[h].owner = CUR_THREAD;
+                KOBJ[h].recursion = 1;
+            }
+            return h;
+        });
+    }
+    api(k, "ReleaseMutex", 1, fn (): unsigned long {
+        let h = arg(0);
+        if (!KOBJ.has(h) || KOBJ[h].owner != CUR_THREAD) {
+            set_last_error(288);
+            return 0;
+        }
+        KOBJ[h].recursion -= 1;
+        if (KOBJ[h].recursion <= 0) {
+            KOBJ[h].owner = -1;
+            KOBJ[h].recursion = 0;
+        }
+        return 1;
+    });
+    for (nm in ["CreateSemaphoreA", "CreateSemaphoreW", "CreateSemaphoreExA", "CreateSemaphoreExW"]) {
+        let n = nm.index_of("Ex") >= 0 ? 6 : 4;
+        api_p(k, nm, n, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let name = arg_tstr(3, API_P == 1);
+            let h = named_object(name, KO_SEM);
+            if (h != 0) return h;
+            h = new_named(KO_SEM, name);
+            KOBJ[h].count = (long)sx32(arg(1));
+            KOBJ[h].max = (long)sx32(arg(2));
+            return h;
+        });
+    }
+    api(k, "ReleaseSemaphore", 3, fn (): unsigned long {
+        let h = arg(0);
+        if (!KOBJ.has(h)) return 0;
+        let prev = KOBJ[h].count;
+        let add = (long)sx32(arg(1));
+        if (prev + add > KOBJ[h].max) {
+            set_last_error(298);
+            return 0;
+        }
+        KOBJ[h].count = prev + add;
+        if (arg(2) != 0) wr32(arg(2), (unsigned long)prev);
+        return 1;
+    });
+    for (nm in ["CreateWaitableTimerA", "CreateWaitableTimerW", "CreateWaitableTimerExA", "CreateWaitableTimerExW"]) {
+        let n = nm.index_of("Ex") >= 0 ? 4 : 3;
+        api(k, nm, n, fn (): unsigned long {
+            let h = new_handle(KO_EVENT);
+            KOBJ[h].manual = API_FN.index_of("Ex") < 0 && arg32(1) != 0;
+            return h;
+        });
+    }
+    api(k, "SetWaitableTimer", 6, fn (): unsigned long {
+        let h = arg(0);
+        let due = (long)rd64(arg(1));
+        let ms = 0.0;
+        if (due < 0) ms = (float)(0 - due) / 10000.0;
+        else ms = ((float)due - (float)filetime_now()) / 10000.0;
+        if (ms < 0.0) ms = 0.0;
+        TIMER_DUE[h] = now_ms() + ms;
+        TIMER_PERIOD[h] = (float)arg32(2);
+        if (KOBJ.has(h)) KOBJ[h].signaled = false;
+        return 1;
+    });
+    api(k, "SetWaitableTimerEx", 7, fn (): unsigned long {
+        let h = arg(0);
+        let due = (long)rd64(arg(1));
+        let ms = due < 0 ? (float)(0 - due) / 10000.0 : 0.0;
+        TIMER_DUE[h] = now_ms() + ms;
+        TIMER_PERIOD[h] = (float)arg32(2);
+        return 1;
+    });
+    api(k, "CancelWaitableTimer", 1, fn (): unsigned long {
+        TIMER_DUE.remove(arg(0));
+        return 1;
+    });
+    api(k, "WaitForSingleObject", 2, fn (): unsigned long { return wait_single(arg(0), arg32(1)); });
+    api(k, "WaitForSingleObjectEx", 3, fn (): unsigned long { return wait_single(arg(0), arg32(1)); });
+    api(k, "WaitForMultipleObjects", 4, fn (): unsigned long { return wait_multiple(arg32(0), arg(1), arg32(2) != 0, arg32(3)); });
+    api(k, "WaitForMultipleObjectsEx", 5, fn (): unsigned long { return wait_multiple(arg32(0), arg(1), arg32(2) != 0, arg32(3)); });
+    api(k, "SignalObjectAndWait", 4, fn (): unsigned long {
+        if (api_first_try() && KOBJ.has(arg(0))) {
+            let o = KOBJ[arg(0)];
+            if (o.kind == KO_EVENT) KOBJ[arg(0)].signaled = true;
+            else if (o.kind == KO_SEM) KOBJ[arg(0)].count = o.count + 1;
+            else if (o.kind == KO_MUTEX) {
+                KOBJ[arg(0)].owner = -1;
+                KOBJ[arg(0)].recursion = 0;
+            }
+        }
+        return wait_single(arg(1), arg32(2));
+    });
+    api(k, "Sleep", 1, fn (): unsigned long { return sleep_ms(arg32(0)); });
+    api(k, "SleepEx", 2, fn (): unsigned long { return sleep_ms(arg32(0)); });
+    api(k, "SwitchToThread", 0, fn (): unsigned long {
+        SWITCH_REQ = true;
+        return 1;
+    });
+    api(k, "NtDelayExecution", 2, fn (): unsigned long {
+        let iv = (long)rd64(arg(1));
+        let ms = iv < 0 ? (unsigned long)((0 - iv) / 10000) : (unsigned long)0;
+        if (ms == 0) {
+            SWITCH_REQ = true;
+            return 0;
+        }
+        if (api_wait_expired(ms)) return 0;
+        return api_block();
+    });
+    api(k, "NtYieldExecution", 0, fn (): unsigned long {
+        SWITCH_REQ = true;
+        return 0;
+    });
+    api(k, "CloseHandle", 1, fn (): unsigned long { return kclose(arg(0)) ? (unsigned long)1 : (unsigned long)0; });
+    api(k, "NtClose", 1, fn (): unsigned long {
+        kclose(arg(0));
+        return 0;
+    });
+    api(k, "DuplicateHandle", 7, fn (): unsigned long {
+        let h = arg(1);
+        if (h == 0xfffffffe || h == 0xfffffffffffffffe) {
+            h = THREADS[CUR_THREAD].handle;
+        }
+        if (KOBJ.has(h)) KOBJ[h].refs += 1;
+        if (arg(3) != 0) wrptr(arg(3), h);
+        return 1;
+    });
+    api(k, "SetHandleInformation", 3, fn (): unsigned long { return 1; });
+    api(k, "GetHandleInformation", 2, fn (): unsigned long {
+        wr32(arg(1), 0);
+        return 1;
+    });
+
+    // ---- interlocked (32-bit exports)
+    api(k, "InterlockedIncrement", 1, fn (): unsigned long {
+        let v = ((unsigned long)rd32(arg(0)) + 1) & 0xffffffff;
+        wr32(arg(0), v);
+        return v;
+    });
+    api(k, "InterlockedDecrement", 1, fn (): unsigned long {
+        let v = ((unsigned long)rd32(arg(0)) - 1) & 0xffffffff;
+        wr32(arg(0), v);
+        return v;
+    });
+    api(k, "InterlockedExchange", 2, fn (): unsigned long {
+        let old = (unsigned long)rd32(arg(0));
+        wr32(arg(0), arg32(1));
+        return old;
+    });
+    api(k, "InterlockedExchangeAdd", 2, fn (): unsigned long {
+        let old = (unsigned long)rd32(arg(0));
+        wr32(arg(0), (old + arg32(1)) & 0xffffffff);
+        return old;
+    });
+    api(k, "InterlockedCompareExchange", 3, fn (): unsigned long {
+        let old = (unsigned long)rd32(arg(0));
+        if (old == arg32(2)) wr32(arg(0), arg32(1));
+        return old;
+    });
+    api(k, "InterlockedCompareExchange64", 5, fn (): unsigned long {
+        let old = rd64(arg(0));
+        if (old == arg64(3)) wr64(arg(0), arg64(1));
+        return ret64(old);
+    });
+    api(k, "InitializeSListHead", 1, fn (): unsigned long {
+        mem_fill(arg(0), 0, PE64 ? (unsigned long)16 : (unsigned long)8);
+        return 0;
+    });
+    api(k, "InterlockedPushEntrySList", 2, fn (): unsigned long {
+        let head = arg(0);
+        let off: unsigned long = PE64 ? 8 : 0;
+        let old = rdptr(head + off);
+        wrptr(arg(1), old);
+        wrptr(head + off, arg(1));
+        let d = PE64 ? head : head + 4;
+        wr16(d, rd16(d) + 1);
+        return old;
+    });
+    api(k, "InterlockedPopEntrySList", 1, fn (): unsigned long {
+        let head = arg(0);
+        let off: unsigned long = PE64 ? 8 : 0;
+        let first = rdptr(head + off);
+        if (first == 0) return 0;
+        wrptr(head + off, rdptr(first));
+        let d = PE64 ? head : head + 4;
+        let n = rd16(d);
+        wr16(d, n > 0 ? n - 1 : 0);
+        return first;
+    });
+    api(k, "InterlockedFlushSList", 1, fn (): unsigned long {
+        let head = arg(0);
+        let off: unsigned long = PE64 ? 8 : 0;
+        let first = rdptr(head + off);
+        wrptr(head + off, 0);
+        wr16(PE64 ? head : head + 4, 0);
+        return first;
+    });
+    api(k, "QueryDepthSList", 1, fn (): unsigned long { return rd16(PE64 ? arg(0) : arg(0) + 4); });
+
+    // ---- threads
+    api(k, "CreateThread", 6, fn (): unsigned long {
+        let t = spawn_thread(arg(2), arg(3), arg(1), (arg32(4) & 4) != 0);
+        if (t < 0) {
+            set_last_error(8);
+            return 0;
+        }
+        if (arg(5) != 0) wr32(arg(5), THREADS[t].tid);
+        return THREADS[t].handle;
+    });
+    api(k, "CreateRemoteThread", 7, fn (): unsigned long { return 0; });
+    api(k, "ExitThread", 1, fn (): unsigned long {
+        thread_finish(CUR_THREAD, arg32(0));
+        SWITCH_REQ = true;
+        API_ACTION = ACT_STOP;
+        return 0;
+    });
+    api(k, "TerminateThread", 2, fn (): unsigned long {
+        let t = thread_index_by_handle(arg(0));
+        if (t < 0) return 0;
+        thread_finish(t, arg32(1));
+        if (t == CUR_THREAD) {
+            SWITCH_REQ = true;
+            API_ACTION = ACT_STOP;
+        }
+        return 1;
+    });
+    api(k, "GetExitCodeThread", 2, fn (): unsigned long {
+        let t = thread_index_by_handle(arg(0));
+        if (t < 0) return 0;
+        wr32(arg(1), THREADS[t].state == TH_DONE ? THREADS[t].exit_code : (unsigned long)259);
+        return 1;
+    });
+    api(k, "ResumeThread", 1, fn (): unsigned long {
+        let t = thread_index_by_handle(arg(0));
+        if (t < 0) return 0xffffffff;
+        let prev = THREADS[t].suspended;
+        if (prev > 0) THREADS[t].suspended = prev - 1;
+        return (unsigned long)prev;
+    });
+    api(k, "SuspendThread", 1, fn (): unsigned long {
+        let t = thread_index_by_handle(arg(0));
+        if (t < 0) return 0xffffffff;
+        let prev = THREADS[t].suspended;
+        THREADS[t].suspended = prev + 1;
+        if (t == CUR_THREAD) SWITCH_REQ = true;
+        return (unsigned long)prev;
+    });
+    api(k, "SetThreadPriority", 2, fn (): unsigned long { return 1; });
+    api(k, "GetThreadPriority", 1, fn (): unsigned long { return 0; });
+    api(k, "SetThreadPriorityBoost", 2, fn (): unsigned long { return 1; });
+    api(k, "SetThreadAffinityMask", 2, fn (): unsigned long { return 3; });
+    api(k, "SetThreadIdealProcessor", 2, fn (): unsigned long { return 0; });
+    api(k, "SetThreadIdealProcessorEx", 3, fn (): unsigned long { return 1; });
+    api(k, "SetThreadDescription", 2, fn (): unsigned long { return 0; });
+    api(k, "GetThreadDescription", 2, fn (): unsigned long {
+        let p = heap_alloc(2, true);
+        wrptr(arg(1), p);
+        return 0;
+    });
+    api(k, "SetThreadStackGuarantee", 1, fn (): unsigned long { return 1; });
+    api(k, "GetThreadContext", 2, fn (): unsigned long { return 0; });
+    api(k, "SetThreadContext", 2, fn (): unsigned long { return 0; });
+    api(k, "QueueUserAPC", 3, fn (): unsigned long { return 0; });
+    api(k, "GetThreadGroupAffinity", 2, fn (): unsigned long { return 0; });
+    api(k, "TlsAlloc", 0, fn (): unsigned long {
+        let i = -1;
+        for (j, 128) {
+            if (!TLS_USED.has(j)) {
+                i = j;
+                break;
+            }
+        }
+        if (i < 0) return 0xffffffff;
+        TLS_USED[i] = true;
+        for (t in THREADS) {
+            wrptr(t.teb + (i < 64 ? (PE64 ? (unsigned long)0x1480 : (unsigned long)0xe10) + (unsigned long)i * ptr_size() : (unsigned long)0x1800 + (unsigned long)(i - 64) * ptr_size()), 0);
+        }
+        return (unsigned long)i;
+    });
+    api(k, "TlsFree", 1, fn (): unsigned long {
+        TLS_USED.remove((int)arg32(0));
+        return 1;
+    });
+    api(k, "TlsGetValue", 1, fn (): unsigned long {
+        let i = (int)arg32(0);
+        if (i >= 128) {
+            set_last_error(87);
+            return 0;
+        }
+        set_last_error(0);
+        return rdptr(tls_slot_addr(i));
+    });
+    api(k, "TlsSetValue", 2, fn (): unsigned long {
+        let i = (int)arg32(0);
+        if (i >= 128) {
+            set_last_error(87);
+            return 0;
+        }
+        wrptr(tls_slot_addr(i), arg(1));
+        return 1;
+    });
+    api(k, "FlsAlloc", 1, fn (): unsigned long {
+        let i = -1;
+        for (j, 128) {
+            if (!FLS_USED.has(j)) {
+                i = j;
+                break;
+            }
+        }
+        if (i < 0) return 0xffffffff;
+        FLS_USED[i] = true;
+        return (unsigned long)i;
+    });
+    api(k, "FlsFree", 1, fn (): unsigned long {
+        FLS_USED.remove((int)arg32(0));
+        return 1;
+    });
+    api(k, "FlsGetValue", 1, fn (): unsigned long {
+        let i = (int)arg32(0);
+        if (i >= 128) return 0;
+        set_last_error(0);
+        return rdptr(fls_slot_addr(i));
+    });
+    api(k, "FlsSetValue", 2, fn (): unsigned long {
+        let i = (int)arg32(0);
+        if (i >= 128) return 0;
+        wrptr(fls_slot_addr(i), arg(1));
+        return 1;
+    });
+
+    // ---- time
+    api(k, "GetTickCount", 0, fn (): unsigned long { return (unsigned long)(long)(game_ms() + 1000000.0) & 0xffffffff; });
+    api(k, "GetTickCount64", 0, fn (): unsigned long { return ret64((unsigned long)(long)(game_ms() + 1000000.0)); });
+    api(k, "QueryPerformanceCounter", 1, fn (): unsigned long {
+        wr64(arg(0), (unsigned long)(long)(game_ms() * 10000.0) + 10000000000);
+        return 1;
+    });
+    api(k, "QueryPerformanceFrequency", 1, fn (): unsigned long {
+        wr64(arg(0), 10000000);
+        return 1;
+    });
+    api(k, "GetSystemTimeAsFileTime", 1, fn (): unsigned long {
+        wr64(arg(0), filetime_now());
+        return 0;
+    });
+    api(k, "GetSystemTimePreciseAsFileTime", 1, fn (): unsigned long {
+        wr64(arg(0), filetime_now());
+        return 0;
+    });
+    api(k, "GetSystemTime", 1, fn (): unsigned long {
+        write_systemtime(arg(0), filetime_now());
+        return 0;
+    });
+    api(k, "GetLocalTime", 1, fn (): unsigned long {
+        write_systemtime(arg(0), filetime_now());
+        return 0;
+    });
+    api(k, "SystemTimeToFileTime", 2, fn (): unsigned long {
+        wr64(arg(1), read_systemtime(arg(0)));
+        return 1;
+    });
+    api(k, "FileTimeToSystemTime", 2, fn (): unsigned long {
+        write_systemtime(arg(1), rd64(arg(0)));
+        return 1;
+    });
+    api(k, "FileTimeToLocalFileTime", 2, fn (): unsigned long {
+        wr64(arg(1), rd64(arg(0)));
+        return 1;
+    });
+    api(k, "LocalFileTimeToFileTime", 2, fn (): unsigned long {
+        wr64(arg(1), rd64(arg(0)));
+        return 1;
+    });
+    api(k, "SystemTimeToTzSpecificLocalTime", 3, fn (): unsigned long {
+        mem_copy(arg(2), arg(1), 16);
+        return 1;
+    });
+    api(k, "TzSpecificLocalTimeToSystemTime", 3, fn (): unsigned long {
+        mem_copy(arg(2), arg(1), 16);
+        return 1;
+    });
+    api(k, "CompareFileTime", 2, fn (): unsigned long {
+        let a = rd64(arg(0));
+        let b = rd64(arg(1));
+        if (a < b) return 0xffffffff;
+        return a > b ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(k, "FileTimeToDosDateTime", 3, fn (): unsigned long {
+        wr16(arg(1), 0x5821);
+        wr16(arg(2), 0);
+        return 1;
+    });
+    api(k, "GetTimeZoneInformation", 1, fn (): unsigned long {
+        mem_fill(arg(0), 0, 172);
+        write_wstr(arg(0) + 4, "Coordinated Universal Time");
+        return 0;
+    });
+    api(k, "GetDynamicTimeZoneInformation", 1, fn (): unsigned long {
+        mem_fill(arg(0), 0, 432);
+        return 0;
+    });
+    api(k, "GetSystemTimeAdjustment", 3, fn (): unsigned long {
+        wr32(arg(0), 156250);
+        wr32(arg(1), 156250);
+        wr32(arg(2), 1);
+        return 1;
+    });
+    api(k, "GetSystemTimes", 3, fn (): unsigned long {
+        for (i, 3) {
+            if (arg(i) != 0) wr64(arg(i), 0);
+        }
+        return 1;
+    });
+
+    // ---- system information
+    api(k, "GetSystemInfo", 1, fn (): unsigned long {
+        sysinfo(arg(0));
+        return 0;
+    });
+    api(k, "GetNativeSystemInfo", 1, fn (): unsigned long {
+        sysinfo(arg(0));
+        return 0;
+    });
+    api(k, "GetVersion", 0, fn (): unsigned long { return 0x4a61000a; });
+    for (nm in ["GetVersionExA", "GetVersionExW", "RtlGetVersion"]) {
+        api_p(k, nm, 1, nm.ends_with("A") ? 0 : 1, fn (): unsigned long {
+            let p = arg(0);
+            wr32(p + 4, 10);
+            wr32(p + 8, 0);
+            wr32(p + 12, 19041);
+            wr32(p + 16, 2);
+            if (API_P == 1) wr16(p + 20, 0); else wr8(p + 20, 0);
+            return API_FN == "RtlGetVersion" ? (unsigned long)0 : (unsigned long)1;
+        });
+    }
+    api(k, "VerifyVersionInfoA", 4, fn (): unsigned long { return 1; });
+    api(k, "VerifyVersionInfoW", 4, fn (): unsigned long { return 1; });
+    api(k, "VerSetConditionMask", 4, fn (): unsigned long { return ret64(0); });
+    api(k, "IsProcessorFeaturePresent", 1, fn (): unsigned long {
+        let f = arg32(0);
+        if (f == 2 || f == 3 || f == 6 || f == 7 || f == 8 || f == 10 || f == 12 || f == 13 || f == 17 || f == 23 || f == 36 || f == 37 || f == 38) return 1;
+        return 0;
+    });
+    api(k, "GetLogicalProcessorInformation", 2, fn (): unsigned long {
+        set_last_error(1);
+        return 0;
+    });
+    api(k, "GetLogicalProcessorInformationEx", 3, fn (): unsigned long {
+        set_last_error(1);
+        return 0;
+    });
+    api(k, "GetActiveProcessorCount", 1, fn (): unsigned long { return 2; });
+    api(k, "GetMaximumProcessorCount", 1, fn (): unsigned long { return 2; });
+    api(k, "GetNumaHighestNodeNumber", 1, fn (): unsigned long {
+        wr32(arg(0), 0);
+        return 1;
+    });
+    api(k, "IsUserAnAdmin", 0, fn (): unsigned long { return 0; });
+    for (nm in ["GetComputerNameA", "GetComputerNameW", "GetUserNameA", "GetUserNameW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let s = API_FN.index_of("Computer") >= 0 ? "NEXA" : "Nexa";
+            let cap = (unsigned long)rd32(arg(1));
+            if (cap < (unsigned long)len(s) + 1) {
+                wr32(arg(1), (unsigned long)len(s) + 1);
+                set_last_error(111);
+                return 0;
+            }
+            if (API_P == 1) write_wstr(arg(0), s); else write_cstr(arg(0), s);
+            wr32(arg(1), API_FN.index_of("User") >= 0 ? (unsigned long)len(s) + 1 : (unsigned long)len(s));
+            return 1;
+        });
+    }
+    for (nm in ["GetWindowsDirectoryA", "GetWindowsDirectoryW", "GetSystemWindowsDirectoryA", "GetSystemWindowsDirectoryW", "GetSystemDirectoryA", "GetSystemDirectoryW", "GetSystemWow64DirectoryA", "GetSystemWow64DirectoryW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let s = WIN_DIR;
+            if (API_FN.starts_with("GetSystemDirectory")) s = WIN_DIR + "\\System32";
+            if (API_FN.index_of("Wow64") >= 0) s = WIN_DIR + "\\SysWOW64";
+            return ret_tstr(arg(0), arg32(1), s, API_P == 1);
+        });
+    }
+
+    // ---- environment / directories
+    for (nm in ["GetEnvironmentVariableA", "GetEnvironmentVariableW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let name = arg_tstr(0, API_P == 1);
+            if (!env_has(name)) {
+                set_last_error(203);
+                return 0;
+            }
+            return ret_tstr(arg(1), arg32(2), env_get(name), API_P == 1);
+        });
+    }
+    for (nm in ["SetEnvironmentVariableA", "SetEnvironmentVariableW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let name = arg_tstr(0, API_P == 1);
+            if (arg(1) == 0) env_unset(name);
+            else env_set(name, arg_tstr(1, API_P == 1));
+            return 1;
+        });
+    }
+    for (nm in ["GetEnvironmentStrings", "GetEnvironmentStringsA", "GetEnvironmentStringsW"]) {
+        api_p(k, nm, 0, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let total: unsigned long = 2;
+            let items = env_list();
+            for (e in items) total += (unsigned long)(len(e) + 1);
+            let p = heap_alloc(total * 2 + 4, true);
+            let q = p;
+            for (e in items) {
+                if (wide) {
+                    let n = write_wstr(q, e);
+                    q += (unsigned long)(n + 1) * 2;
+                } else {
+                    let n = write_ansi(q, e);
+                    q += n + 1;
+                }
+            }
+            return p;
+        });
+    }
+    for (nm in ["FreeEnvironmentStringsA", "FreeEnvironmentStringsW"]) {
+        api(k, nm, 1, fn (): unsigned long {
+            heap_free(arg(0));
+            return 1;
+        });
+    }
+    for (nm in ["ExpandEnvironmentStringsA", "ExpandEnvironmentStringsW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let s = expand_env(arg_tstr(0, API_P == 1));
+            let need = (unsigned long)(API_P == 1 ? len(utf16_units(s)) : len(s)) + 1;
+            if (arg(1) != 0 && arg32(2) >= need) {
+                if (API_P == 1) write_wstr(arg(1), s); else write_ansi(arg(1), s);
+            }
+            return need;
+        });
+    }
+    for (nm in ["GetCurrentDirectoryA", "GetCurrentDirectoryW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return ret_tstr(arg(1), arg32(0), CWD, API_P == 1); });
+    }
+    for (nm in ["SetCurrentDirectoryA", "SetCurrentDirectoryW"]) {
+        api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = full_path(arg_tstr(0, API_P == 1));
+            if (p.ends_with("\\") && len(p) > 3) p = p.substring(0, len(p) - 1);
+            CWD = p;
+            return 1;
+        });
+    }
+    for (nm in ["GetFullPathNameA", "GetFullPathNameW"]) {
+        api_p(k, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = full_path(arg_tstr(0, API_P == 1));
+            let r = ret_tstr(arg(2), arg32(1), p, API_P == 1);
+            if (arg(3) != 0 && r < arg32(1)) {
+                let slash = p.last_index_of("\\");
+                let off = (unsigned long)(slash + 1);
+                if (API_P == 1) off = (unsigned long)len(utf16_units(p.substring(0, slash + 1))) * 2;
+                wrptr(arg(3), arg(2) + off);
+            }
+            return r;
+        });
+    }
+    for (nm in ["GetLongPathNameA", "GetLongPathNameW", "GetShortPathNameA", "GetShortPathNameW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return ret_tstr(arg(1), arg32(2), arg_tstr(0, API_P == 1), API_P == 1); });
+    }
+    for (nm in ["GetTempPathA", "GetTempPathW", "GetTempPath2A", "GetTempPath2W"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            fs_create_dir("C:\\Users\\Nexa\\AppData\\Local\\Temp");
+            return ret_tstr(arg(1), arg32(0), "C:\\Users\\Nexa\\AppData\\Local\\Temp\\", API_P == 1);
+        });
+    }
+    for (nm in ["GetTempFileNameA", "GetTempFileNameW"]) {
+        api_p(k, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let dir = arg_tstr(0, API_P == 1);
+            let pre = arg_tstr(1, API_P == 1);
+            if (len(pre) > 3) pre = pre.substring(0, 3);
+            let u = arg32(2);
+            if (u == 0) u = (rng_next() & 0xffff) | 1;
+            let name = dir;
+            if (!name.ends_with("\\")) name += "\\";
+            name += pre + upper(hex(u)) + ".tmp";
+            if (arg32(2) == 0) {
+                let h = fs_open(full_path(name), 0xc0000000, 2);
+                if (h != 0) fs_close(h);
+            }
+            if (API_P == 1) write_wstr(arg(3), name); else write_ansi(arg(3), name);
+            return u;
+        });
+    }
+
+    // ---- files
+    for (nm in ["CreateFileA", "CreateFileW"]) {
+        api_p(k, nm, 7, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return create_file(arg_tstr(0, API_P == 1), arg32(1), arg32(4), arg32(5)); });
+    }
+    api(k, "CreateFile2", 5, fn (): unsigned long { return create_file(arg_wstr(0), arg32(1), arg32(3), 0); });
+    api(k, "ReadFile", 5, fn (): unsigned long {
+        let h = arg(0);
+        let buf = arg(1);
+        let n = arg32(2);
+        let out = arg(3);
+        if (is_console_handle(h)) {
+            if (KOBJ[h].target != 0) {
+                if (out != 0) wr32(out, 0);
+                return 1;
+            }
+            let r = console_read(buf, n, false);
+            if (r < 0) return api_block();
+            if (out != 0) wr32(out, (unsigned long)r);
+            return 1;
+        }
+        let fh = file_handle_fs(h);
+        if (fh < 0) {
+            if (out != 0) wr32(out, 0);
+            if (KOBJ.has(h)) return 1;
+            set_last_error(6);
+            return 0;
+        }
+        let d = fs_read(fh, (long)n);
+        mem_write_str(buf, d);
+        READ_N = READ_N + (unsigned long)len(d);
+        if (out != 0) wr32(out, (unsigned long)len(d));
+        return 1;
+    });
+    api(k, "WriteFile", 5, fn (): unsigned long {
+        let h = arg(0);
+        let n = arg32(2);
+        let out = arg(3);
+        let data = mem_read_str(arg(1), n);
+        if (is_console_handle(h)) {
+            con_write(data);
+            if (out != 0) wr32(out, n);
+            return 1;
+        }
+        let fh = file_handle_fs(h);
+        if (fh < 0) {
+            if (out != 0) wr32(out, n);
+            if (KOBJ.has(h)) return 1;
+            set_last_error(6);
+            return 0;
+        }
+        let w = fs_write(fh, data);
+        if (w < 0) {
+            set_last_error(5);
+            return 0;
+        }
+        if (out != 0) wr32(out, (unsigned long)w);
+        return 1;
+    });
+    api(k, "ReadFileEx", 5, fn (): unsigned long { return 0; });
+    api(k, "WriteFileEx", 5, fn (): unsigned long { return 0; });
+    api(k, "GetOverlappedResult", 4, fn (): unsigned long { return 1; });
+    api(k, "CancelIo", 1, fn (): unsigned long { return 1; });
+    api(k, "CancelIoEx", 2, fn (): unsigned long { return 1; });
+    api(k, "SetFilePointer", 4, fn (): unsigned long {
+        let fh = file_handle_fs(arg(0));
+        if (fh < 0) return 0xffffffff;
+        let dist = (long)sx32(arg(1));
+        if (arg(2) != 0) dist = (long)((unsigned long)rd32(arg(2)) << 32 | arg32(1));
+        let r = fs_seek(fh, dist, (int)arg32(3));
+        if (r < 0) {
+            set_last_error(131);
+            return 0xffffffff;
+        }
+        if (arg(2) != 0) wr32(arg(2), (unsigned long)r >> 32);
+        set_last_error(0);
+        return (unsigned long)r & 0xffffffff;
+    });
+    api(k, "SetFilePointerEx", PE64 ? 4 : 5, fn (): unsigned long {
+        // 32-bit: h, distLo, distHi, pNew, method
+        let fh = file_handle_fs(arg(0));
+        let dist: long = 0;
+        let pnew: unsigned long = 0;
+        let method = 0;
+        if (PE64) {
+            dist = (long)arg(1);
+            pnew = arg(2);
+            method = (int)arg32(3);
+        } else {
+            dist = (long)arg64(1);
+            pnew = arg(3);
+            method = (int)arg32(4);
+        }
+        if (fh < 0) return 0;
+        let r = fs_seek(fh, dist, method);
+        if (r < 0) {
+            set_last_error(131);
+            return 0;
+        }
+        if (pnew != 0) wr64(pnew, (unsigned long)r);
+        return 1;
+    });
+    api(k, "GetFileSize", 2, fn (): unsigned long {
+        let fh = file_handle_fs(arg(0));
+        if (fh < 0) return 0xffffffff;
+        let s = (unsigned long)fs_handle_size(fh);
+        if (arg(1) != 0) wr32(arg(1), s >> 32);
+        return s & 0xffffffff;
+    });
+    api(k, "GetFileSizeEx", 2, fn (): unsigned long {
+        let fh = file_handle_fs(arg(0));
+        if (fh < 0) return 0;
+        wr64(arg(1), (unsigned long)fs_handle_size(fh));
+        return 1;
+    });
+    api(k, "GetFileType", 1, fn (): unsigned long {
+        let h = arg(0);
+        if (is_console_handle(h)) return 2;
+        if (file_handle_fs(h) >= 0) return 1;
+        return KOBJ.has(h) ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(k, "FlushFileBuffers", 1, fn (): unsigned long { return 1; });
+    api(k, "SetEndOfFile", 1, fn (): unsigned long {
+        let fh = file_handle_fs(arg(0));
+        if (fh < 0) return 0;
+        fs_truncate_here(fh);
+        return 1;
+    });
+    api(k, "LockFile", 5, fn (): unsigned long { return 1; });
+    api(k, "UnlockFile", 5, fn (): unsigned long { return 1; });
+    api(k, "LockFileEx", 6, fn (): unsigned long { return 1; });
+    api(k, "UnlockFileEx", 5, fn (): unsigned long { return 1; });
+    api(k, "GetFileTime", 4, fn (): unsigned long {
+        let ft = filetime_now();
+        for (i, 3) {
+            if (arg(i + 1) != 0) wr64(arg(i + 1), ft);
+        }
+        return 1;
+    });
+    api(k, "SetFileTime", 4, fn (): unsigned long { return 1; });
+    api(k, "GetFileInformationByHandle", 2, fn (): unsigned long {
+        let fh = file_handle_fs(arg(0));
+        let p = arg(1);
+        mem_fill(p, 0, 52);
+        if (fh < 0) return 0;
+        wr32(p, 0x20);
+        let ft = filetime_now();
+        for (i, 3) wr64(p + 4 + (unsigned long)(i * 8), ft);
+        let s = (unsigned long)fs_handle_size(fh);
+        wr32(p + 32, s >> 32);
+        wr32(p + 36, s & 0xffffffff);
+        wr32(p + 40, 1);
+        wr32(p + 48, (unsigned long)fh);
+        return 1;
+    });
+    api(k, "GetFileInformationByHandleEx", 4, fn (): unsigned long {
+        let fh = file_handle_fs(arg(0));
+        if (fh < 0) return 0;
+        let cls = arg32(1);
+        let p = arg(2);
+        mem_fill(p, 0, arg32(3));
+        if (cls == 1) {
+            let s = (unsigned long)fs_handle_size(fh);
+            wr64(p, s);
+            wr64(p + 8, s);
+            wr32(p + 16, 1);
+            return 1;
+        }
+        if (cls == 0) {
+            wr32(p + 32, 0x20);
+            return 1;
+        }
+        set_last_error(1);
+        return 0;
+    });
+    api(k, "SetFileInformationByHandle", 4, fn (): unsigned long { return 1; });
+    for (nm in ["GetFinalPathNameByHandleA", "GetFinalPathNameByHandleW"]) {
+        api_p(k, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let fh = file_handle_fs(arg(0));
+            if (fh < 0) return 0;
+            return ret_tstr(arg(1), arg32(2), "\\\\?\\" + full_path(fs_handle_path(fh)), API_P == 1);
+        });
+    }
+    for (nm in ["DeleteFileA", "DeleteFileW"]) {
+        api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = full_path(arg_tstr(0, API_P == 1));
+            if (!fs_has_file(p)) {
+                set_last_error(2);
+                return 0;
+            }
+            fs_delete(p);
+            return 1;
+        });
+    }
+    for (nm in ["CreateDirectoryA", "CreateDirectoryW", "CreateDirectoryExA", "CreateDirectoryExW"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api_p(k, nm, ex ? 3 : 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let idx = API_FN.index_of("Ex") >= 0 ? 1 : 0;
+            let p = full_path(arg_tstr(idx, API_P == 1));
+            if (fs_exists(p)) {
+                set_last_error(183);
+                return 0;
+            }
+            fs_create_dir(p);
+            return 1;
+        });
+    }
+    for (nm in ["RemoveDirectoryA", "RemoveDirectoryW"]) {
+        api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = full_path(arg_tstr(0, API_P == 1));
+            if (!fs_is_dir(p)) {
+                set_last_error(2);
+                return 0;
+            }
+            fs_delete(p);
+            return 1;
+        });
+    }
+    for (nm in ["MoveFileA", "MoveFileW", "MoveFileExA", "MoveFileExW"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api_p(k, nm, ex ? 3 : 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let from = full_path(arg_tstr(0, API_P == 1));
+            let to = full_path(arg_tstr(1, API_P == 1));
+            let replace = API_FN.index_of("Ex") >= 0 && (arg32(2) & 1) != 0;
+            if (!fs_exists(from)) {
+                set_last_error(2);
+                return 0;
+            }
+            if (fs_exists(to)) {
+                if (!replace) {
+                    set_last_error(183);
+                    return 0;
+                }
+                fs_delete(to);
+            }
+            return fs_rename(from, to) ? (unsigned long)1 : (unsigned long)0;
+        });
+    }
+    for (nm in ["CopyFileA", "CopyFileW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let from = full_path(arg_tstr(0, API_P == 1));
+            let to = full_path(arg_tstr(1, API_P == 1));
+            if (!fs_has_file(from)) {
+                set_last_error(2);
+                return 0;
+            }
+            if (arg32(2) != 0 && fs_exists(to)) {
+                set_last_error(80);
+                return 0;
+            }
+            fs_seed(to, fs_get(from));
+            return 1;
+        });
+    }
+    for (nm in ["ReplaceFileA", "ReplaceFileW"]) {
+        api_p(k, nm, 6, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let to = full_path(arg_tstr(0, API_P == 1));
+            let from = full_path(arg_tstr(1, API_P == 1));
+            fs_delete(to);
+            return fs_rename(from, to) ? (unsigned long)1 : (unsigned long)0;
+        });
+    }
+    for (nm in ["GetFileAttributesA", "GetFileAttributesW"]) {
+        api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let a = fs_attributes(full_path(arg_tstr(0, API_P == 1)));
+            if (a == 0xffffffff) set_last_error(2);
+            return (unsigned long)a;
+        });
+    }
+    for (nm in ["GetFileAttributesExA", "GetFileAttributesExW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = full_path(arg_tstr(0, API_P == 1));
+            if (!fs_exists(p)) {
+                set_last_error(2);
+                return 0;
+            }
+            file_attr_data(arg(2), p);
+            return 1;
+        });
+    }
+    for (nm in ["SetFileAttributesA", "SetFileAttributesW"]) {
+        api(k, nm, 2, fn (): unsigned long { return 1; });
+    }
+    for (nm in ["FindFirstFileA", "FindFirstFileW", "FindFirstFileExA", "FindFirstFileExW"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api_p(k, nm, ex ? 6 : 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let wide = API_P == 1;
+            let ex2 = API_FN.index_of("Ex") >= 0;
+            let pat = full_path(arg_tstr(0, wide));
+            let fh = fs_find_first(pat);
+            if (fh == 0) {
+                set_last_error((unsigned long)fs_last_error);
+                return invalid_handle();
+            }
+            let i = fs_find_next(fh);
+            write_find_data(ex2 ? arg(2) : arg(1), fh, i, wide);
+            let h = new_handle(KO_FIND);
+            KOBJ[h].target = fh;
+            return h;
+        });
+    }
+    for (nm in ["FindNextFileA", "FindNextFileW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let h = arg(0);
+            if (!KOBJ.has(h) || KOBJ[h].kind != KO_FIND) {
+                set_last_error(6);
+                return 0;
+            }
+            let fh = KOBJ[h].target;
+            let i = fs_find_next(fh);
+            if (i < 0) {
+                set_last_error(18);
+                return 0;
+            }
+            write_find_data(arg(1), fh, i, API_P == 1);
+            return 1;
+        });
+    }
+    api(k, "FindClose", 1, fn (): unsigned long {
+        let h = arg(0);
+        if (KOBJ.has(h) && KOBJ[h].kind == KO_FIND) {
+            fs_find_close(KOBJ[h].target);
+            close_handle(h);
+            return 1;
+        }
+        return 0;
+    });
+    for (nm in ["GetDriveTypeA", "GetDriveTypeW"]) {
+        api(k, nm, 1, fn (): unsigned long { return 3; });
+    }
+    api(k, "GetLogicalDrives", 0, fn (): unsigned long { return 4; });
+    for (nm in ["GetLogicalDriveStringsA", "GetLogicalDriveStringsW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (arg32(0) < 5) return 5;
+            if (API_P == 1) {
+                write_wstr(arg(1), "C:\\");
+                wr16(arg(1) + 8, 0);
+            } else {
+                write_cstr(arg(1), "C:\\");
+                wr8(arg(1) + 4, 0);
+            }
+            return 4;
+        });
+    }
+    for (nm in ["GetDiskFreeSpaceExA", "GetDiskFreeSpaceExW"]) {
+        api(k, nm, 4, fn (): unsigned long {
+            for (i, 3) {
+                if (arg(i + 1) != 0) wr64(arg(i + 1), 0x1000000000);
+            }
+            return 1;
+        });
+    }
+    for (nm in ["GetDiskFreeSpaceA", "GetDiskFreeSpaceW"]) {
+        api(k, nm, 5, fn (): unsigned long {
+            wr32(arg(1), 8);
+            wr32(arg(2), 512);
+            wr32(arg(3), 0x1000000);
+            wr32(arg(4), 0x2000000);
+            return 1;
+        });
+    }
+    for (nm in ["GetVolumeInformationA", "GetVolumeInformationW"]) {
+        api_p(k, nm, 8, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (arg(1) != 0) {
+                if (API_P == 1) write_wstr(arg(1), "NEXA"); else write_cstr(arg(1), "NEXA");
+            }
+            if (arg(3) != 0) wr32(arg(3), 0x4e584e58);
+            if (arg(4) != 0) wr32(arg(4), 255);
+            if (arg(5) != 0) wr32(arg(5), 0x3);
+            if (arg(6) != 0) {
+                if (API_P == 1) write_wstr(arg(6), "NTFS"); else write_cstr(arg(6), "NTFS");
+            }
+            return 1;
+        });
+    }
+    for (nm in ["CreateFileMappingA", "CreateFileMappingW"]) {
+        api(k, nm, 6, fn (): unsigned long {
+            let h = new_handle(KO_MAPPING);
+            let fh = file_handle_fs(arg(0));
+            KOBJ[h].target = fh;
+            let size = (arg32(3) << 32) | arg32(4);
+            if (size == 0 && fh >= 0) size = (unsigned long)fs_handle_size(fh);
+            KOBJ[h].size = size;
+            return h;
+        });
+    }
+    api(k, "MapViewOfFile", 5, fn (): unsigned long {
+        let h = arg(0);
+        if (!KOBJ.has(h)) return 0;
+        let o = KOBJ[h];
+        let off = (arg32(2) << 32) | arg32(3);
+        let n = arg(4);
+        if (n == 0) n = o.size > off ? o.size - off : (unsigned long)0;
+        if (o.addr != 0 && off == 0) return o.addr;
+        let p = heap_alloc_aligned(align_up(n == 0 ? (unsigned long)1 : n, 0x1000), 0x10000);
+        if (o.target >= 0) {
+            let data = fs_get(fs_handle_path(o.target));
+            if ((unsigned long)len(data) > off) {
+                let take = (unsigned long)len(data) - off;
+                if (take > n) take = n;
+                mem_write_str(p, data.substring((int)off, (int)take));
+            }
+        }
+        if (off == 0) KOBJ[h].addr = p;
+        return p;
+    });
+    api(k, "MapViewOfFileEx", 6, fn (): unsigned long { return 0; });
+    api(k, "UnmapViewOfFile", 1, fn (): unsigned long { return 1; });
+    api(k, "FlushViewOfFile", 2, fn (): unsigned long { return 1; });
+    api(k, "CreatePipe", 4, fn (): unsigned long {
+        set_last_error(1);
+        return 0;
+    });
+    api(k, "PeekNamedPipe", 6, fn (): unsigned long { return 0; });
+    api(k, "DeviceIoControl", 8, fn (): unsigned long {
+        set_last_error(1);
+        return 0;
+    });
+    api(k, "AreFileApisANSI", 0, fn (): unsigned long { return 1; });
+    api(k, "SetFileApisToANSI", 0, fn (): unsigned long { return 0; });
+    api(k, "SetFileApisToOEM", 0, fn (): unsigned long { return 0; });
+
+    // ---- console
+    api(k, "GetConsoleMode", 2, fn (): unsigned long {
+        if (!is_console_handle(arg(0))) {
+            set_last_error(6);
+            return 0;
+        }
+        wr32(arg(1), KOBJ[arg(0)].target == 0 ? (unsigned long)0x1f7 : (unsigned long)0x7);
+        return 1;
+    });
+    api(k, "SetConsoleMode", 2, fn (): unsigned long { return 1; });
+    for (nm in ["WriteConsoleA", "WriteConsoleW"]) {
+        api_p(k, nm, 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let n = arg32(2);
+            if (API_P == 1) con_write(read_wstr_n(arg(1), (long)n));
+            else con_write(mem_read_str(arg(1), n));
+            if (arg(3) != 0) wr32(arg(3), n);
+            return 1;
+        });
+    }
+    for (nm in ["ReadConsoleA", "ReadConsoleW"]) {
+        api_p(k, nm, 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let r = console_read(arg(1), arg32(2), API_P == 1);
+            if (r < 0) return api_block();
+            if (arg(3) != 0) wr32(arg(3), (unsigned long)r);
+            return 1;
+        });
+    }
+    for (nm in ["ReadConsoleInputA", "ReadConsoleInputW", "PeekConsoleInputA", "PeekConsoleInputW"]) {
+        api(k, nm, 4, fn (): unsigned long {
+            let peek = API_FN.starts_with("Peek");
+            if (!peek && !stdin_need_any()) return api_block();
+            if (peek) host_stdin_poll();
+            let count: unsigned long = 0;
+            let maxn = arg32(2);
+            let i = 0;
+            while (count < maxn && i < len(STDIN_BUF)) {
+                let ch = b8(STDIN_BUF, i);
+                let rec = arg(1) + count * 20;
+                mem_fill(rec, 0, 20);
+                wr16(rec, 1);
+                wr32(rec + 4, 1);
+                wr16(rec + 8, 1);
+                let vk = ch == 10 ? (unsigned int)13 : ch;
+                if (vk >= 97 && vk <= 122) vk -= 32;
+                wr16(rec + 10, (unsigned long)vk);
+                wr16(rec + 14, ch == 10 ? (unsigned long)13 : (unsigned long)ch);
+                count += 1;
+                i += 1;
+            }
+            if (!peek) STDIN_BUF = STDIN_BUF.substring(i, -1);
+            wr32(arg(3), count);
+            return 1;
+        });
+    }
+    api(k, "GetNumberOfConsoleInputEvents", 2, fn (): unsigned long {
+        host_stdin_poll();
+        wr32(arg(1), (unsigned long)len(STDIN_BUF));
+        return 1;
+    });
+    api(k, "FlushConsoleInputBuffer", 1, fn (): unsigned long { return 1; });
+    api(k, "GetConsoleScreenBufferInfo", 2, fn (): unsigned long {
+        let p = arg(1);
+        mem_fill(p, 0, 22);
+        wr16(p, 80);
+        wr16(p + 2, 300);
+        wr16(p + 8, 7);
+        wr16(p + 14, 79);
+        wr16(p + 16, 24);
+        wr16(p + 18, 80);
+        wr16(p + 20, 25);
+        return 1;
+    });
+    api(k, "GetConsoleScreenBufferInfoEx", 2, fn (): unsigned long { return 0; });
+    api(k, "SetConsoleTextAttribute", 2, fn (): unsigned long { return 1; });
+    api(k, "SetConsoleCursorPosition", 2, fn (): unsigned long { return 1; });
+    api(k, "GetConsoleCursorInfo", 2, fn (): unsigned long {
+        wr32(arg(1), 25);
+        wr32(arg(1) + 4, 1);
+        return 1;
+    });
+    api(k, "SetConsoleCursorInfo", 2, fn (): unsigned long { return 1; });
+    api(k, "SetConsoleScreenBufferSize", 2, fn (): unsigned long { return 1; });
+    api(k, "SetConsoleWindowInfo", 3, fn (): unsigned long { return 1; });
+    for (nm in ["FillConsoleOutputCharacterA", "FillConsoleOutputCharacterW", "FillConsoleOutputAttribute"]) {
+        api(k, nm, 5, fn (): unsigned long {
+            wr32(arg(4), arg32(2));
+            return 1;
+        });
+    }
+    for (nm in ["WriteConsoleOutputA", "WriteConsoleOutputW", "ReadConsoleOutputA", "ReadConsoleOutputW"]) {
+        api(k, nm, 5, fn (): unsigned long { return 1; });
+    }
+    for (nm in ["WriteConsoleOutputCharacterA", "WriteConsoleOutputCharacterW", "WriteConsoleOutputAttribute"]) {
+        api(k, nm, 5, fn (): unsigned long {
+            wr32(arg(4), arg32(2));
+            return 1;
+        });
+    }
+    for (nm in ["SetConsoleTitleA", "SetConsoleTitleW"]) {
+        api(k, nm, 1, fn (): unsigned long { return 1; });
+    }
+    for (nm in ["GetConsoleTitleA", "GetConsoleTitleW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return ret_tstr(arg(0), arg32(1), "Nexa", API_P == 1); });
+    }
+    api(k, "GetConsoleCP", 0, fn (): unsigned long { return 437; });
+    api(k, "GetConsoleOutputCP", 0, fn (): unsigned long { return 437; });
+    api(k, "SetConsoleCP", 1, fn (): unsigned long { return 1; });
+    api(k, "SetConsoleOutputCP", 1, fn (): unsigned long { return 1; });
+    api(k, "AllocConsole", 0, fn (): unsigned long { return 1; });
+    api(k, "FreeConsole", 0, fn (): unsigned long { return 1; });
+    api(k, "AttachConsole", 1, fn (): unsigned long { return 1; });
+    api(k, "GetConsoleWindow", 0, fn (): unsigned long { return 0; });
+    api(k, "SetConsoleCtrlHandler", 2, fn (): unsigned long { return 1; });
+    api(k, "GetConsoleProcessList", 2, fn (): unsigned long {
+        if (arg32(1) > 0) wr32(arg(0), 0x1000);
+        return 1;
+    });
+    api(k, "GetLargestConsoleWindowSize", 1, fn (): unsigned long { return (50 << 16) | 120; });
+
+    // ---- strings / code pages / locale
+    api(k, "MultiByteToWideChar", 6, fn (): unsigned long {
+        let cp = arg32(0);
+        let n = (long)sx32(arg(3));
+        let raw = read_bytes_n(arg(2), n);
+        let s = (cp == 65001 || cp == 65000) ? raw : ansi_to_utf8(raw);
+        let units = utf16_units(s);
+        if (n < 0) units.push(0);
+        let cap = arg32(5);
+        if (cap == 0) return (unsigned long)len(units);
+        if ((unsigned long)len(units) > cap) {
+            set_last_error(122);
+            return 0;
+        }
+        for (i, u in units) wr16(arg(4) + (unsigned long)(i * 2), (unsigned long)u);
+        return (unsigned long)len(units);
+    });
+    api(k, "WideCharToMultiByte", 8, fn (): unsigned long {
+        let cp = arg32(0);
+        let n = (long)sx32(arg(3));
+        let s = read_wstr_n(arg(2), n);
+        let out = (cp == 65001 || cp == 65000) ? s : utf8_to_ansi(s);
+        if (n < 0) out += (char)0;
+        if (arg(7) != 0) wr32(arg(7), 0);
+        let cap = arg32(5);
+        if (cap == 0) return (unsigned long)len(out);
+        if ((unsigned long)len(out) > cap) {
+            set_last_error(122);
+            return 0;
+        }
+        mem_write_str(arg(4), out);
+        return (unsigned long)len(out);
+    });
+    api(k, "GetACP", 0, fn (): unsigned long { return 1252; });
+    api(k, "GetOEMCP", 0, fn (): unsigned long { return 437; });
+    api(k, "IsValidCodePage", 1, fn (): unsigned long { return 1; });
+    api(k, "GetCPInfo", 2, fn (): unsigned long {
+        let p = arg(1);
+        mem_fill(p, 0, 20);
+        wr32(p, arg32(0) == 65001 ? (unsigned long)4 : (unsigned long)1);
+        wr8(p + 4, 63);
+        return 1;
+    });
+    api(k, "GetCPInfoExA", 3, fn (): unsigned long {
+        let p = arg(2);
+        mem_fill(p, 0, 284);
+        wr32(p, 1);
+        wr8(p + 4, 63);
+        wr32(p + 20, 63);
+        wr32(p + 24, arg32(0));
+        return 1;
+    });
+    api(k, "GetCPInfoExW", 3, fn (): unsigned long {
+        let p = arg(2);
+        mem_fill(p, 0, 544);
+        wr32(p, 1);
+        wr8(p + 4, 63);
+        wr16(p + 20, 63);
+        wr32(p + 24, arg32(0));
+        return 1;
+    });
+    api(k, "IsDBCSLeadByte", 1, fn (): unsigned long { return 0; });
+    api(k, "IsDBCSLeadByteEx", 2, fn (): unsigned long { return 0; });
+    for (nm in ["GetUserDefaultLCID", "GetSystemDefaultLCID", "GetThreadLocale", "GetUserDefaultLangID", "GetSystemDefaultLangID", "GetUserDefaultUILanguage", "GetSystemDefaultUILanguage"]) {
+        api(k, nm, 0, fn (): unsigned long { return 0x409; });
+    }
+    api(k, "SetThreadLocale", 1, fn (): unsigned long { return 1; });
+    api(k, "SetThreadUILanguage", 1, fn (): unsigned long { return 0x409; });
+    api(k, "GetThreadUILanguage", 0, fn (): unsigned long { return 0x409; });
+    for (nm in ["GetUserDefaultLocaleName", "GetSystemDefaultLocaleName"]) {
+        api(k, nm, 2, fn (): unsigned long {
+            if (arg32(1) < 6) return 0;
+            write_wstr(arg(0), "en-US");
+            return 6;
+        });
+    }
+    api(k, "LocaleNameToLCID", 2, fn (): unsigned long { return 0x409; });
+    api(k, "LCIDToLocaleName", 4, fn (): unsigned long {
+        if (arg(1) == 0) return 6;
+        if (arg32(2) < 6) return 0;
+        write_wstr(arg(1), "en-US");
+        return 6;
+    });
+    api(k, "IsValidLocale", 2, fn (): unsigned long { return 1; });
+    api(k, "IsValidLocaleName", 1, fn (): unsigned long { return 1; });
+    api(k, "EnumSystemLocalesA", 2, fn (): unsigned long { return 1; });
+    api(k, "EnumSystemLocalesW", 2, fn (): unsigned long { return 1; });
+    api(k, "EnumSystemLocalesEx", 4, fn (): unsigned long { return 1; });
+    for (nm in ["GetLocaleInfoA", "GetLocaleInfoW", "GetLocaleInfoEx"]) {
+        api_p(k, nm, 4, nm.ends_with("A") ? 0 : 1, fn (): unsigned long {
+            let lctype = arg32(1);
+            let s = locale_info(lctype);
+            if ((lctype & 0x20000000) != 0) {
+                let used = 0;
+                let neg = false;
+                let v = parse_int_prefix(s, 10, &used, &neg);
+                if ((lctype & 0xffff) == 1) v = 0x409;
+                if (arg(2) != 0 && arg32(3) >= (API_P == 1 ? (unsigned long)2 : (unsigned long)4)) wr32(arg(2), v);
+                return API_P == 1 ? (unsigned long)2 : (unsigned long)4;
+            }
+            let need = (unsigned long)len(s) + 1;
+            if (arg32(3) == 0) return need;
+            if (arg32(3) < need) {
+                set_last_error(122);
+                return 0;
+            }
+            if (API_P == 1) write_wstr(arg(2), s); else write_cstr(arg(2), s);
+            return need;
+        });
+    }
+    for (nm in ["GetNumberFormatA", "GetNumberFormatW", "GetNumberFormatEx", "GetCurrencyFormatA", "GetCurrencyFormatW", "GetCurrencyFormatEx"]) {
+        api_p(k, nm, 6, nm.ends_with("A") ? 0 : 1, fn (): unsigned long {
+            let s = arg_tstr(2, API_P == 1);
+            let need = (unsigned long)len(s) + 1;
+            if (arg32(5) == 0) return need;
+            if (arg32(5) < need) return 0;
+            if (API_P == 1) write_wstr(arg(4), s); else write_cstr(arg(4), s);
+            return need;
+        });
+    }
+    for (nm in ["GetDateFormatA", "GetDateFormatW", "GetTimeFormatA", "GetTimeFormatW", "GetDateFormatEx", "GetTimeFormatEx"]) {
+        let ex = nm.index_of("Ex") >= 0;
+        api_p(k, nm, ex ? 7 : 6, nm.ends_with("A") ? 0 : 1, fn (): unsigned long {
+            let tm = heap_alloc(64, true);
+            write_tm(tm, unix_now());
+            let st = arg(2);
+            if (st != 0) {
+                wr32(tm + 20, (unsigned long)rd16(st) - 1900);
+                wr32(tm + 16, (unsigned long)rd16(st + 2) - 1);
+                wr32(tm + 24, (unsigned long)rd16(st + 4));
+                wr32(tm + 12, (unsigned long)rd16(st + 6));
+                wr32(tm + 8, (unsigned long)rd16(st + 8));
+                wr32(tm + 4, (unsigned long)rd16(st + 10));
+                wr32(tm, (unsigned long)rd16(st + 12));
+            }
+            let s = API_FN.index_of("Date") >= 0 ? crt_strftime("%m/%d/%Y", tm) : crt_strftime("%I:%M:%S %p", tm);
+            heap_free(tm);
+            let need = (unsigned long)len(s) + 1;
+            if (arg32(5) == 0) return need;
+            if (arg32(5) < need) return 0;
+            if (API_P == 1) write_wstr(arg(4), s); else write_cstr(arg(4), s);
+            return need;
+        });
+    }
+    for (nm in ["CompareStringA", "CompareStringW"]) {
+        api_p(k, nm, 6, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let w = API_P == 1;
+            let a = w ? read_wstr_n(arg(2), (long)sx32(arg(3))) : read_bytes_n(arg(2), (long)sx32(arg(3)));
+            let b = w ? read_wstr_n(arg(4), (long)sx32(arg(5))) : read_bytes_n(arg(4), (long)sx32(arg(5)));
+            return (unsigned long)cmp_text(a, b, (arg32(1) & 1) != 0);
+        });
+    }
+    api(k, "CompareStringEx", 9, fn (): unsigned long {
+        let a = read_wstr_n(arg(2), (long)sx32(arg(3)));
+        let b = read_wstr_n(arg(4), (long)sx32(arg(5)));
+        return (unsigned long)cmp_text(a, b, (arg32(1) & 1) != 0);
+    });
+    api(k, "CompareStringOrdinal", 5, fn (): unsigned long {
+        let a = read_wstr_n(arg(0), (long)sx32(arg(1)));
+        let b = read_wstr_n(arg(2), (long)sx32(arg(3)));
+        return (unsigned long)cmp_text(a, b, arg32(4) != 0);
+    });
+    for (nm in ["LCMapStringW", "LCMapStringEx", "LCMapStringA"]) {
+        let ex = nm == "LCMapStringEx";
+        api_p(k, nm, ex ? 9 : 6, nm.ends_with("A") ? 0 : 1, fn (): unsigned long {
+            let flags = arg32(1);
+            let w = API_P == 1;
+            let s = w ? read_wstr_n(arg(2), (long)sx32(arg(3))) : read_bytes_n(arg(2), (long)sx32(arg(3)));
+            if ((flags & 0x100) != 0) s = lower(s);
+            if ((flags & 0x200) != 0) s = upper(s);
+            if ((flags & 0x400) != 0) {
+                // LCMAP_SORTKEY: bytes of the string
+                let need = (unsigned long)len(s) + 1;
+                if (arg32(5) == 0) return need;
+                write_cstr(arg(4), s);
+                return need;
+            }
+            let units: unsigned long = w ? (unsigned long)len(utf16_units(s)) : (unsigned long)len(s);
+            if ((long)sx32(arg(3)) < 0) units += 1;
+            if (arg32(5) == 0) return units;
+            if (arg32(5) < units) {
+                set_last_error(122);
+                return 0;
+            }
+            if (w) {
+                let us = utf16_units(s);
+                for (i, u in us) wr16(arg(4) + (unsigned long)(i * 2), (unsigned long)u);
+                if ((long)sx32(arg(3)) < 0) wr16(arg(4) + (unsigned long)(len(us) * 2), 0);
+            } else {
+                mem_write_str(arg(4), s);
+                if ((long)sx32(arg(3)) < 0) wr8(arg(4) + (unsigned long)len(s), 0);
+            }
+            return units;
+        });
+    }
+    api(k, "GetStringTypeW", 4, fn (): unsigned long {
+        let n = (long)sx32(arg(2));
+        if (n < 0) n = (long)crt_wcslen(arg(1));
+        for (i, (int)n) {
+            let c = rd16(arg(1) + (unsigned long)(i * 2));
+            let f: unsigned long = 0;
+            if (arg32(0) == 1) {
+                if (c >= 65 && c <= 90) f |= 0x101;
+                if (c >= 97 && c <= 122) f |= 0x102;
+                if (c >= 48 && c <= 57) f |= 0x84;
+                if (c == 32 || (c >= 9 && c <= 13)) f |= 8;
+                if (c == 32 || c == 9) f |= 0x40;
+                if (c < 32 || c == 127) f |= 0x20;
+                if (c > 32 && c < 127 && !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57))) f |= 0x10;
+                if ((c >= 65 && c <= 70) || (c >= 97 && c <= 102)) f |= 0x80;
+                if (c >= 0xc0 && c <= 0x24f) f |= 0x100;
+                if (c == 32) f |= 0x200;
+            } else if (arg32(0) == 2) {
+                f = (c >= 48 && c <= 57) ? (unsigned long)3 : (unsigned long)1;
+            }
+            wr16(arg(3) + (unsigned long)(i * 2), f);
+        }
+        return 1;
+    });
+    api(k, "GetStringTypeA", 5, fn (): unsigned long {
+        let n = (long)sx32(arg(3));
+        if (n < 0) n = (long)crt_strlen(arg(2));
+        for (i, (int)n) {
+            let c = rd8(arg(2) + (unsigned long)i);
+            let f: unsigned long = 0;
+            if (c >= 65 && c <= 90) f |= 0x101;
+            if (c >= 97 && c <= 122) f |= 0x102;
+            if (c >= 48 && c <= 57) f |= 0x84;
+            if (c == 32 || (c >= 9 && c <= 13)) f |= 8;
+            if (c < 32 || c == 127) f |= 0x20;
+            wr16(arg(4) + (unsigned long)(i * 2), f);
+        }
+        return 1;
+    });
+    api(k, "GetStringTypeExW", 5, fn (): unsigned long { return 1; });
+    for (nm in ["lstrlenA", "lstrlenW"]) {
+        api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (arg(0) == 0) return 0;
+            return API_P == 1 ? crt_wcslen(arg(0)) : crt_strlen(arg(0));
+        });
+    }
+    for (nm in ["lstrcpyA", "lstrcpyW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (API_P == 1) mem_copy(arg(0), arg(1), (crt_wcslen(arg(1)) + 1) * 2);
+            else mem_copy(arg(0), arg(1), crt_strlen(arg(1)) + 1);
+            return arg(0);
+        });
+    }
+    for (nm in ["lstrcpynA", "lstrcpynW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let n = arg32(2);
+            if (n == 0) return arg(0);
+            if (API_P == 1) {
+                let l = crt_wcslen(arg(1));
+                if (l > n - 1) l = n - 1;
+                mem_copy(arg(0), arg(1), l * 2);
+                wr16(arg(0) + l * 2, 0);
+            } else {
+                let l = crt_strlen(arg(1));
+                if (l > n - 1) l = n - 1;
+                mem_copy(arg(0), arg(1), l);
+                wr8(arg(0) + l, 0);
+            }
+            return arg(0);
+        });
+    }
+    for (nm in ["lstrcatA", "lstrcatW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (API_P == 1) mem_copy(arg(0) + crt_wcslen(arg(0)) * 2, arg(1), (crt_wcslen(arg(1)) + 1) * 2);
+            else mem_copy(arg(0) + crt_strlen(arg(0)), arg(1), crt_strlen(arg(1)) + 1);
+            return arg(0);
+        });
+    }
+    for (nm in ["lstrcmpA", "lstrcmpW", "lstrcmpiA", "lstrcmpiW"]) {
+        api_p(k, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let ci = API_FN.index_of("cmpi") >= 0;
+            let a = API_P == 1 ? arg_wstr(0) : arg_str(0);
+            let b = API_P == 1 ? arg_wstr(1) : arg_str(1);
+            return ret_i32((long)cmp_text(a, b, ci) - 2);
+        });
+    }
+
+    // ---- resources
+    for (nm in ["FindResourceA", "FindResourceW"]) {
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let r = find_resource(resource_module_of(arg(0)), arg(2), arg(1), 0, API_P == 1);
+            if (r == 0) set_last_error(1813);
+            return r;
+        });
+    }
+    for (nm in ["FindResourceExA", "FindResourceExW"]) {
+        api_p(k, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let r = find_resource(resource_module_of(arg(0)), arg(1), arg(2), arg32(3), API_P == 1);
+            if (r == 0) set_last_error(1813);
+            return r;
+        });
+    }
+    api(k, "LoadResource", 2, fn (): unsigned long { return resource_data(resource_module_of(arg(0)), arg(1)); });
+    api(k, "LockResource", 1, fn (): unsigned long { return arg(0); });
+    api(k, "SizeofResource", 2, fn (): unsigned long { return arg(1) == 0 ? (unsigned long)0 : (unsigned long)rd32(arg(1) + 4); });
+    api(k, "FreeResource", 1, fn (): unsigned long { return 0; });
+
+    // ---- ntdll specifics
+    let n = "ntdll";
+    api(n, "RtlAllocateHeap", 3, fn (): unsigned long { return heap_alloc(arg(2), (arg32(1) & 8) != 0); });
+    api(n, "RtlFreeHeap", 3, fn (): unsigned long {
+        heap_free(arg(2));
+        return 1;
+    });
+    api(n, "RtlSizeHeap", 3, fn (): unsigned long { return heap_size(arg(2)); });
+    api(n, "RtlReAllocateHeap", 4, fn (): unsigned long { return heap_realloc(arg(2), arg(3)); });
+    api(n, "RtlNtStatusToDosError", 1, fn (): unsigned long {
+        let s = arg32(0);
+        if (s == 0) return 0;
+        if (s == 0xc0000034) return 2;
+        if (s == 0xc0000022) return 5;
+        return 317;
+    });
+    api(n, "RtlGetLastWin32Error", 0, fn (): unsigned long { return get_last_error(); });
+    api(n, "RtlSetLastWin32Error", 1, fn (): unsigned long {
+        set_last_error(arg32(0));
+        return 0;
+    });
+    api(n, "NtQuerySystemInformation", 4, fn (): unsigned long { return 0xc0000002; });
+    api(n, "NtQueryInformationProcess", 5, fn (): unsigned long { return 0xc0000002; });
+    api(n, "NtQueryInformationThread", 5, fn (): unsigned long { return 0xc0000002; });
+    api(n, "NtSetInformationThread", 4, fn (): unsigned long { return 0; });
+    api(n, "NtQueryTimerResolution", 3, fn (): unsigned long {
+        wr32(arg(0), 156250);
+        wr32(arg(1), 5000);
+        wr32(arg(2), 156250);
+        return 0;
+    });
+    api(n, "NtSetTimerResolution", 3, fn (): unsigned long {
+        wr32(arg(2), 10000);
+        return 0;
+    });
+    api(n, "RtlInitializeCriticalSection", 1, fn (): unsigned long {
+        cs_init(arg(0));
+        return 0;
+    });
+    api(n, "RtlEnterCriticalSection", 1, fn (): unsigned long { return cs_try(arg(0)) ? (unsigned long)0 : api_block(); });
+    api(n, "RtlLeaveCriticalSection", 1, fn (): unsigned long {
+        cs_leave(arg(0));
+        return 0;
+    });
+    api(n, "RtlDeleteCriticalSection", 1, fn (): unsigned long { return 0; });
+    api(n, "NtCurrentTeb", 0, fn (): unsigned long { return THREADS[CUR_THREAD].teb; });
+    api(n, "RtlGetNtVersionNumbers", 3, fn (): unsigned long {
+        if (arg(0) != 0) wr32(arg(0), 10);
+        if (arg(1) != 0) wr32(arg(1), 0);
+        if (arg(2) != 0) wr32(arg(2), 0xf0004a61);
+        return 0;
+    });
+    api(n, "RtlRandomEx", 1, fn (): unsigned long { return rng_next() & 0x7fffffff; });
+    api(n, "RtlGenRandom", 2, fn (): unsigned long {
+        for (i, (int)arg32(1)) wr8(arg(0) + (unsigned long)i, rng_next() & 0xff);
+        return 1;
+    });
+    api(n, "SystemFunction036", 2, fn (): unsigned long {
+        for (i, (int)arg32(1)) wr8(arg(0) + (unsigned long)i, rng_next() & 0xff);
+        return 1;
+    });
+    api(n, "memset", 0, fn (): unsigned long {
+        mem_fill(arg(0), (int)(arg(1) & 0xff), arg(2));
+        return arg(0);
+    });
+    api(n, "memcpy", 0, fn (): unsigned long {
+        mem_copy(arg(0), arg(1), arg(2));
+        return arg(0);
+    });
+    api(n, "memmove", 0, fn (): unsigned long {
+        mem_copy(arg(0), arg(1), arg(2));
+        return arg(0);
+    });
+    api(n, "strlen", 0, fn (): unsigned long { return crt_strlen(arg(0)); });
+    api(n, "_chkstk", 0, fn (): unsigned long { return crt_chkstk(); });
+    api(n, "__chkstk", 0, fn (): unsigned long { return crt_chkstk(); });
+}
+
+// ------------------------------------------------------------ startup
+
+
+fn win32_init() {
+    API_LIST.clear();
+    API_INDEX.clear();
+    API_DATA.clear();
+    API_INDEX_LC.clear();
+    API_DATA_LC.clear();
+    API_WARNED.clear();
+    KOBJ.clear();
+    NAMED_OBJ.clear();
+    NEXT_HANDLE = 0x1000;
+    VEH_LIST.clear();
+    UNHANDLED_FILTER = 0;
+    IN_EXCEPTION = 0;
+    VM_REGIONS.clear();
+    TLS_USED.clear();
+    FLS_USED.clear();
+    TIMER_DUE.clear();
+    TIMER_PERIOD.clear();
+    COND_WAITS.clear();
+    CON_BUF = "";
+    EXITING = false;
+    EXIT_CODE = 0;
+    STEPS = 0;
+    START_MS = now_ms();
+    CLOCK_START = START_MS;
+    CWD = "C:\\NXW";
+    env_defaults();
+    THREAD_EXIT_STUB = new_stub("kernel32.dll", "<thread exit>");
+    STD_H.clear();
+    for (i, 3) {
+        let h = new_handle(KO_CONSOLE);
+        KOBJ[h].target = i;
+        KOBJ[h].refs = 1000000;
+        STD_H.push(h);
+    }
+    fs_create_dir("C:\\NXW");
+    fs_create_dir("C:\\Windows\\System32");
+    fs_create_dir("C:\\Users\\Nexa\\AppData\\Roaming");
+    fs_create_dir("C:\\Users\\Nexa\\AppData\\Local\\Temp");
+    fs_create_dir("C:\\Users\\Nexa\\Documents");
+    fs_create_dir("C:\\Users\\Nexa\\Desktop");
+    fs_create_dir("C:\\ProgramData");
+    let exe = MODS[ENTRY_MOD].name;
+    if (len(exe) == 0) exe = "app.exe";
+    if (!ends_with_ci(exe, ".exe")) exe = strip_mod_ext(exe) + ".exe";
+    PROGRAM_PATH = "C:\\NXW\\" + exe;
+    reg_kernel();
+    reg_crt();
+    crt_init_data();
+    reg_msvcp();
+    mp_init_data();
+    reg_cxx();
+    cx_init_data();
+    reg_gui();
+    reg_misc();
+    reg_dx();
+    reg_d3d9();
+    reg_hle();
+}
+
+// Called after the main thread exists: run DLL entry points and TLS callbacks,
+// then point the main thread at the entry point.
+fn win32_after_load() {
+    let ret = THREAD_EXIT_STUB;
+    // TLS callbacks of the exe
+    if (TLS_INDEX_VA != 0) wr32(TLS_INDEX_VA, 0);
+    // DLL entry points (DLL_PROCESS_ATTACH), dependencies were mapped in package order
+    let i = len(MODS) - 1;
+    while (i >= 0) {
+        let m = MODS[i];
+        if (i != ENTRY_MOD && !m.synthetic && m.is_dll && m.entry != 0) {
+            call_guest3(m.entry, m.base, 1, 0);
+            if (CPU_STOP != STOP_NONE) return;
+        }
+        i -= 1;
+    }
+    if (TLS_CALLBACKS != 0) {
+        let p = TLS_CALLBACKS;
+        let guard = 0;
+        while (guard < 64) {
+            let cb = rdptr(p);
+            if (cb == 0) break;
+            call_guest3(cb, MODS[ENTRY_MOD].base, 1, 0);
+            if (CPU_STOP != STOP_NONE) return;
+            p += ptr_size();
+            guard += 1;
+        }
+    }
+    let em = MODS[ENTRY_MOD];
+    let sp = STACK_TOP - 0x100;
+    if (PE64) {
+        sp = (sp & ~(unsigned long)15) - 8;
+        wr64(sp, ret);
+        R[1] = MAIN_PEB;
+    } else {
+        sp -= 4;
+        wr32(sp, MAIN_PEB);
+        sp -= 4;
+        wr32(sp, ret);
+    }
+    R[4] = sp;
+    if (em.is_dll) {
+        // a DLL as the entry module: run DllMain and stop
+        if (PE64) {
+            R[1] = em.base;
+            R[2] = 1;
+            R[8] = 0;
+        } else {
+            sp -= 12;
+            wr32(sp, ret);
+            wr32(sp + 4, em.base);
+            wr32(sp + 8, 1);
+            wr32(sp + 12, 0);
+            R[4] = sp;
+        }
+    }
+    RIP = em.entry;
+    ctx_save(CUR_THREAD);
+}

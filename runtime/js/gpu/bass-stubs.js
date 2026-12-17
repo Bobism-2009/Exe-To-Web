@@ -1,7 +1,7 @@
 /**
- * Host stubs for BASS.dll — PopCap loads OGG via BASS_StreamCreateFile /
- * BASS_SampleLoad. Emulating the real DLL dies inside codecs / DSound;
- * these stubs return success and unique handles so LoadingThreadProc can finish.
+ * Host stubs for BASS.dll (BASS_StreamCreateFile / BASS_SampleLoad / channels).
+ * Emulating the real DLL dies inside codecs / DSound; these stubs return
+ * success and unique handles, and play decodable files through Web Audio.
  */
 
 export function createBassStubs(runner) {
@@ -24,7 +24,7 @@ export function createBassStubs(runner) {
   function readPath(cpu, ptr, memFlag) {
     if (!ptr) return "";
     if (memFlag) return `[mem:0x${ptr.toString(16)}]`;
-    // ANSI path (PvZ uses char*)
+    // ANSI path (char*)
     let s = "";
     for (let i = 0; i < 512; i++) {
       const c = cpu.readU8(ptr + i);
@@ -58,26 +58,9 @@ export function createBassStubs(runner) {
     const fs = runner.fs;
     if (!fs?.files || !path) return null;
     const p = normBassPath(path);
-    const base = p.replace(/^.*\//, "sounds/").replace(/\.(mo3|wav|mp3|ogg)$/i, "");
-    const candidates = [
-      p,
-      p.startsWith("sounds/") ? p : `sounds/${p}`,
-      p.replace(/^.*\//, "sounds/"),
-      // Host-converted theme: sounds/mainmusic.mo3 → sounds/mainmusic.ogg
-      `${base}.ogg`,
-      p.replace(/\.mo3$/i, ".ogg"),
-      p.replace(/\.wav$/i, ".ogg"),
-    ];
-    for (const c of candidates) {
+    for (const c of [p, path]) {
       const hit = fs.files.get(c) || fs.resolve?.(c);
-      if (hit && hit.length > 64) {
-        // Prefer OGG over MO3 when both exist.
-        if (/\.mo3$/i.test(c) && (fs.files.get(`${base}.ogg`) || fs.resolve?.(`${base}.ogg`))) {
-          const ogg = fs.files.get(`${base}.ogg`) || fs.resolve(`${base}.ogg`);
-          if (ogg?.length > 64) return { path: `${base}.ogg`, bytes: ogg };
-        }
-        return { path: c, bytes: hit };
-      }
+      if (hit && hit.length > 64) return { path: p, bytes: hit };
     }
     return null;
   }
@@ -192,7 +175,7 @@ export function createBassStubs(runner) {
       lastError = BASS_OK;
       return ret(1, 1);
     },
-    /** Old BASS 1.x API still probed by PopCap — wrong stdcall arity triggers GS failure. */
+    /** Old BASS 1.x API still probed by some apps — wrong stdcall arity triggers GS failure. */
     BASS_SetGlobalVolumes: () => {
       lastError = BASS_OK;
       return ret(3, 1);

@@ -1,5 +1,6 @@
 #include <std/io>
 #include <std/file>
+#include <std/os>
 #include <std/inline>
 
 inline_cpp! {
@@ -132,6 +133,7 @@ extern "C" int exe_to_nxw(const char* input_path, const char* output_path) {
     }
 
     uint32_t export_rva = 0;
+    uint32_t export_size = 0;
     uint32_t import_rva = 0;
     uint32_t import_size = 0;
     uint32_t reloc_rva = 0;
@@ -139,6 +141,7 @@ extern "C" int exe_to_nxw(const char* input_path, const char* output_path) {
     {
         size_t dd_off = opt_off + (pe64 ? 112 : 96);
         export_rva = get_u32(pe, dd_off + 0);
+        export_size = get_u32(pe, dd_off + 4);
         import_rva = get_u32(pe, dd_off + 8);
         import_size = get_u32(pe, dd_off + 12);
         reloc_rva = get_u32(pe, dd_off + 40);
@@ -220,21 +223,31 @@ extern "C" int exe_to_nxw(const char* input_path, const char* output_path) {
                     export_dll_name += static_cast<char>(pe[name_off++]);
             }
             size_t funcs_off = rva_to_off(funcs_rva);
-            size_t names_off = rva_to_off(names_rva);
-            size_t ords_off = rva_to_off(ords_rva);
-            if (funcs_off != SIZE_MAX && names_off != SIZE_MAX && ords_off != SIZE_MAX) {
-                for (uint32_t i = 0; i < num_names && i < 4096; ++i) {
-                    uint32_t fn_name_rva = get_u32(pe, names_off + i * 4);
-                    uint16_t ord_index = get_u16(pe, ords_off + i * 2);
-                    if (ord_index >= num_functions) continue;
-                    uint32_t func_rva = get_u32(pe, funcs_off + ord_index * 4);
-                    size_t fn_off = rva_to_off(fn_name_rva);
-                    if (fn_off == SIZE_MAX) continue;
+            size_t names_off = num_names ? rva_to_off(names_rva) : SIZE_MAX;
+            size_t ords_off = num_names ? rva_to_off(ords_rva) : SIZE_MAX;
+            if (funcs_off != SIZE_MAX && num_functions > 0 && num_functions < 65536) {
+                std::vector<std::string> by_index(num_functions);
+                if (names_off != SIZE_MAX && ords_off != SIZE_MAX) {
+                    for (uint32_t i = 0; i < num_names && i < 65536; ++i) {
+                        uint32_t fn_name_rva = get_u32(pe, names_off + i * 4);
+                        uint16_t ord_index = get_u16(pe, ords_off + i * 2);
+                        if (ord_index >= num_functions) continue;
+                        size_t fn_off = rva_to_off(fn_name_rva);
+                        if (fn_off == SIZE_MAX) continue;
+                        std::string nm;
+                        while (fn_off < pe.size() && pe[fn_off]) nm += static_cast<char>(pe[fn_off++]);
+                        if (!nm.empty()) by_index[ord_index] = std::move(nm);
+                    }
+                }
+                for (uint32_t i = 0; i < num_functions; ++i) {
+                    uint32_t func_rva = get_u32(pe, funcs_off + i * 4);
+                    if (!func_rva) continue;
+                    if (export_size && func_rva >= export_rva && func_rva < export_rva + export_size) continue;
                     ExportFn ef;
-                    while (fn_off < pe.size() && pe[fn_off]) ef.name += static_cast<char>(pe[fn_off++]);
-                    ef.ordinal = ordinal_base + ord_index;
+                    ef.name = by_index[i];
+                    ef.ordinal = ordinal_base + i;
                     ef.rva = func_rva;
-                    if (!ef.name.empty()) exports.push_back(std::move(ef));
+                    exports.push_back(std::move(ef));
                 }
             }
         }
@@ -356,9 +369,90 @@ fn print_usage(): void {
     io.println("exe2nxw - Convert a Windows EXE/DLL to NXW web binary format");
     io.println("");
     io.println("Usage: exe2nxw <input.exe|input.dll> [output.nxw|.nxd]");
+    io.println("       exe2nxw [--compress] [--loose] [--html [page.html]] [--separate] [-o out] <files...>");
     io.println("");
-    io.println("  input       Path to a PE executable or DLL");
-    io.println("  output      Default: .nxw for EXE, .nxd for DLL (same container format)");
+    io.println("  input       A PE executable, DLL, folder, or asset file");
+    io.println("  output      Default: .nxw for one EXE, .nxd for one DLL");
+    io.println("  --compress  Deflate the package. With --loose, each asset becomes its own .nxz");
+    io.println("  --loose     Leave assets as files beside the program. The program still opens them by name");
+    io.println("  --html      Write a plain HTML page that runs the converted program");
+    io.println("  --separate  With --html, keep the .nxw/.nxp as its own file and load it from the page");
+    io.println("  -o          Output .nxw, .nxd, or .nxp path");
+    io.println("  Assets given with the program are packed into one .nxp. The program opens score.txt or assets/score.txt.");
+}
+
+fn ends_ci(s: string, ext: string): bool {
+    if (len(s) < len(ext)) return false;
+    let i = 0;
+    let n = len(ext);
+    let base = len(s) - n;
+    while (i < n) {
+        let a = s[base + i];
+        let b = ext[i];
+        if (a >= 'A' && a <= 'Z') a = a + 32;
+        if (a != b) return false;
+        i += 1;
+    }
+    return true;
+}
+
+fn wants_export(args: []string): bool {
+    let files = 0;
+    let first = "";
+    let second = "";
+    let i = 1;
+    while (i < len(args)) {
+        let a = args[i];
+        if (a == "--compress" || a == "--html" || a == "--separate" || a == "--loose" || a == "-o" || a == "--output" || a.starts_with("--html=")) return true;
+        if (!a.starts_with("-")) {
+            files += 1;
+            if (files == 1) first = a;
+            if (files == 2) second = a;
+        }
+        i += 1;
+    }
+    if (files >= 3) return true;
+    if (files == 1) {
+        if (ends_ci(first, ".exe") || ends_ci(first, ".dll") || ends_ci(first, ".nxw") || ends_ci(first, ".nxd")) return false;
+        return true;
+    }
+    if (files == 2) {
+        if (!(ends_ci(first, ".exe") || ends_ci(first, ".dll") || ends_ci(first, ".nxw") || ends_ci(first, ".nxd"))) return true;
+        if (ends_ci(second, ".nxw") || ends_ci(second, ".nxd") || ends_ci(second, ".nxp")) return false;
+        return true;
+    }
+    return false;
+}
+
+fn exe_dir(): string {
+    let exe = os.executable().replace("\\", "/");
+    let i = len(exe) - 1;
+    while (i >= 0) {
+        if (exe[i] == '/') return exe.substring(0, i);
+        i -= 1;
+    }
+    return ".";
+}
+
+fn export_page(args: []string): void {
+    let dir = exe_dir();
+    let script = dir + "/tools/nxwpage.mjs";
+    let job = dir + "/.exe2nxw.job";
+    let body: string = "";
+    for (i, a in args) {
+        if (i == 0) continue;
+        body = body + a + "\n";
+    }
+    file.write(job, body);
+    let code = os.spawn_wait("node", script, "--job", job);
+    let log: string = "";
+    if (file.exists(job + ".log") != 0) log = file.read(job + ".log");
+    if (len(log) > 0) io.print(log);
+    file.write(job, "");
+    file.write(job + ".log", "");
+    if (code != 0 && len(log) == 0) {
+        io.println("Error: --html / --compress needs Node.js on PATH (exit " + code + ")");
+    }
 }
 
 fn default_output(input: string): string {
@@ -378,6 +472,16 @@ fn main(args: []string): void {
     }
     if (args[1] == "--help" || args[1] == "-h") {
         print_usage();
+        return;
+    }
+    for (a in args) {
+        if (a == "--help" || a == "-h") {
+            print_usage();
+            return;
+        }
+    }
+    if (wants_export(args)) {
+        export_page(args);
         return;
     }
 

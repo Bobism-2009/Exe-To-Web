@@ -1,0 +1,648 @@
+// Guest file system: package assets plus files the program writes, keyed by a
+// normalised, case-insensitive path with the drive and C:\NXW prefix removed.
+
+struct FsHandle {
+    key: string;
+    path: string;
+    pos: long;
+    writable: bool;
+}
+
+struct FsFind {
+    names: []string;
+    attrs: []unsigned int;
+    sizes: []long;
+    index: int;
+}
+
+struct FsRemote {
+    url: string;
+    size: long;
+}
+
+let fs_files: map[string]string;
+let fs_remote: map[string]FsRemote;
+let fs_dirs: map[string]bool;
+let fs_handles: map[int]FsHandle;
+let fs_finds: map[int]FsFind;
+let fs_next_handle: int = 0x8000;
+let fs_last_error: unsigned int = 0;
+// Directory of the loaded .nxw/.nxp. A missing file is read from here, and
+// from the same name with .nxz (one compressed file per asset).
+let FS_ROOT: string = ".";
+
+fn fs_norm(p: string): string {
+    let s: string = "";
+    for (c in p) {
+        if (c == (char)0) continue;
+        if (c == '\\') s += '/'; else s += c;
+    }
+    if (s.starts_with("//?/UNC/")) s = "//" + s.substring(8, -1);
+    else if (s.starts_with("//?/") || s.starts_with("//./")) s = s.substring(4, -1);
+    while (s.starts_with("./")) s = s.substring(2, -1);
+    // collapse duplicate slashes
+    let out: string = "";
+    let prev = false;
+    for (c in s) {
+        if (c == '/') {
+            if (prev) continue;
+            prev = true;
+        } else {
+            prev = false;
+        }
+        out += c;
+    }
+    while (out.starts_with("/")) out = out.substring(1, -1);
+    // resolve . and .. segments
+    let parts = out.split("/");
+    let st: []string;
+    for (seg in parts) {
+        if (seg == "" || seg == ".") continue;
+        if (seg == "..") {
+            if (len(st) > 0) st.pop();
+            continue;
+        }
+        st.push(seg);
+    }
+    let r: string = "";
+    for (i, seg in st) {
+        if (i > 0) r += "/";
+        r += seg;
+    }
+    return r;
+}
+
+fn fs_key(p: string): string {
+    let s = lower(fs_norm(p));
+    if (len(s) >= 2 && s[1] == ':' && s[0] >= 'a' && s[0] <= 'z') {
+        s = s.substring(2, -1);
+        while (s.starts_with("/")) s = s.substring(1, -1);
+    }
+    if (s == "nxw") return "";
+    if (s.starts_with("nxw/")) s = s.substring(4, -1);
+    return s;
+}
+
+fn fs_reset() {
+    fs_files.clear();
+    fs_remote.clear();
+    fs_dirs.clear();
+    fs_handles.clear();
+    fs_finds.clear();
+    fs_next_handle = 0x8000;
+    fs_last_error = 0;
+}
+
+fn fs_mark_parents(k: string) {
+    let i = len(k) - 1;
+    while (i > 0) {
+        if (k[i] == '/') fs_dirs[k.substring(0, i)] = true;
+        i -= 1;
+    }
+}
+
+fn fs_seed(path: string, data: string) {
+    let k = fs_key(path);
+    if (len(k) == 0) return;
+    fs_files[k] = data;
+    fs_mark_parents(k);
+}
+
+// "score.txt" and "assets/score.txt" are the same file.
+fn fs_stored_key(k: string): string {
+    if (fs_files.has(k)) return k;
+    if (k.starts_with("assets/")) {
+        let bare = k.substring(7, -1);
+        if (fs_files.has(bare)) return bare;
+    } else if (fs_files.has("assets/" + k)) {
+        return "assets/" + k;
+    }
+    return "";
+}
+
+fn fs_has_file(path: string): bool {
+    let k = fs_key(path);
+    if (len(fs_stored_key(k)) > 0) return true;
+    return fs_pull(k);
+}
+
+fn fs_get(path: string): string {
+    let k = fs_stored_key(fs_key(path));
+    if (len(k) > 0) return fs_files[k];
+    return "";
+}
+
+fn fs_is_dir(path: string): bool {
+    let k = fs_key(path);
+    if (len(k) == 0) return true;
+    return fs_dirs.has(k);
+}
+
+fn fs_exists(path: string): bool {
+    return fs_has_file(path) || fs_is_dir(path);
+}
+
+fn fs_create_dir(path: string): bool {
+    let k = fs_key(path);
+    if (len(k) == 0) {
+        fs_last_error = 183;
+        return false;
+    }
+    if (fs_files.has(k)) {
+        fs_last_error = 183;
+        return false;
+    }
+    fs_dirs[k] = true;
+    fs_mark_parents(k);
+    fs_last_error = 0;
+    return true;
+}
+
+fn fs_delete(path: string): bool {
+    let k = fs_key(path);
+    if (!fs_files.has(k)) {
+        fs_last_error = 2;
+        return false;
+    }
+    fs_files.remove(k);
+    if (SAVE_KEYS.has(k)) {
+        SAVE_KEYS.remove(k);
+        SAVE_DIRTY = true;
+    }
+    fs_last_error = 0;
+    return true;
+}
+
+fn fs_rename(from: string, to: string): bool {
+    let a = fs_key(from);
+    let b = fs_key(to);
+    if (!fs_files.has(a)) {
+        fs_last_error = 2;
+        return false;
+    }
+    fs_files[b] = fs_files[a];
+    fs_files.remove(a);
+    fs_mark_parents(b);
+    if (SAVE_KEYS.has(a)) SAVE_KEYS.remove(a);
+    save_mark(b);
+    fs_last_error = 0;
+    return true;
+}
+
+// NXZ is "NXZ" + 1, then the uncompressed size, then a raw deflate stream.
+fn fs_unwrap(data: string): string {
+    if (len(data) >= 8 && b8(data, 0) == 0x4e && b8(data, 1) == 0x58 && b8(data, 2) == 0x5a && b8(data, 3) == 1) {
+        let ok = false;
+        let out = inflate_raw(data.substring(8, -1), &ok);
+        if (ok) return out;
+    }
+    return data;
+}
+
+fn fs_pull_host(rel: string): bool {
+    let remote_n = host_asset_size(rel);
+    if (remote_n > 12 * 1024 * 1024) {
+        let remote_file: FsRemote;
+        remote_file.url = rel;
+        remote_file.size = (long)remote_n;
+        fs_remote[rel] = remote_file;
+        fs_files[rel] = "";
+        fs_mark_parents(rel);
+        return true;
+    }
+    let tries: []string;
+    tries.push(rel);
+    tries.push(rel + ".nxz");
+    for (reln in tries) {
+        let ok = false;
+        let data = host_asset(reln, &ok);
+        if (!ok) continue;
+        fs_files[rel] = fs_unwrap(data);
+        fs_mark_parents(rel);
+        return true;
+    }
+    return false;
+}
+
+fn fs_pull(k: string): bool {
+    if (len(fs_stored_key(k)) > 0) return true;
+    if (fs_pull_host(k)) return true;
+    if (k.starts_with("assets/")) return fs_pull_host(k.substring(7, -1));
+    return fs_pull_host("assets/" + k);
+}
+
+// 0x20 file, 0x10 directory, 0xffffffff missing
+fn fs_attributes(path: string): unsigned int {
+    if (fs_has_file(path)) {
+        fs_last_error = 0;
+        return 0x20;
+    }
+    if (fs_is_dir(path)) {
+        fs_last_error = 0;
+        return 0x10;
+    }
+    fs_last_error = 2;
+    return 0xffffffff;
+}
+
+fn fs_size_of(path: string): long {
+    let k = fs_stored_key(fs_key(path));
+    if (len(k) == 0) return 0;
+    if (fs_remote.has(k)) return fs_remote[k].size;
+    return (long)len(fs_files[k]);
+}
+
+// disposition: 1 CREATE_NEW, 2 CREATE_ALWAYS, 3 OPEN_EXISTING, 4 OPEN_ALWAYS, 5 TRUNCATE_EXISTING
+// Returns a handle, or 0 with fs_last_error set.
+fn fs_open(path: string, access: unsigned int, disposition: unsigned int): int {
+    let k = fs_key(path);
+    if (len(k) == 0 || fs_dirs.has(k)) {
+        fs_last_error = len(k) == 0 ? 3 : 5;
+        return 0;
+    }
+    let stored = fs_stored_key(k);
+    let exists = len(stored) > 0;
+    if (exists) k = stored;
+    else if (disposition == 3 || disposition == 4 || disposition == 5) {
+        if (fs_pull(k)) {
+            stored = fs_stored_key(k);
+            if (len(stored) > 0) k = stored;
+            exists = true;
+        }
+    }
+    let write = (access & 0x40000000) != 0 || (access & 0x10000000) != 0 || (access & 2) != 0;
+    if (disposition == 1) {
+        if (exists) {
+            fs_last_error = 80;
+            return 0;
+        }
+        fs_files[k] = "";
+        fs_mark_parents(k);
+    } else if (disposition == 2) {
+        fs_files[k] = "";
+        fs_mark_parents(k);
+        if (exists) fs_last_error = 183;
+    } else if (disposition == 4) {
+        if (!exists) {
+            fs_files[k] = "";
+            fs_mark_parents(k);
+        }
+    } else if (disposition == 5) {
+        if (!exists) {
+            fs_last_error = 2;
+            return 0;
+        }
+        fs_files[k] = "";
+    } else {
+        if (!exists) {
+            fs_last_error = 2;
+            return 0;
+        }
+    }
+    let h = fs_next_handle;
+    fs_next_handle += 4;
+    let fh: FsHandle;
+    fh.key = k;
+    fh.path = fs_norm(path);
+    fh.pos = 0;
+    fh.writable = write || disposition == 1 || disposition == 2;
+    fs_handles[h] = fh;
+    if (!(disposition == 2 && exists)) fs_last_error = 0;
+    return h;
+}
+
+fn fs_is_handle(h: int): bool {
+    return fs_handles.has(h);
+}
+
+fn fs_close(h: int): bool {
+    if (!fs_handles.has(h)) return false;
+    if (fs_handles[h].writable) save_mark(fs_handles[h].key);
+    fs_handles.remove(h);
+    return true;
+}
+
+// Remote files (big assets the web page streams with HTTP Range requests) are
+// read in aligned blocks kept in a small cache: games read them in many small
+// pieces, and every request is a round trip.
+let const FS_RBLOCK: long = 2097152;
+let const FS_RBLOCKS: int = 32;
+
+struct FsRBlock {
+    url: string;
+    idx: long;
+    data: string;
+    used: long;
+}
+
+let FS_RCACHE: []FsRBlock;
+let FS_RTICK: long = 0;
+
+// the cache slot holding block idx of url, fetching it if needed; -1 on failure
+fn fs_remote_block(url: string, size: long, idx: long): int {
+    FS_RTICK += 1;
+    for (i, len(FS_RCACHE)) {
+        if (FS_RCACHE[i].idx == idx && FS_RCACHE[i].url == url) {
+            FS_RCACHE[i].used = FS_RTICK;
+            return i;
+        }
+    }
+    let off = idx * FS_RBLOCK;
+    let n = size - off < FS_RBLOCK ? size - off : FS_RBLOCK;
+    let nb: FsRBlock;
+    nb.url = url;
+    nb.idx = idx;
+    nb.data = host_asset_span(url, (int)off, (int)n);
+    nb.used = FS_RTICK;
+    if (len(nb.data) == 0) return -1;
+    if (len(FS_RCACHE) < FS_RBLOCKS) {
+        FS_RCACHE.push(nb);
+        return len(FS_RCACHE) - 1;
+    }
+    let old = 0;
+    for (i, len(FS_RCACHE)) {
+        if (FS_RCACHE[i].used < FS_RCACHE[old].used) old = i;
+    }
+    FS_RCACHE[old] = nb;
+    return old;
+}
+
+fn fs_remote_read(url: string, size: long, pos: long, n: long): string {
+    let out: string = "";
+    let at = pos;
+    let end = pos + n;
+    while (at < end) {
+        let idx = at / FS_RBLOCK;
+        let slot = fs_remote_block(url, size, idx);
+        if (slot < 0) break;
+        let blen = (long)len(FS_RCACHE[slot].data);
+        let o = at - idx * FS_RBLOCK;
+        if (blen <= o) break;
+        let take = blen - o;
+        if (take > end - at) take = end - at;
+        out += FS_RCACHE[slot].data.substring((int)o, (int)take);
+        at += take;
+    }
+    return out;
+}
+
+fn fs_read(h: int, n: long): string {
+    if (!fs_handles.has(h)) {
+        fs_last_error = 6;
+        return "";
+    }
+    let k = fs_handles[h].key;
+    let pos = fs_handles[h].pos;
+    if (fs_remote.has(k)) {
+        let rtake = n;
+        if (pos >= fs_remote[k].size) return "";
+        if (pos + rtake > fs_remote[k].size) rtake = fs_remote[k].size - pos;
+        let chunk = fs_remote_read(fs_remote[k].url, fs_remote[k].size, pos, rtake);
+        fs_handles[h].pos = pos + (long)len(chunk);
+        return chunk;
+    }
+    if (!fs_files.has(k)) return "";
+    let size = (long)len(fs_files[k]);
+    if (pos >= size) return "";
+    let take = n;
+    if (pos + take > size) take = size - pos;
+    fs_handles[h].pos = pos + take;
+    return fs_files[k].substring((int)pos, (int)take);
+}
+
+fn fs_write(h: int, data: string): long {
+    if (!fs_handles.has(h)) {
+        fs_last_error = 6;
+        return 0;
+    }
+    let k = fs_handles[h].key;
+    let pos = (int)fs_handles[h].pos;
+    let cur: string = fs_files.has(k) ? fs_files[k] : "";
+    while (len(cur) < pos) cur += (char)0;
+    let n = len(data);
+    if (pos == len(cur)) {
+        cur += data;
+    } else {
+        let tail_start = pos + n;
+        let tail: string = tail_start < len(cur) ? cur.substring(tail_start, -1) : "";
+        cur = cur.substring(0, pos) + data + tail;
+    }
+    fs_files[k] = cur;
+    fs_handles[h].pos = (long)(pos + n);
+    return (long)n;
+}
+
+fn fs_handle_size(h: int): long {
+    if (!fs_handles.has(h)) return -1;
+    let k = fs_handles[h].key;
+    if (fs_remote.has(k)) return fs_remote[k].size;
+    if (!fs_files.has(k)) return 0;
+    return (long)len(fs_files[k]);
+}
+
+fn fs_handle_path(h: int): string {
+    if (!fs_handles.has(h)) return "";
+    return fs_handles[h].path;
+}
+
+fn fs_tell(h: int): long {
+    if (!fs_handles.has(h)) return -1;
+    return fs_handles[h].pos;
+}
+
+// method: 0 begin, 1 current, 2 end. Returns new position or -1.
+fn fs_seek(h: int, dist: long, method: int): long {
+    if (!fs_handles.has(h)) {
+        fs_last_error = 6;
+        return -1;
+    }
+    let pos = fs_handles[h].pos;
+    if (method == 0) pos = dist;
+    else if (method == 1) pos = pos + dist;
+    else pos = fs_handle_size(h) + dist;
+    if (pos < 0) {
+        fs_last_error = 131;
+        return -1;
+    }
+    fs_handles[h].pos = pos;
+    fs_last_error = 0;
+    return pos;
+}
+
+fn fs_truncate_here(h: int) {
+    if (!fs_handles.has(h)) return;
+    let k = fs_handles[h].key;
+    let pos = (int)fs_handles[h].pos;
+    let cur: string = fs_files.has(k) ? fs_files[k] : "";
+    if (pos < len(cur)) cur = cur.substring(0, pos);
+    while (len(cur) < pos) cur += (char)0;
+    fs_files[k] = cur;
+}
+
+// FindFirstFile pattern such as "C:\\data\\*.txt". Returns a handle or 0.
+fn fs_find_first(pattern: string): int {
+    let raw = fs_norm(pattern);
+    let dir: string = "";
+    let filter: string = raw;
+    let slash = raw.last_index_of("/");
+    if (slash >= 0) {
+        dir = raw.substring(0, slash);
+        filter = raw.substring(slash + 1, -1);
+        if (len(filter) == 0) filter = "*";
+    }
+    let prefix = fs_key(dir);
+    if (len(prefix) > 0) prefix += "/";
+    let st: FsFind;
+    let seen: map[string]bool;
+    for (k, v in fs_files) {
+        if (len(prefix) > 0 && !k.starts_with(prefix)) continue;
+        let rest = k.substring(len(prefix), -1);
+        if (len(rest) == 0) continue;
+        let cut = rest.index_of("/");
+        let name = cut >= 0 ? rest.substring(0, cut) : rest;
+        if (seen.has(name)) continue;
+        seen[name] = true;
+        if (!glob_match(filter, name)) continue;
+        st.names.push(name);
+        if (cut >= 0) {
+            st.attrs.push(0x10);
+            st.sizes.push(0);
+        } else {
+            st.attrs.push(0x20);
+            st.sizes.push((long)len(v));
+        }
+    }
+    for (k, v in fs_dirs) {
+        if (len(prefix) > 0 && !k.starts_with(prefix)) continue;
+        let rest = k.substring(len(prefix), -1);
+        if (len(rest) == 0 || rest.index_of("/") >= 0) continue;
+        if (seen.has(rest)) continue;
+        seen[rest] = true;
+        if (!glob_match(filter, rest)) continue;
+        st.names.push(rest);
+        st.attrs.push(0x10);
+        st.sizes.push(0);
+    }
+    if (len(st.names) == 0) {
+        fs_last_error = 2;
+        return 0;
+    }
+    st.index = 0;
+    let h = fs_next_handle;
+    fs_next_handle += 4;
+    fs_finds[h] = st;
+    fs_last_error = 0;
+    return h;
+}
+
+// Index of the next entry for a find handle, or -1 when done.
+fn fs_find_next(h: int): int {
+    if (!fs_finds.has(h)) {
+        fs_last_error = 6;
+        return -1;
+    }
+    let i = fs_finds[h].index;
+    if (i >= len(fs_finds[h].names)) {
+        fs_last_error = 18;
+        return -1;
+    }
+    fs_finds[h].index = i + 1;
+    fs_last_error = 0;
+    return i;
+}
+
+fn fs_find_name(h: int, i: int): string {
+    return fs_finds[h].names[i];
+}
+
+fn fs_find_attr(h: int, i: int): unsigned int {
+    return fs_finds[h].attrs[i];
+}
+
+fn fs_find_size(h: int, i: int): long {
+    return fs_finds[h].sizes[i];
+}
+
+fn fs_find_close(h: int): bool {
+    if (!fs_finds.has(h)) return false;
+    fs_finds.remove(h);
+    return true;
+}
+
+// ------------------------------------------------------------ saves
+// Files the program writes outlive the run: they are kept in one bundle beside
+// the package (<package>.save) and seeded again on the next start.
+// Bundle: "NXSAVE1\n", then per file a u32 key length, the key, a u32 data
+// length and the data.
+
+let SAVE_PATH: string = "";
+let SAVE_KEYS: map[string]bool;
+let SAVE_DIRTY: bool = false;
+let SAVE_AT: float = 0.0;
+
+fn save_mark(k: string) {
+    if (len(k) == 0) return;
+    SAVE_KEYS[k] = true;
+    SAVE_DIRTY = true;
+}
+
+fn save_u32(n: int): string {
+    let s: string = "";
+    s += (char)(n & 255);
+    s += (char)((n >> 8) & 255);
+    s += (char)((n >> 16) & 255);
+    s += (char)((n >> 24) & 255);
+    return s;
+}
+
+fn save_rd32(s: *string, at: int): int {
+    let r = 0;
+    for (i, 4) r = r | ((((int)(*s)[at + i]) & 255) << (8 * i));
+    return r;
+}
+
+fn save_load() {
+    SAVE_KEYS.clear();
+    SAVE_DIRTY = false;
+    if (len(SAVE_PATH) == 0) return;
+    let ok = false;
+    let data = host_read_save(SAVE_PATH, &ok);
+    if (!ok || !data.starts_with("NXSAVE1\n")) return;
+    let at = 8;
+    let n = len(data);
+    let count = 0;
+    while (at + 4 <= n) {
+        let kl = save_rd32(&data, at);
+        at += 4;
+        if (kl <= 0 || at + kl + 4 > n) break;
+        let k = data.substring(at, kl);
+        at += kl;
+        let dl = save_rd32(&data, at);
+        at += 4;
+        if (dl < 0 || at + dl > n) break;
+        fs_files[k] = data.substring(at, dl);
+        fs_mark_parents(k);
+        SAVE_KEYS[k] = true;
+        at += dl;
+        count += 1;
+    }
+    if (count > 0) con_log("[save] restored " + (string)count + " file(s) from " + SAVE_PATH);
+}
+
+// Write the bundle when something changed, at most once a second unless forced.
+fn save_flush(force: bool) {
+    if (!SAVE_DIRTY || len(SAVE_PATH) == 0) return;
+    let now = now_ms();
+    if (!force && now - SAVE_AT < 1000.0) return;
+    SAVE_AT = now;
+    SAVE_DIRTY = false;
+    let out: string = "NXSAVE1\n";
+    for (k in SAVE_KEYS.keys()) {
+        if (!fs_files.has(k)) continue;
+        out += save_u32(len(k));
+        out += k;
+        out += save_u32(len(fs_files[k]));
+        out += fs_files[k];
+    }
+    if (!host_write_save(SAVE_PATH, out)) con_log("[save] cannot write " + SAVE_PATH);
+}

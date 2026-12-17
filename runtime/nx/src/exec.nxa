@@ -1,0 +1,956 @@
+// Instruction dispatch: prefixes, the one-byte map and the 0F map.
+
+fn branch_to(t: unsigned long) {
+    RIP = t & AMASK;
+}
+
+fn rel_branch(disp: unsigned long) {
+    RIP = (RIP + disp) & AMASK;
+}
+
+let SAW_RET: int = 0;
+
+fn cpu_step() {
+    if (SAW_RET == 0 && RIP == 0x403816) {
+        SAW_RET = 1;
+        con_log("[1080] eax=" + hex(R[0]) + "\n");
+    }
+    INSN_START = RIP;
+    d_66 = false;
+    d_adsz = X64 ? 8 : 4;
+    d_rex = 0;
+    d_rep = 0;
+    d_seg = 0;
+    let op = (int)f8();
+    while (true) {
+        if (op == 0x66) d_66 = true;
+        else if (op == 0x67) d_adsz = X64 ? 4 : 2;
+        else if (op == 0xf2 || op == 0xf3) d_rep = op;
+        else if (op == 0x64) d_seg = 4;
+        else if (op == 0x65) d_seg = 5;
+        else if (op == 0xf0 || op == 0x2e || op == 0x36 || op == 0x3e || op == 0x26) {}
+        else break;
+        op = (int)f8();
+    }
+    if (X64 && op >= 0x40 && op <= 0x4f) {
+        d_rex = op;
+        op = (int)f8();
+    }
+    d_opsz = (d_rex & 8) != 0 ? 8 : (d_66 ? 2 : 4);
+    STEPS += 1;
+    if (op == 0x0f) exec_0f((int)f8()); else exec_1(op);
+    if (CPU_STOP == STOP_FAULT || CPU_STOP == STOP_BADOP) RIP = INSN_START;
+}
+
+fn reg_lo3(op: int): int {
+    return (op & 7) | ((d_rex & 1) << 3);
+}
+
+fn exec_1(op: int) {
+    let sz = d_opsz;
+    if (op < 0x40 && (op & 7) < 6) {
+        let aop = op >> 3;
+        let form = op & 7;
+        if (form == 0 || form == 1) {
+            let s = form == 0 ? 1 : sz;
+            modrm(0);
+            let r = alu(aop, rrm(s), rreg(m_reg, s), s);
+            if (aop != 7) wrm(s, r);
+        } else if (form == 2 || form == 3) {
+            let s = form == 2 ? 1 : sz;
+            modrm(0);
+            let r = alu(aop, rreg(m_reg, s), rrm(s), s);
+            if (aop != 7) wreg(m_reg, s, r);
+        } else if (form == 4) {
+            let r = alu(aop, R[0], f8(), 1);
+            if (aop != 7) wreg(0, 1, r);
+        } else {
+            let r = alu(aop, R[0], fimm(sz), sz);
+            if (aop != 7) wreg(0, sz, r);
+        }
+        return;
+    }
+    if (op >= 0x50 && op <= 0x57) {
+        push(R[reg_lo3(op)], stack_sz());
+        return;
+    }
+    if (op >= 0x58 && op <= 0x5f) {
+        let s = stack_sz();
+        let v = pop(s);
+        wreg(reg_lo3(op), s, v);
+        return;
+    }
+    if (op >= 0x40 && op <= 0x4f) {
+        // 32-bit mode only (REX in 64-bit mode)
+        let i = op & 7;
+        wreg(i, sz, inc_dec(rreg(i, sz), sz, op >= 0x48));
+        return;
+    }
+    if (op >= 0x70 && op <= 0x7f) {
+        let d = sx8(f8());
+        if (cond(op & 15)) rel_branch(d);
+        return;
+    }
+    if (op >= 0x91 && op <= 0x97) {
+        let i = reg_lo3(op);
+        let t = rreg(i, sz);
+        wreg(i, sz, rreg(0, sz));
+        wreg(0, sz, t);
+        return;
+    }
+    if (op >= 0xb0 && op <= 0xb7) {
+        wreg(reg_lo3(op), 1, f8());
+        return;
+    }
+    if (op >= 0xb8 && op <= 0xbf) {
+        let v: unsigned long = 0;
+        if (sz == 8) v = f64(); else v = fimm(sz);
+        wreg(reg_lo3(op), sz, v);
+        return;
+    }
+    if (op >= 0xd8 && op <= 0xdf) {
+        fpu_exec(op);
+        return;
+    }
+    switch (op) {
+        case 0x06:
+        case 0x0e:
+        case 0x16:
+        case 0x1e:
+            push(op == 0x0e ? 0x23 : 0x2b, stack_sz());
+            return;
+        
+        case 0x07:
+        case 0x17:
+        case 0x1f:
+            pop(stack_sz());
+            return;
+        
+        case 0x27:
+            daa_das(false);
+            return;
+        
+        case 0x2f:
+            daa_das(true);
+            return;
+        
+        case 0x37:
+            aaa_aas(false);
+            return;
+        
+        case 0x3f:
+            aaa_aas(true);
+            return;
+        
+        case 0x60:
+            let sp = R[4];
+            let s = d_66 ? 2 : 4;
+            push(R[0], s);
+            push(R[1], s);
+            push(R[2], s);
+            push(R[3], s);
+            push(sp, s);
+            push(R[5], s);
+            push(R[6], s);
+            push(R[7], s);
+            return;
+        
+        case 0x61:
+            let s = d_66 ? 2 : 4;
+            wreg(7, s, pop(s));
+            wreg(6, s, pop(s));
+            wreg(5, s, pop(s));
+            pop(s);
+            wreg(3, s, pop(s));
+            wreg(2, s, pop(s));
+            wreg(1, s, pop(s));
+            wreg(0, s, pop(s));
+            return;
+        
+        case 0x63:
+            if (!X64) {
+                cpu_badop("arpl");
+                return;
+            }
+            modrm(0);
+            if (sz == 8) wreg(m_reg, 8, sx32(rrm(4)));
+            else wreg(m_reg, sz, rrm(sz));
+            return;
+        
+        case 0x68:
+            let v = d_66 ? f16() : (X64 ? sx32(f32()) : f32());
+            push(v, stack_sz());
+            return;
+        
+        case 0x6a:
+            push(sx8(f8()), stack_sz());
+            return;
+        
+        case 0x69:
+            modrm(fimm_len(sz));
+            let a = rrm(sz);
+            let b = fimm(sz);
+            wreg(m_reg, sz, imul2(a, b, sz));
+            return;
+        
+        case 0x6b:
+            modrm(1);
+            let a = rrm(sz);
+            let b = sx8(f8());
+            wreg(m_reg, sz, imul2(a, b, sz));
+            return;
+        
+        case 0x80:
+        case 0x82:
+            modrm(1);
+            let aop = m_reg & 7;
+            let r = alu(aop, rrm(1), f8(), 1);
+            if (aop != 7) wrm(1, r);
+            return;
+        
+        case 0x81:
+            modrm(fimm_len(sz));
+            let aop = m_reg & 7;
+            let a = rrm(sz);
+            let r = alu(aop, a, fimm(sz), sz);
+            if (aop != 7) wrm(sz, r);
+            return;
+        
+        case 0x83:
+            modrm(1);
+            let aop = m_reg & 7;
+            let a = rrm(sz);
+            let r = alu(aop, a, sx8(f8()), sz);
+            if (aop != 7) wrm(sz, r);
+            return;
+        
+        case 0x84:
+            modrm(0);
+            alu(4, rrm(1), rreg(m_reg, 1), 1);
+            return;
+        
+        case 0x85:
+            modrm(0);
+            alu(4, rrm(sz), rreg(m_reg, sz), sz);
+            return;
+        
+        case 0x86:
+            modrm(0);
+            let a = rrm(1);
+            let b = rreg(m_reg, 1);
+            wrm(1, b);
+            wreg(m_reg, 1, a);
+            return;
+        
+        case 0x87:
+            modrm(0);
+            let a = rrm(sz);
+            let b = rreg(m_reg, sz);
+            wrm(sz, b);
+            wreg(m_reg, sz, a);
+            return;
+        
+        case 0x88:
+            modrm(0);
+            wrm(1, rreg(m_reg, 1));
+            return;
+        
+        case 0x89:
+            modrm(0);
+            wrm(sz, rreg(m_reg, sz));
+            return;
+        
+        case 0x8a:
+            modrm(0);
+            wreg(m_reg, 1, rrm(1));
+            return;
+        
+        case 0x8b:
+            modrm(0);
+            wreg(m_reg, sz, rrm(sz));
+            return;
+        
+        case 0x8c:
+            modrm(0);
+            let sr = m_reg & 7;
+            let v: unsigned long = 0x2b;
+            if (sr == 1) v = X64 ? 0x33 : 0x23;
+            else if (sr == 4) v = 0x53;
+            if (m_isreg) wreg(m_rm, sz == 8 ? 8 : (sz == 2 ? 2 : 4), v); else wrn(m_ea, 2, v);
+            return;
+        
+        case 0x8d:
+            let seg = d_seg;
+            d_seg = 0;
+            modrm(0);
+            d_seg = seg;
+            if (m_isreg) {
+                cpu_badop("lea reg");
+                return;
+            }
+            wreg(m_reg, sz, m_ea);
+            return;
+        
+        case 0x8e:
+            modrm(0);
+            return;
+        
+        case 0x8f:
+            let s = stack_sz();
+            let v = pop(s);
+            modrm(0);
+            wrm(s, v);
+            return;
+        
+        case 0x90:
+            if ((d_rex & 1) != 0) {
+                let t = rreg(8, sz);
+                wreg(8, sz, rreg(0, sz));
+                wreg(0, sz, t);
+            }
+            return;
+        
+        case 0x98:
+            if (sz == 2) wreg(0, 2, sx8(R[0]));
+            else if (sz == 4) wreg(0, 4, sx16(R[0]));
+            else R[0] = sx32(R[0]);
+            return;
+        
+        case 0x99:
+            let neg = (R[0] & sbit(sz)) != 0;
+            wreg(2, sz, neg ? 0xffffffffffffffff : (unsigned long)0);
+            return;
+        
+        case 0x9b:
+            return;
+        
+        case 0x9c:
+            push(get_eflags(), stack_sz());
+            return;
+        
+        case 0x9d:
+            let s = stack_sz();
+            set_eflags(pop(s), s);
+            return;
+        
+        case 0x9e:
+            let ah = (unsigned int)((R[0] >> 8) & 0xd5);
+            FL = (FL & ~(unsigned int)0xd5) | ah;
+            return;
+        
+        case 0x9f:
+            let v = (unsigned long)((FL & 0xd5) | 2);
+            R[0] = (R[0] & 0xffffffffffff00ff) | (v << 8);
+            return;
+        
+        case 0xa0:
+        case 0xa1:
+        case 0xa2:
+        case 0xa3:
+            let a: unsigned long = 0;
+            if (d_adsz == 8) a = f64();
+            else if (d_adsz == 4) a = f32();
+            else a = f16();
+            a = (a + src_seg_base()) & AMASK;
+            let s = (op & 1) == 0 ? 1 : sz;
+            if (op < 0xa2) wreg(0, s, rdn(a, s)); else wrn(a, s, R[0]);
+            return;
+        
+        case 0xa4:
+            string_op(0, 1);
+            return;
+        
+        case 0xa5:
+            string_op(0, sz);
+            return;
+        
+        case 0xa6:
+            string_op(1, 1);
+            return;
+        
+        case 0xa7:
+            string_op(1, sz);
+            return;
+        
+        case 0xa8:
+            alu(4, R[0], f8(), 1);
+            return;
+        
+        case 0xa9:
+            alu(4, R[0], fimm(sz), sz);
+            return;
+        
+        case 0xaa:
+            string_op(2, 1);
+            return;
+        
+        case 0xab:
+            string_op(2, sz);
+            return;
+        
+        case 0xac:
+            string_op(3, 1);
+            return;
+        
+        case 0xad:
+            string_op(3, sz);
+            return;
+        
+        case 0xae:
+            string_op(4, 1);
+            return;
+        
+        case 0xaf:
+            string_op(4, sz);
+            return;
+        
+        case 0xc0:
+        case 0xc1:
+            let s = op == 0xc0 ? 1 : sz;
+            modrm(1);
+            let v = rrm(s);
+            let c = f8();
+            wrm(s, shift_op(m_reg & 7, v, c, s));
+            return;
+        
+        case 0xd0:
+        case 0xd1:
+        case 0xd2:
+        case 0xd3:
+            let s = (op & 1) == 0 ? 1 : sz;
+            modrm(0);
+            let c: unsigned long = op < 0xd2 ? (unsigned long)1 : (R[1] & 0xff);
+            wrm(s, shift_op(m_reg & 7, rrm(s), c, s));
+            return;
+        
+        case 0xc2:
+            let n = f16();
+            branch_to(pop_ptr());
+            R[4] = (R[4] + n) & AMASK;
+            return;
+        
+        case 0xc3:
+            branch_to(pop_ptr());
+            return;
+        
+        case 0xc6:
+            modrm(1);
+            wrm(1, f8());
+            return;
+        
+        case 0xc7:
+            modrm(fimm_len(sz));
+            wrm(sz, fimm(sz));
+            return;
+        
+        case 0xc8:
+            let size = f16();
+            let level = (int)(f8() & 31);
+            let s = stack_sz();
+            push(R[5], s);
+            let frame = R[4];
+            if (level > 0) {
+                for (i, level - 1) {
+                    R[5] = (R[5] - (unsigned long)s) & AMASK;
+                    push(rdn(R[5], s), s);
+                }
+                push(frame, s);
+            }
+            R[5] = frame;
+            R[4] = (R[4] - size) & AMASK;
+            return;
+        
+        case 0xc9:
+            R[4] = R[5];
+            let s = stack_sz();
+            wreg(5, s, pop(s));
+            return;
+        
+        case 0xcc:
+            cpu_raise(0x80000003, INSN_START);
+            return;
+        
+        case 0xcd:
+            let n = f8();
+            if (n == 0x29) {
+                CPU_STOP = STOP_EXIT;
+                CPU_MSG = "__fastfail(" + (string)(R[1] & 0xffffffff) + ")";
+                return;
+            }
+            if (n == 3) {
+                cpu_raise(0x80000003, INSN_START);
+                return;
+            }
+            cpu_badop("int " + hex(n));
+            return;
+        
+        case 0xd4:
+            let base = f8();
+            if (base == 0) {
+                cpu_raise(0xc0000094, INSN_START);
+                return;
+            }
+            let al = R[0] & 0xff;
+            let v = ((al / base) << 8) | (al % base);
+            wreg(0, 2, v);
+            setszp(v & 0xff, 1);
+            return;
+        
+        case 0xd5:
+            let base = f8();
+            let v = ((R[0] & 0xff) + ((R[0] >> 8) & 0xff) * base) & 0xff;
+            wreg(0, 2, v);
+            setszp(v, 1);
+            return;
+        
+        case 0xd6:
+            wreg(0, 1, (FL & F_CF) != 0 ? 0xff : 0);
+            return;
+        
+        case 0xd7:
+            let a = (areg(3) + (R[0] & 0xff) + src_seg_base()) & AMASK;
+            if (d_adsz == 4) a = (areg(3) + (R[0] & 0xff)) & 0xffffffff;
+            wreg(0, 1, (unsigned long)rd8(a));
+            return;
+        
+        case 0xe0:
+        case 0xe1:
+        case 0xe2:
+            let d = sx8(f8());
+            let c = areg(1) - 1;
+            set_areg(1, c);
+            let nz = (c & szmask(d_adsz)) != 0;
+            let take = nz;
+            if (op == 0xe0) take = nz && (FL & F_ZF) == 0;
+            if (op == 0xe1) take = nz && (FL & F_ZF) != 0;
+            if (take) rel_branch(d);
+            return;
+        
+        case 0xe3:
+            let d = sx8(f8());
+            if (areg(1) == 0) rel_branch(d);
+            return;
+        
+        case 0xe8:
+            let d = sx32(f32());
+            push_ptr(RIP);
+            rel_branch(d);
+            return;
+        
+        case 0xe9:
+            let d = sx32(f32());
+            rel_branch(d);
+            return;
+        
+        case 0xeb:
+            let d = sx8(f8());
+            rel_branch(d);
+            return;
+        
+        case 0xf4:
+            CPU_STOP = STOP_EXIT;
+            CPU_MSG = "hlt";
+            return;
+        
+        case 0xf5:
+            FL ^= F_CF;
+            return;
+        
+        case 0xf6:
+        case 0xf7:
+            let s = op == 0xf6 ? 1 : sz;
+            let sub = 0;
+            // peek reg field to know whether an immediate follows (TEST)
+            let mb = rd8(RIP);
+            sub = (int)((mb >> 3) & 7);
+            modrm(sub < 2 ? fimm_len(s) : 0);
+            let v = rrm(s);
+            if (sub == 0 || sub == 1) {
+                alu(4, v, fimm(s), s);
+            } else if (sub == 2) {
+                wrm(s, ~v);
+            } else if (sub == 3) {
+                let m = szmask(s);
+                let r = ((unsigned long)0 - v) & m;
+                setf(r, s, (v & m) != 0, (v & m) == sbit(s), v ^ r);
+                wrm(s, r);
+            } else if (sub == 4) {
+                do_mul(s, v);
+            } else if (sub == 5) {
+                do_imul1(s, v);
+            } else {
+                if (!do_div(s, v, sub == 7)) cpu_raise(v == 0 ? 0xc0000094 : 0xc0000095, INSN_START);
+            }
+            return;
+        
+        case 0xf8:
+            FL &= ~(unsigned int)F_CF;
+            return;
+        
+        case 0xf9:
+            FL |= F_CF;
+            return;
+        
+        case 0xfa:
+        case 0xfb:
+            return;
+        
+        case 0xfc:
+            FL &= ~(unsigned int)F_DF;
+            return;
+        
+        case 0xfd:
+            FL |= F_DF;
+            return;
+        
+        case 0xfe:
+            modrm(0);
+            let sub = m_reg & 7;
+            if (sub > 1) {
+                cpu_badop("FE /" + (string)sub);
+                return;
+            }
+            wrm(1, inc_dec(rrm(1), 1, sub == 1));
+            return;
+        
+        case 0xff:
+            modrm(0);
+            let sub = m_reg & 7;
+            if (sub == 0 || sub == 1) {
+                wrm(sz, inc_dec(rrm(sz), sz, sub == 1));
+            } else if (sub == 2) {
+                let t = X64 ? rrm(8) : rrm(4);
+                if (CPU_STOP != STOP_NONE) return;
+                push_ptr(RIP);
+                branch_to(t);
+            } else if (sub == 4) {
+                let t = X64 ? rrm(8) : rrm(4);
+                if (CPU_STOP != STOP_NONE) return;
+                branch_to(t);
+            } else if (sub == 6) {
+                let s = stack_sz();
+                push(rrm(s), s);
+            } else {
+                cpu_badop("far call/jmp");
+            }
+            return;
+        
+        default:
+            cpu_badop("opcode " + hex((unsigned long)op));
+        
+    }
+}
+
+fn daa_das(sub: bool) {
+    let al = R[0] & 0xff;
+    let oldcf = (FL & F_CF) != 0;
+    let newcf = false;
+    let af = (FL & F_AF) != 0;
+    if ((al & 0xf) > 9 || af) {
+        if (sub) al = (al - 6) & 0xff; else al = (al + 6) & 0xff;
+        newcf = oldcf || (sub ? (R[0] & 0xff) < 6 : (R[0] & 0xff) > 0xf9);
+        af = true;
+    }
+    let orig = R[0] & 0xff;
+    if (orig > 0x99 || oldcf) {
+        if (sub) al = (al - 0x60) & 0xff; else al = (al + 0x60) & 0xff;
+        newcf = true;
+    }
+    wreg(0, 1, al);
+    setf(al, 1, newcf, false, af ? 0x10 : 0);
+}
+
+fn aaa_aas(sub: bool) {
+    let al = R[0] & 0xff;
+    if ((al & 0xf) > 9 || (FL & F_AF) != 0) {
+        let ax = R[0] & 0xffff;
+        if (sub) {
+            ax = (ax - 6) & 0xffff;
+            ax = (ax - 0x100) & 0xffff;
+        } else {
+            ax = (ax + 0x106) & 0xffff;
+        }
+        wreg(0, 2, ax & 0xff0f);
+        FL |= F_AF | F_CF;
+    } else {
+        wreg(0, 1, al & 0x0f);
+        FL &= ~(unsigned int)(F_AF | F_CF);
+    }
+}
+
+fn exec_0f(op: int) {
+    let sz = d_opsz;
+    if (op >= 0x80 && op <= 0x8f) {
+        let d = sx32(f32());
+        if (cond(op & 15)) rel_branch(d);
+        return;
+    }
+    if (op >= 0x40 && op <= 0x4f) {
+        modrm(0);
+        let v = rrm(sz);
+        if (cond(op & 15)) wreg(m_reg, sz, v);
+        else if (sz == 4) R[m_reg] &= 0xffffffff;
+        return;
+    }
+    if (op >= 0x90 && op <= 0x9f) {
+        modrm(0);
+        wrm(1, cond(op & 15) ? 1 : 0);
+        return;
+    }
+    if (op >= 0xc8 && op <= 0xcf) {
+        let i = reg_lo3(op);
+        wreg(i, sz == 8 ? 8 : 4, bswap(rreg(i, sz == 8 ? 8 : 4), sz == 8 ? 8 : 4));
+        return;
+    }
+    switch (op) {
+        case 0x01:
+            let b = rd8(RIP);
+            if (b == 0xd0) {
+                RIP += 1;
+                R[0] = 0x3;
+                R[2] = 0;
+                return;
+            }
+            if (b == 0xf9) {
+                RIP += 1;
+                let t = (unsigned long)STEPS * 4;
+                R[0] = t & 0xffffffff;
+                R[2] = t >> 32;
+                R[1] = 0;
+                return;
+            }
+            cpu_badop("0F 01");
+            return;
+        
+        case 0x0b:
+            cpu_raise(0xc000001d, INSN_START);
+            return;
+        
+        case 0x0d:
+        case 0x18:
+        case 0x19:
+        case 0x1a:
+        case 0x1b:
+        case 0x1c:
+        case 0x1d:
+        case 0x1e:
+        case 0x1f:
+            modrm(0);
+            return;
+        
+        case 0x31:
+            let t = (unsigned long)STEPS * 4;
+            R[0] = t & 0xffffffff;
+            R[2] = t >> 32;
+            return;
+        
+        case 0x77:
+            fpu_emms();
+            return;
+        
+        case 0xa2:
+            do_cpuid();
+            return;
+        
+        case 0xa3:
+        case 0xab:
+        case 0xb3:
+        case 0xbb:
+            modrm(0);
+            let kind = 0;
+            if (op == 0xab) kind = 1;
+            else if (op == 0xb3) kind = 2;
+            else if (op == 0xbb) kind = 3;
+            bit_op(kind, sz, rreg(m_reg, sz), true);
+            return;
+        
+        case 0xba:
+            modrm(1);
+            let sub = m_reg & 7;
+            let b = f8();
+            if (sub < 4) {
+                cpu_badop("0F BA /" + (string)sub);
+                return;
+            }
+            bit_op(sub - 4, sz, b, false);
+            return;
+        
+        case 0xa4:
+        case 0xac:
+            modrm(1);
+            let c = f8();
+            wrm(sz, shxd(op == 0xa4, rrm(sz), rreg(m_reg, sz), c, sz));
+            return;
+        
+        case 0xa5:
+        case 0xad:
+            modrm(0);
+            wrm(sz, shxd(op == 0xa5, rrm(sz), rreg(m_reg, sz), R[1] & 0xff, sz));
+            return;
+        
+        case 0xae:
+            group15();
+            return;
+        
+        case 0xaf:
+            modrm(0);
+            wreg(m_reg, sz, imul2(rreg(m_reg, sz), rrm(sz), sz));
+            return;
+        
+        case 0xb0:
+        case 0xb1:
+            let s = op == 0xb0 ? 1 : sz;
+            modrm(0);
+            let dst = rrm(s);
+            alu(7, R[0], dst, s);
+            if ((FL & F_ZF) != 0) {
+                wrm(s, rreg(m_reg, s));
+            } else {
+                if (!m_isreg) wrm(s, dst);
+                wreg(0, s, dst);
+            }
+            return;
+        
+        case 0xb6:
+        case 0xb7:
+            modrm(0);
+            wreg(m_reg, sz, rrm(op == 0xb6 ? 1 : 2));
+            return;
+        
+        case 0xbe:
+        case 0xbf:
+            modrm(0);
+            let v = op == 0xbe ? sx8(rrm(1)) : sx16(rrm(2));
+            wreg(m_reg, sz, v);
+            return;
+        
+        case 0xb8:
+            if (d_rep != 0xf3) {
+                cpu_badop("jmpe");
+                return;
+            }
+            modrm(0);
+            let v = rrm(sz);
+            let r = popcnt(v);
+            wreg(m_reg, sz, r);
+            FL &= ~(unsigned int)F_ARITH;
+            if (v == 0) FL |= F_ZF;
+            return;
+        
+        case 0xbc:
+        case 0xbd:
+            modrm(0);
+            let v = rrm(sz);
+            if (v == 0) {
+                FL |= F_ZF;
+                return;
+            }
+            FL &= ~(unsigned int)F_ZF;
+            let r = op == 0xbc ? bsf(v) : bsr(v);
+            wreg(m_reg, sz, (unsigned long)r);
+            return;
+        
+        case 0xc0:
+        case 0xc1:
+            let s = op == 0xc0 ? 1 : sz;
+            modrm(0);
+            let dst = rrm(s);
+            let src = rreg(m_reg, s);
+            let r = alu(0, dst, src, s);
+            wreg(m_reg, s, dst);
+            wrm(s, r);
+            return;
+        
+        case 0xc3:
+            modrm(0);
+            wrm(sz == 8 ? 8 : 4, rreg(m_reg, sz == 8 ? 8 : 4));
+            return;
+        
+        case 0xc7:
+            modrm(0);
+            let sub = m_reg & 7;
+            if (sub == 1 && !m_isreg) {
+                if (sz == 8) {
+                    let lo = rd64(m_ea);
+                    let hi = rd64(m_ea + 8);
+                    if (lo == R[0] && hi == R[2]) {
+                        wr64(m_ea, R[3]);
+                        wr64(m_ea + 8, R[1]);
+                        FL |= F_ZF;
+                    } else {
+                        R[0] = lo;
+                        R[2] = hi;
+                        FL &= ~(unsigned int)F_ZF;
+                    }
+                } else {
+                    let v = rd64(m_ea);
+                    let cmp = (R[0] & 0xffffffff) | ((R[2] & 0xffffffff) << 32);
+                    if (v == cmp) {
+                        wr64(m_ea, (R[3] & 0xffffffff) | ((R[1] & 0xffffffff) << 32));
+                        FL |= F_ZF;
+                    } else {
+                        R[0] = v & 0xffffffff;
+                        R[2] = v >> 32;
+                        FL &= ~(unsigned int)F_ZF;
+                    }
+                }
+                return;
+            }
+            if ((sub == 6 || sub == 7) && m_isreg) {
+                wreg(m_rm, sz, rng_next());
+                FL = (FL & ~(unsigned int)F_ARITH) | F_CF;
+                return;
+            }
+            cpu_badop("0F C7 /" + (string)sub);
+            return;
+        
+        case 0x38:
+            exec_0f38((int)f8());
+            return;
+        
+        case 0x3a:
+            exec_0f3a((int)f8());
+            return;
+        
+        default:
+            if (sse_is_op(op)) {
+                sse_exec(op);
+                return;
+            }
+            cpu_badop("0F " + hex((unsigned long)op));
+        
+    }
+}
+
+let rng_state: unsigned long = 0x9e3779b97f4a7c15;
+
+fn rng_next(): unsigned long {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+    return rng_state;
+}
+
+fn group15() {
+    let b = rd8(RIP);
+    if ((b >> 6) == 3) {
+        // lfence / mfence / sfence
+        RIP += 1;
+        return;
+    }
+    modrm(0);
+    let sub = m_reg & 7;
+    if (sub == 0) {
+        fxsave(m_ea);
+    } else if (sub == 1) {
+        fxrstor(m_ea);
+    } else if (sub == 2) {
+        MXCSR = rd32(m_ea);
+    } else if (sub == 3) {
+        wr32(m_ea, MXCSR);
+    } else if (sub == 7) {
+        return;
+    } else {
+        cpu_badop("0F AE /" + (string)sub);
+    }
+}

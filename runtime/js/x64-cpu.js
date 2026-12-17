@@ -2527,6 +2527,30 @@ export class X64CPU {
         }
         return;
       }
+      // MOVLPS/MOVHPS (0F 12/13/16/17). Clang stores float pairs with these.
+      if (op2 === 0x12 || op2 === 0x13 || op2 === 0x16 || op2 === 0x17) {
+        const m = this.modRM(rex);
+        const dst = this.xmm[m.reg & 15];
+        const high = op2 === 0x16 || op2 === 0x17;
+        const store = op2 === 0x13 || op2 === 0x17;
+        if (m.isReg) {
+          const src = this.xmm[m.rm & 15];
+          if (op2 === 0x12) {
+            for (let i = 0; i < 8; i++) dst[i] = src[i + 8];
+          } else if (op2 === 0x16) {
+            for (let i = 0; i < 8; i++) dst[i + 8] = src[i];
+          }
+        } else {
+          const ea = this.effectiveAddr(m);
+          const off = high ? 8 : 0;
+          if (store) {
+            for (let i = 0; i < 8; i++) this.writeU8(ea + i, dst[off + i]);
+          } else {
+            for (let i = 0; i < 8; i++) dst[off + i] = this.readU8(ea + i);
+          }
+        }
+        return;
+      }
       // SSE/MMX moves: MOVUPS/MOVAPS/MOVDQA/MOVDQU/MOVQ (0x6F/0x7F)
       if (op2 === 0x10 || op2 === 0x11 || op2 === 0x28 || op2 === 0x29 ||
           op2 === 0x6f || op2 === 0x7f || op2 === 0x6e || op2 === 0x7e || op2 === 0xd6) {
@@ -3072,6 +3096,106 @@ export class X64CPU {
           const fill = pass ? 0xff : 0;
           for (let i = 0; i < 4; i++) this.xmm[xmm][i] = fill;
         }
+        return;
+      }
+      // Packed ADDPS/MULPS/SUBPS/DIVPS. Scalar forms are handled above.
+      if (!repZ && !sseScalar && (op2 === 0x58 || op2 === 0x59 || op2 === 0x5c || op2 === 0x5e)) {
+        const m = this.modRM(rex);
+        const dst = this.xmm[m.reg & 15];
+        const src = new Uint8Array(16);
+        if (m.isReg) src.set(this.xmm[m.rm & 15]);
+        else {
+          const ea = this.effectiveAddr(m);
+          for (let i = 0; i < 16; i++) src[i] = this.readU8(ea + i);
+        }
+        const dd = new DataView(dst.buffer, dst.byteOffset, 16);
+        const sd = new DataView(src.buffer, src.byteOffset, 16);
+        for (let lane = 0; lane < 4; lane++) {
+          const a = dd.getFloat32(lane * 4, true);
+          const b = sd.getFloat32(lane * 4, true);
+          let r = a;
+          if (op2 === 0x58) r = a + b;
+          else if (op2 === 0x59) r = a * b;
+          else if (op2 === 0x5c) r = a - b;
+          else r = b === 0 ? NaN : a / b;
+          dd.setFloat32(lane * 4, r, true);
+        }
+        return;
+      }
+      // CVTDQ2PS — four int32 lanes to float32.
+      if (op2 === 0x5b && !repZ && !sseScalar) {
+        const m = this.modRM(rex);
+        const dst = this.xmm[m.reg & 15];
+        const src = new Uint8Array(16);
+        if (m.isReg) src.set(this.xmm[m.rm & 15]);
+        else {
+          const ea = this.effectiveAddr(m);
+          for (let i = 0; i < 16; i++) src[i] = this.readU8(ea + i);
+        }
+        const sd = new DataView(src.buffer, src.byteOffset, 16);
+        const dd = new DataView(dst.buffer, dst.byteOffset, 16);
+        for (let lane = 0; lane < 4; lane++) dd.setFloat32(lane * 4, sd.getInt32(lane * 4, true), true);
+        return;
+      }
+      // CMPPS — four-lane compare, ib predicate, all-ones or zero mask.
+      if (op2 === 0xc2 && !repZ && !sseScalar) {
+        const m = this.modRM(rex);
+        const pred = this.readU8(this.rip++) & 7;
+        const dst = this.xmm[m.reg & 15];
+        const src = new Uint8Array(16);
+        if (m.isReg) src.set(this.xmm[m.rm & 15]);
+        else {
+          const ea = this.effectiveAddr(m);
+          for (let i = 0; i < 16; i++) src[i] = this.readU8(ea + i);
+        }
+        const dd = new DataView(dst.buffer, dst.byteOffset, 16);
+        const sd = new DataView(src.buffer, src.byteOffset, 16);
+        for (let lane = 0; lane < 4; lane++) {
+          const a = dd.getFloat32(lane * 4, true);
+          const b = sd.getFloat32(lane * 4, true);
+          const unordered = Number.isNaN(a) || Number.isNaN(b);
+          let pass = false;
+          switch (pred) {
+            case 0: pass = !unordered && a === b; break;
+            case 1: pass = !unordered && a < b; break;
+            case 2: pass = !unordered && a <= b; break;
+            case 3: pass = unordered; break;
+            case 4: pass = unordered || a !== b; break;
+            case 5: pass = unordered || a >= b; break;
+            case 6: pass = unordered || a > b; break;
+            default: pass = !unordered; break;
+          }
+          const fill = pass ? 0xff : 0;
+          dst[lane * 4] = fill;
+          dst[lane * 4 + 1] = fill;
+          dst[lane * 4 + 2] = fill;
+          dst[lane * 4 + 3] = fill;
+        }
+        return;
+      }
+      // SHUFPS — low two lanes from dest, high two from src, selected by ib.
+      if (op2 === 0xc6 && !operandSize16 && !repZ && !sseScalar) {
+        const m = this.modRM(rex);
+        const imm = this.readU8(this.rip++) & 0xff;
+        const dst = this.xmm[m.reg & 15];
+        const src = new Uint8Array(16);
+        if (m.isReg) src.set(this.xmm[m.rm & 15]);
+        else {
+          const ea = this.effectiveAddr(m);
+          for (let i = 0; i < 16; i++) src[i] = this.readU8(ea + i);
+        }
+        const prev = new Uint8Array(dst);
+        const take = (bytes, lane, at) => {
+          const o = (lane & 3) * 4;
+          dst[at] = bytes[o];
+          dst[at + 1] = bytes[o + 1];
+          dst[at + 2] = bytes[o + 2];
+          dst[at + 3] = bytes[o + 3];
+        };
+        take(prev, imm, 0);
+        take(prev, imm >> 2, 4);
+        take(src, imm >> 4, 8);
+        take(src, imm >> 6, 12);
         return;
       }
       // ANDPS/ANDPD/ANDNPD/ORPS/XORPS (0x54-0x57) — bitwise on xmm

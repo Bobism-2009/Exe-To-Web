@@ -1,0 +1,289 @@
+// Shows the guest's main window through std/gfx and feeds the host's keyboard
+// and mouse back in as window messages. Native builds open a window of the
+// guest's size; the wasm page (webui.nxa) draws the guest inside its own canvas
+// and calls disp_feed_input itself.
+#include <std/gfx>
+
+let DISP_OPEN: bool = false;
+let DISP_W: int = 0;
+let DISP_H: int = 0;
+let DISP_IMG: int = 0;
+let DISP_TITLE: string = "";
+let DISP_LAST_MS: float = 0.0;
+// keys we track: gfx key name -> vk code
+let DISP_KEY_NAMES: []string;
+let DISP_KEY_VKS: []int;
+let DISP_KEY_DOWN: []int;
+
+fn disp_keys_init() {
+    if (len(DISP_KEY_NAMES) > 0) return;
+    for (i, nm in VK_NAMES) {
+        DISP_KEY_NAMES.push(nm);
+        DISP_KEY_VKS.push(VK_CODES[i]);
+    }
+    for (c in 0..<26) {
+        let ls: string = "";
+        ls += (char)(97 + c);
+        DISP_KEY_NAMES.push(ls);
+        DISP_KEY_VKS.push(65 + c);
+    }
+    for (c in 0..<10) {
+        let ds: string = "";
+        ds += (char)(48 + c);
+        DISP_KEY_NAMES.push(ds);
+        DISP_KEY_VKS.push(48 + c);
+    }
+    for (i, n in DISP_KEY_NAMES) DISP_KEY_DOWN.push(0);
+}
+
+// release every key the guest thinks is down (focus moved away)
+fn disp_release_keys() {
+    for (i, d in DISP_KEY_DOWN) {
+        if (d == 1) {
+            DISP_KEY_DOWN[i] = 0;
+            gui_key(DISP_KEY_VKS[i], false);
+        }
+    }
+}
+
+// keyboard (when with_keys) and the mouse, relative to the guest's client
+// area drawn at (ox, oy) in the gfx framebuffer
+// screen pixels per guest pixel where the guest is drawn scaled (the web page)
+let DISP_SCALE: float = 1.0;
+// the host replays button presses and releases itself (the web page queues
+// them), so the polled button state must not override them
+let DISP_QUEUED_BUTTONS: bool = false;
+
+fn disp_feed_input(ox: int, oy: int, with_keys: bool, with_mouse: bool) {
+    disp_keys_init();
+    if (with_keys) {
+        for (i, nm in DISP_KEY_NAMES) {
+            let d = gfx.key(nm);
+            if (d != DISP_KEY_DOWN[i]) {
+                DISP_KEY_DOWN[i] = d;
+                gui_key(DISP_KEY_VKS[i], d == 1);
+                if (d == 1) {
+                    let vk = DISP_KEY_VKS[i];
+                    if (vk == 0x08 || vk == 0x09 || vk == 0x0d || vk == 0x1b) gui_char((unsigned int)vk);
+                }
+            }
+        }
+        let typed: string = gfx.typed();
+        for (c in utf8_codes(typed)) gui_char(c);
+    } else {
+        disp_release_keys();
+    }
+    if (with_mouse) {
+        let buttons = 0;
+        if (DISP_QUEUED_BUTTONS) buttons = MOUSE_BTN;
+        else {
+            if (gfx.mouse("left") == 1) buttons |= 1;
+            if (gfx.mouse("right") == 1) buttons |= 2;
+            if (gfx.mouse("middle") == 1) buttons |= 4;
+        }
+        let s = DISP_SCALE > 0.0 ? DISP_SCALE : 1.0;
+        gui_mouse((int)((float)(gfx.mouse_x() - ox) / s), (int)((float)(gfx.mouse_y() - oy) / s), buttons, gfx.wheel());
+    }
+}
+
+// the guest's main window as a gfx image (0 when there is none)
+fn disp_image(): int {
+    if (!win_alive(MAIN_HWND) || !WINS[MAIN_HWND].visible) return 0;
+    let w = WINS[MAIN_HWND].sw;
+    let h = WINS[MAIN_HWND].sh;
+    if (w <= 0 || h <= 0 || len(WSURF[MAIN_HWND]) < w * h) return 0;
+    if (DISP_IMG != 0 && w == DISP_W && h == DISP_H && !DISPLAY_DIRTY) return DISP_IMG;
+    DISPLAY_DIRTY = false;
+    if (DISP_IMG == 0 || w != DISP_W || h != DISP_H) DISP_IMG = gfx.upload(w, h, WSURF[MAIN_HWND]);
+    else DISP_IMG = gfx.upload(w, h, WSURF[MAIN_HWND], DISP_IMG);
+    DISP_W = w;
+    DISP_H = h;
+    return DISP_IMG;
+}
+
+// the guest's main window size, false when there is nothing to show
+fn disp_guest_size(w: *int, h: *int): bool {
+    if (!win_alive(MAIN_HWND) || !WINS[MAIN_HWND].visible) return false;
+    let ww = WINS[MAIN_HWND].sw;
+    let hh = WINS[MAIN_HWND].sh;
+    if (ww <= 0 || hh <= 0 || len(WSURF[MAIN_HWND]) < ww * hh) return false;
+    *w = ww;
+    *h = hh;
+    return true;
+}
+
+// The guest's main window shrunk to gw x gh (nearest pixel) as a gfx image,
+// rebuilt only when the guest drew. Scaling once here keeps the page's blit a
+// plain row copy.
+let DISP_SPX: []int;
+let DISP_SIMG: int = 0;
+let DISP_SW: int = 0;
+let DISP_SH: int = 0;
+let DISP_XMAP: []int;
+
+fn disp_image_fit(gw: int, gh: int): int {
+    let w = 0;
+    let h = 0;
+    if (!disp_guest_size(&w, &h) || gw < 1 || gh < 1) return 0;
+    if (DISP_SIMG != 0 && gw == DISP_SW && gh == DISP_SH && w == DISP_W && h == DISP_H && !DISPLAY_DIRTY) return DISP_SIMG;
+    DISPLAY_DIRTY = false;
+    DISP_W = w;
+    DISP_H = h;
+    if (len(DISP_SPX) != gw * gh) nx_vfill_i32(&DISP_SPX, (long)(gw * gh), 0);
+    if (len(DISP_XMAP) != gw || gw != DISP_SW) {
+        DISP_XMAP.clear();
+        for (x, gw) DISP_XMAP.push((int)((long)x * (long)w / (long)gw));
+    }
+    let src = &WSURF[MAIN_HWND][0];
+    let dst = &DISP_SPX[0];
+    let xm = &DISP_XMAP[0];
+    for (y, gh) {
+        let row = (int)((long)y * (long)h / (long)gh) * w;
+        let o = y * gw;
+        for (x, gw) dst[o + x] = src[row + xm[x]];
+    }
+    let fresh = DISP_SIMG == 0 || gw != DISP_SW || gh != DISP_SH;
+    DISP_SW = gw;
+    DISP_SH = gh;
+    if (fresh) DISP_SIMG = gfx.upload(gw, gh, DISP_SPX);
+    else DISP_SIMG = gfx.upload(gw, gh, DISP_SPX, DISP_SIMG);
+    return DISP_SIMG;
+}
+
+fn disp_reset() {
+    DISP_SIMG = 0;
+    DISP_SW = 0;
+    DISP_SH = 0;
+    DISP_IMG = 0;
+    DISP_W = 0;
+    DISP_H = 0;
+    DISP_LAST_MS = 0.0;
+    for (i, d in DISP_KEY_DOWN) DISP_KEY_DOWN[i] = 0;
+}
+
+// Scripted input: "ms:click:x,y;ms:down:x,y;ms:up:x,y;ms:move:x,y;ms:key:vk;ms:keyup:vk"
+fn gui_run_script() {
+    if (len(GUI_SCRIPT) == 0) return;
+    let t = now_ms() - START_MS;
+    let parts = GUI_SCRIPT.split(";");
+    while (GUI_SCRIPT_AT < len(parts)) {
+        let f = parts[GUI_SCRIPT_AT].split(":");
+        if (len(f) < 3) {
+            GUI_SCRIPT_AT += 1;
+            continue;
+        }
+        let used = 0;
+        let at: float = nx_strtod(f[0], &used);
+        if (t < at) return;
+        GUI_SCRIPT_AT += 1;
+        let xy = f[2].split(",");
+        let a = 0;
+        let b = 0;
+        a = (int)nx_strtod(xy[0], &used);
+        if (len(xy) > 1) b = (int)nx_strtod(xy[1], &used);
+        host_print("[input] " + parts[GUI_SCRIPT_AT - 1] + "\n");
+        if (f[1] == "click") {
+            gui_mouse(a, b, 0, 0);
+            gui_mouse(a, b, 1, 0);
+            gui_mouse(a, b, 0, 0);
+        } else if (f[1] == "down") gui_mouse(a, b, 1, 0);
+        else if (f[1] == "up") gui_mouse(a, b, 0, 0);
+        else if (f[1] == "move") gui_mouse(a, b, MOUSE_BTN, 0);
+        else if (f[1] == "dblclick") {
+            for (n, 2) {
+                gui_mouse(a, b, 0, 0);
+                gui_mouse(a, b, 1, 0);
+                gui_mouse(a, b, 0, 0);
+            }
+        } else if (f[1] == "rdown") gui_mouse(a, b, 2, 0);
+        else if (f[1] == "rup") gui_mouse(a, b, 0, 0);
+        else if (f[1] == "mclick") {
+            gui_mouse(a, b, 0, 0);
+            gui_mouse(a, b, 4, 0);
+            gui_mouse(a, b, 0, 0);
+        } else if (f[1] == "wheel") gui_mouse(MOUSE_X, MOUSE_Y, MOUSE_BTN, a);
+        else if (f[1] == "rclick") {
+            gui_mouse(a, b, 0, 0);
+            gui_mouse(a, b, 2, 0);
+            gui_mouse(a, b, 0, 0);
+        }
+        else if (f[1] == "key") gui_key(a, true);
+        else if (f[1] == "keyup") gui_key(a, false);
+        else if (f[1] == "tap") {
+            gui_key(a, true);
+            gui_key(a, false);
+        }
+    }
+}
+
+fn gui_harness() {
+    let now = now_ms();
+    if (GUI_STATS && now - GUI_STAT_LAST >= 5000.0) {
+        let dt = GUI_STAT_LAST > 0.0 ? now - GUI_STAT_LAST : now - START_MS;
+        let ds = STEPS - GUI_STAT_STEPS;
+        host_print("[stat] t=" + (string)(int)((now - START_MS) / 1000.0) + "s mips=" + (string)(int)((float)ds / (dt * 1000.0)) + " pres=" + (string)D3D_PRES + "\n");
+        GUI_STAT_LAST = now;
+        GUI_STAT_STEPS = STEPS;
+    }
+    gui_run_script();
+    if (len(GUI_SHOT_DIR) > 0 && GUI_SHOT_EVERY > 0.0 && now - GUI_SHOT_LAST >= GUI_SHOT_EVERY) {
+        GUI_SHOT_LAST = now;
+        let nm = (string)GUI_SHOT_N;
+        while (len(nm) < 3) nm = "0" + nm;
+        GUI_SHOT_N += 1;
+        gui_screenshot(GUI_SHOT_DIR + "/" + nm + ".bmp");
+    }
+}
+
+// native: called from host_frame / host_idle
+fn gui_host_frame() {
+    gui_harness();
+    if (GUI_CLOSE_AFTER > 0.0 && now_ms() - START_MS >= GUI_CLOSE_AFTER) {
+        if (!GUI_CLOSE_SENT && win_alive(MAIN_HWND)) {
+            GUI_CLOSE_SENT = true;
+            gui_close_main();
+        } else if (now_ms() - START_MS >= GUI_CLOSE_AFTER + 3000.0) {
+            // nothing to close, or the program ignored WM_CLOSE: stop it
+            HOST_STOP = true;
+        }
+    }
+    if (GUI_HEADLESS) return;
+    if (!win_alive(MAIN_HWND) || !WINS[MAIN_HWND].visible) {
+        if (DISP_OPEN) gfx.poll();
+        return;
+    }
+    let now = now_ms();
+    if (now - DISP_LAST_MS < 15.0) return;
+    DISP_LAST_MS = now;
+    let w = WINS[MAIN_HWND].sw;
+    let h = WINS[MAIN_HWND].sh;
+    if (w <= 0 || h <= 0) return;
+    if (!DISP_OPEN) {
+        DISP_TITLE = WINS[MAIN_HWND].title;
+        if (gfx.open(len(DISP_TITLE) > 0 ? DISP_TITLE : "nxrun", w, h, 1) == 0) {
+            GUI_HEADLESS = true;
+            return;
+        }
+        gfx.maxfps(0);
+        DISP_OPEN = true;
+        DISPLAY_DIRTY = true;
+    } else if (w != gfx.width() || h != gfx.height()) {
+        gfx.resize(w, h, 1);
+        DISPLAY_DIRTY = true;
+    }
+    if (WINS[MAIN_HWND].title != DISP_TITLE) {
+        DISP_TITLE = WINS[MAIN_HWND].title;
+        gfx.title(DISP_TITLE);
+    }
+    gfx.poll();
+    if (gfx.closed() == 1) {
+        gui_close_main();
+        return;
+    }
+    disp_feed_input(0, 0, true, true);
+    if (DISPLAY_DIRTY) {
+        let img = disp_image();
+        if (img != 0) gfx.blit(0, 0, img);
+        gfx.present();
+    }
+}

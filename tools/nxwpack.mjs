@@ -6,7 +6,7 @@
  *   node tools/nxwpack.mjs -o game.nxp samples/game/game.exe samples/game/engine.dll
  *   node tools/nxwpack.mjs -o game.nxp --dir samples/game
  */
-import { readFileSync, writeFileSync, readdirSync, statSync, existsSync, mkdirSync } from "fs";
+import { readFileSync, writeFileSync, copyFileSync, readdirSync, statSync, existsSync, mkdirSync } from "fs";
 import { basename, join, extname, resolve } from "path";
 import { spawnSync } from "child_process";
 import { fileURLToPath } from "url";
@@ -32,8 +32,14 @@ function convertPe(inputPath, outPath) {
   if (!existsSync(exe2nxw)) {
     throw new Error(`exe2nxw.exe not found at ${exe2nxw}. Build it first.`);
   }
-  const r = spawnSync(exe2nxw, [inputPath, outPath], { encoding: "utf8" });
-  if (r.status !== 0) {
+  let src = inputPath;
+  const ext = extname(inputPath).toLowerCase();
+  if (ext === ".mfx" || ext === ".sft") {
+    src = join(dirname(outPath), basename(inputPath, ext) + ".__pe.dll");
+    copyFileSync(inputPath, src);
+  }
+  const r = spawnSync(exe2nxw, [src, outPath], { encoding: "utf8" });
+  if (r.status !== 0 || !existsSync(outPath)) {
     throw new Error(`exe2nxw failed for ${inputPath}: ${r.stdout || ""}${r.stderr || ""}`);
   }
 }
@@ -49,7 +55,7 @@ function collectFromDir(dir) {
         continue;
       }
       const ext = extname(name).toLowerCase();
-      if ([".exe", ".dll", ".nxw", ".nxd"].includes(ext)) files.push(p);
+      if ([".exe", ".dll", ".mfx", ".sft", ".nxw", ".nxd"].includes(ext)) files.push(p);
     }
   };
   visit(dir, 0);
@@ -97,8 +103,8 @@ function main(argv) {
     const ext = extname(input).toLowerCase();
     let nxwPath = input;
     let moduleFile;
-    if (ext === ".exe" || ext === ".dll") {
-      moduleFile = basename(input).replace(/\.(exe|dll)$/i, ext === ".dll" ? ".nxd" : ".nxw");
+    if (ext === ".exe" || ext === ".dll" || ext === ".mfx" || ext === ".sft") {
+      moduleFile = basename(input).replace(/\.(exe|dll|mfx|sft)$/i, ext === ".exe" ? ".nxw" : ".nxd");
       nxwPath = join(tmp, moduleFile);
       convertPe(resolve(input), nxwPath);
     } else {
@@ -145,7 +151,7 @@ function main(argv) {
     if (existsSync(assetsDir) && statSync(assetsDir).isDirectory()) {
       walkAssets(assetsDir, "");
     }
-    for (const extra of ["SaveData", "Mods"]) {
+    for (const extra of ["SaveData", "Mods", "Modules"]) {
       const extraDir = join(dir, extra);
       if (existsSync(extraDir) && statSync(extraDir).isDirectory()) {
         walkAssets(extraDir, `${extra}/`);

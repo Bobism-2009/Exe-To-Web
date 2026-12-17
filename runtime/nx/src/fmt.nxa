@@ -1,0 +1,513 @@
+// printf / scanf engines over guest varargs.
+#include <std/inline>
+
+inline_cpp! {
+#include <stdio.h>
+#include <string>
+#include <vector>
+static std::string nx_fmt_ll(const char* spec, long long v) {
+    int n = snprintf(nullptr, 0, spec, v);
+    if (n < 0) return std::string();
+    std::vector<char> b((size_t)n + 1);
+    snprintf(b.data(), b.size(), spec, v);
+    return std::string(b.data(), (size_t)n);
+}
+static std::string nx_fmt_ull(const char* spec, unsigned long long v) {
+    int n = snprintf(nullptr, 0, spec, v);
+    if (n < 0) return std::string();
+    std::vector<char> b((size_t)n + 1);
+    snprintf(b.data(), b.size(), spec, v);
+    return std::string(b.data(), (size_t)n);
+}
+static std::string nx_fmt_dbl(const char* spec, double v) {
+    int n = snprintf(nullptr, 0, spec, v);
+    if (n < 0) return std::string();
+    std::vector<char> b((size_t)n + 1);
+    snprintf(b.data(), b.size(), spec, v);
+    return std::string(b.data(), (size_t)n);
+}
+static double nx_strtod(const char* s, int* used) {
+    char* end = nullptr;
+    double v = strtod(s, &end);
+    *used = (int)(end - s);
+    return v;
+}
+}
+
+// ------------------------------------------------------------ va cursor
+
+let VA_MODE: int = 0;
+let VA_POS: unsigned long = 0;
+
+// arguments taken from the current call's argument slots, starting at slot i
+fn va_from_args(i: int) {
+    VA_MODE = 0;
+    VA_POS = (unsigned long)i;
+}
+
+// arguments taken from a va_list pointer
+fn va_from_ptr(p: unsigned long) {
+    VA_MODE = 1;
+    VA_POS = p;
+}
+
+fn va_slot(): unsigned long {
+    if (VA_MODE == 0) {
+        let v = PE64 ? arg((int)VA_POS) : arg32((int)VA_POS);
+        VA_POS += 1;
+        return v;
+    }
+    let v = PE64 ? rd64(VA_POS) : (unsigned long)rd32(VA_POS);
+    VA_POS += PE64 ? 8 : 4;
+    return v;
+}
+
+fn va_int(is64: bool): unsigned long {
+    if (PE64) {
+        let v = va_slot();
+        return is64 ? v : v & 0xffffffff;
+    }
+    let lo = va_slot();
+    if (!is64) return lo;
+    let hi = va_slot();
+    return (lo & 0xffffffff) | (hi << 32);
+}
+
+fn va_ptr(): unsigned long {
+    return va_slot();
+}
+
+fn va_double(): float {
+    return from_bits64(va_int(true));
+}
+
+// ------------------------------------------------------------ printf
+
+let FMT_COUNT_PTRS: []unsigned long;
+
+fn pad_to(s: string, width: int, left: bool, zero: bool): string {
+    if (width <= 0 || len(s) >= width) return s;
+    let n = width - len(s);
+    let fill: string = "";
+    for (i, n) fill += zero ? "0" : " ";
+    if (left) return s + fill;
+    if (zero && len(s) > 0 && (s[0] == '-' || s[0] == '+' || s[0] == ' ')) return s.substring(0, 1) + fill + s.substring(1, -1);
+    return fill + s;
+}
+
+// Format `fstr` with guest varargs from the current cursor.
+// wide_fmt: the call is a wide-char printf (%s means wchar_t* by default).
+fn format_guest(fstr: string, wide_fmt: bool): string {
+    let out: string = "";
+    let n = len(fstr);
+    let i = 0;
+    while (i < n) {
+        let c = fstr[i];
+        if (c != '%') {
+            out += c;
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i >= n) break;
+        if (fstr[i] == '%') {
+            out += "%";
+            i += 1;
+            continue;
+        }
+        let flags: string = "";
+        while (i < n && (fstr[i] == '-' || fstr[i] == '+' || fstr[i] == ' ' || fstr[i] == '#' || fstr[i] == '0')) {
+            flags += fstr[i];
+            i += 1;
+        }
+        let width = -1;
+        if (i < n && fstr[i] == '*') {
+            width = (int)(long)sx32(va_int(false));
+            if (width < 0) {
+                flags += "-";
+                width = 0 - width;
+            }
+            i += 1;
+        } else {
+            while (i < n && fstr[i] >= '0' && fstr[i] <= '9') {
+                if (width < 0) width = 0;
+                width = width * 10 + (int)(fstr[i] - '0');
+                i += 1;
+            }
+        }
+        let prec = -1;
+        if (i < n && fstr[i] == '.') {
+            i += 1;
+            prec = 0;
+            if (i < n && fstr[i] == '*') {
+                prec = (int)(long)sx32(va_int(false));
+                i += 1;
+            } else {
+                while (i < n && fstr[i] >= '0' && fstr[i] <= '9') {
+                    prec = prec * 10 + (int)(fstr[i] - '0');
+                    i += 1;
+                }
+            }
+        }
+        if (width > 4000) width = 4000;
+        if (prec > 4000) prec = 4000;
+        // length modifier
+        let lm: string = "";
+        while (i < n) {
+            let ch = fstr[i];
+            if (ch == 'h' || ch == 'l' || ch == 'L' || ch == 'j' || ch == 'z' || ch == 't' || ch == 'w' || ch == 'q') {
+                lm += ch;
+                i += 1;
+            } else if (ch == 'I') {
+                if (i + 2 < n && fstr[i + 1] == '6' && fstr[i + 2] == '4') {
+                    lm += "ll";
+                    i += 3;
+                } else if (i + 2 < n && fstr[i + 1] == '3' && fstr[i + 2] == '2') {
+                    lm += "I32";
+                    i += 3;
+                } else {
+                    lm += PE64 ? "ll" : "I32";
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        if (i >= n) break;
+        let conv = fstr[i];
+        let conv_s = fstr.substring(i, 1);
+        i += 1;
+        let is64 = lm == "ll" || lm == "q" || lm == "j" || ((lm == "z" || lm == "t") && PE64);
+        let left = flags.index_of("-") >= 0;
+        let zero = flags.index_of("0") >= 0 && !left;
+        let spec: string = "%" + flags;
+        if (width >= 0) spec += (string)width;
+        if (prec >= 0) spec += "." + (string)prec;
+        if (conv == 'd' || conv == 'i') {
+            let v = va_int(is64);
+            let sv: long = 0;
+            if (is64) sv = (long)v;
+            else if (lm == "hh") sv = (long)sx8(v);
+            else if (lm == "h") sv = (long)sx16(v);
+            else sv = (long)sx32(v);
+            let piece: string = nx_fmt_ll(spec + "lld", sv);
+            out += piece;
+        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o') {
+            let v = va_int(is64);
+            if (!is64) {
+                if (lm == "hh") v = v & 0xff;
+                else if (lm == "h") v = v & 0xffff;
+                else v = v & 0xffffffff;
+            }
+            let piece: string = nx_fmt_ull(spec + "ll" + conv_s, v);
+            out += piece;
+        } else if (conv == 'p') {
+            let v = va_ptr();
+            let digits = PE64 ? 16 : 8;
+            let s: string = upper(hex(v));
+            while (len(s) < digits) s = "0" + s;
+            if (flags.index_of("#") >= 0) s = "0X" + s;
+            out += pad_to(s, width, left, false);
+        } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A') {
+            let v = va_double();
+            let piece: string = nx_fmt_dbl(spec + conv_s, v);
+            out += piece;
+        } else if (conv == 'c' || conv == 'C') {
+            let v = va_int(false);
+            let wide_c = (conv == 'C') != wide_fmt;
+            if (lm == "l" || lm == "w") wide_c = true;
+            if (lm == "h") wide_c = false;
+            let s: string = "";
+            if (wide_c) s = utf8_of_code((unsigned int)(v & 0xffff));
+            else s += (char)(v & 0xff);
+            out += pad_to(s, width, left, false);
+        } else if (conv == 's' || conv == 'S' || conv == 'Z') {
+            let p = va_ptr();
+            let wide_s = (conv == 'S') != wide_fmt;
+            if (lm == "l" || lm == "w") wide_s = true;
+            if (lm == "h") wide_s = false;
+            let s: string = "";
+            if (p == 0) {
+                s = "(null)";
+            } else if (conv == 'Z') {
+                let blen = (int)rd16(p);
+                let buf = rdptr(p + (PE64 ? 8 : 4));
+                s = mem_read_str(buf, (unsigned long)blen);
+            } else if (wide_s) {
+                s = read_wstr(p, prec >= 0 ? prec : 1000000);
+            } else {
+                s = read_cstr(p, prec >= 0 ? prec : 10000000);
+            }
+            if (prec >= 0 && wide_s && len(s) > prec) s = s.substring(0, prec);
+            out += pad_to(s, width, left, false);
+        } else if (conv == 'n') {
+            let p = va_ptr();
+            if (p != 0) {
+                if (is64) wr64(p, (unsigned long)len(out));
+                else if (lm == "h") wr16(p, (unsigned long)len(out));
+                else wr32(p, (unsigned long)len(out));
+            }
+        } else {
+            out += "%" + flags + conv_s;
+        }
+    }
+    return out;
+}
+
+// UTF-16 guest string -> text, used for wide format strings
+fn fmt_wide_in(p: unsigned long): string {
+    return read_wstr(p, 1000000);
+}
+
+// ------------------------------------------------------------ scanf
+
+let SCAN_NEED_MORE: bool = false;
+
+fn is_space_c(c: char): bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+fn digit_val(c: char): int {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a') + 10;
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A') + 10;
+    return 99;
+}
+
+// Parse `input` with `fstr`, storing through guest pointers from the cursor.
+// Returns the number of assigned fields (or -1 on input failure before any
+// conversion). *consumed receives the characters used. at_eof tells whether
+// running out of input is final (otherwise SCAN_NEED_MORE is set).
+fn scan_guest(input: string, fstr: string, wide_dst: bool, consumed: *int, at_eof: bool): int {
+    SCAN_NEED_MORE = false;
+    let ip = 0;
+    let fi = 0;
+    let n = len(fstr);
+    let assigned = 0;
+    let any_conv = false;
+    let inn = len(input);
+    while (fi < n) {
+        let c = fstr[fi];
+        if (is_space_c(c)) {
+            while (ip < inn && is_space_c(input[ip])) ip += 1;
+            if (ip >= inn && !at_eof && fi + 1 < n) {
+                SCAN_NEED_MORE = true;
+                break;
+            }
+            fi += 1;
+            continue;
+        }
+        if (c != '%') {
+            if (ip >= inn) {
+                if (!at_eof) SCAN_NEED_MORE = true;
+                break;
+            }
+            if (input[ip] != c) break;
+            ip += 1;
+            fi += 1;
+            continue;
+        }
+        fi += 1;
+        if (fi < n && fstr[fi] == '%') {
+            while (ip < inn && is_space_c(input[ip])) ip += 1;
+            if (ip < inn && input[ip] == '%') {
+                ip += 1;
+                fi += 1;
+                continue;
+            }
+            break;
+        }
+        let suppress = false;
+        if (fi < n && fstr[fi] == '*') {
+            suppress = true;
+            fi += 1;
+        }
+        let width = 0;
+        while (fi < n && fstr[fi] >= '0' && fstr[fi] <= '9') {
+            width = width * 10 + (int)(fstr[fi] - '0');
+            fi += 1;
+        }
+        let lm: string = "";
+        while (fi < n && (fstr[fi] == 'h' || fstr[fi] == 'l' || fstr[fi] == 'L' || fstr[fi] == 'j' || fstr[fi] == 'z' || fstr[fi] == 't' || fstr[fi] == 'w' || fstr[fi] == 'I' || fstr[fi] == '6' || fstr[fi] == '4' || fstr[fi] == 'q')) {
+            lm += fstr[fi];
+            fi += 1;
+        }
+        if (fi >= n) break;
+        let conv = fstr[fi];
+        fi += 1;
+        if (conv != 'c' && conv != '[' && conv != 'n') {
+            while (ip < inn && is_space_c(input[ip])) ip += 1;
+        }
+        if (conv == 'n') {
+            if (!suppress) {
+                let p = va_ptr();
+                wr32(p, (unsigned long)ip);
+            }
+            continue;
+        }
+        if (ip >= inn) {
+            if (!at_eof) SCAN_NEED_MORE = true;
+            break;
+        }
+        let maxw = width > 0 ? width : 1000000;
+        if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'x' || conv == 'X' || conv == 'o' || conv == 'p') {
+            let base = 10;
+            if (conv == 'x' || conv == 'X' || conv == 'p') base = 16;
+            if (conv == 'o') base = 8;
+            let start = ip;
+            let neg = false;
+            let used = 0;
+            if (ip < inn && used < maxw && (input[ip] == '-' || input[ip] == '+')) {
+                neg = input[ip] == '-';
+                ip += 1;
+                used += 1;
+            }
+            if (conv == 'i' && ip < inn && input[ip] == '0') {
+                if (ip + 1 < inn && (input[ip + 1] == 'x' || input[ip + 1] == 'X')) {
+                    base = 16;
+                    ip += 2;
+                    used += 2;
+                } else {
+                    base = 8;
+                }
+            } else if (base == 16 && ip + 1 < inn && input[ip] == '0' && (input[ip + 1] == 'x' || input[ip + 1] == 'X')) {
+                ip += 2;
+                used += 2;
+            }
+            let v: unsigned long = 0;
+            let digits = 0;
+            while (ip < inn && used < maxw && digit_val(input[ip]) < base) {
+                v = v * (unsigned long)base + (unsigned long)digit_val(input[ip]);
+                ip += 1;
+                used += 1;
+                digits += 1;
+            }
+            if (digits == 0) {
+                ip = start;
+                break;
+            }
+            if (ip >= inn && !at_eof && width == 0) {
+                SCAN_NEED_MORE = true;
+                break;
+            }
+            if (neg) v = (unsigned long)0 - v;
+            any_conv = true;
+            if (!suppress) {
+                let p = va_ptr();
+                let is64 = lm == "ll" || lm == "I64" || lm == "q" || lm == "j" || (conv == 'p' && PE64);
+                if (is64) wr64(p, v);
+                else if (lm == "hh") wr8(p, v);
+                else if (lm == "h") wr16(p, v);
+                else wr32(p, v);
+                assigned += 1;
+            }
+        } else if (conv == 'f' || conv == 'e' || conv == 'g' || conv == 'E' || conv == 'G' || conv == 'a' || conv == 'F') {
+            let take = input.substring(ip, maxw < inn - ip ? maxw : inn - ip);
+            let used = 0;
+            let v: float = nx_strtod(take, &used);
+            if (used == 0) break;
+            if (ip + used >= inn && !at_eof && width == 0) {
+                SCAN_NEED_MORE = true;
+                break;
+            }
+            ip += used;
+            any_conv = true;
+            if (!suppress) {
+                let p = va_ptr();
+                if (lm == "l" || lm == "L") wr64(p, bits(v));
+                else wr32(p, (unsigned long)bits((float32)v));
+                assigned += 1;
+            }
+        } else if (conv == 's' || conv == 'S') {
+            let s: string = "";
+            let used = 0;
+            while (ip < inn && used < maxw && !is_space_c(input[ip])) {
+                s += input[ip];
+                ip += 1;
+                used += 1;
+            }
+            if (ip >= inn && !at_eof && width == 0) {
+                SCAN_NEED_MORE = true;
+                break;
+            }
+            any_conv = true;
+            if (!suppress) {
+                let p = va_ptr();
+                let wide = (conv == 'S') != wide_dst;
+                if (lm == "l" || lm == "w") wide = true;
+                if (lm == "h") wide = false;
+                if (wide) write_wstr(p, s); else write_cstr(p, s);
+                assigned += 1;
+            }
+        } else if (conv == 'c') {
+            let cnt = width > 0 ? width : 1;
+            if (inn - ip < cnt) {
+                if (!at_eof) SCAN_NEED_MORE = true;
+                break;
+            }
+            any_conv = true;
+            if (!suppress) {
+                let p = va_ptr();
+                let wide = wide_dst || lm == "l" || lm == "w";
+                for (k, cnt) {
+                    if (wide) wr16(p + (unsigned long)(k * 2), (unsigned long)b8(input, ip + k));
+                    else wr8(p + (unsigned long)k, (unsigned long)b8(input, ip + k));
+                }
+                assigned += 1;
+            }
+            ip += cnt;
+        } else if (conv == '[') {
+            let negate = false;
+            if (fi < n && fstr[fi] == '^') {
+                negate = true;
+                fi += 1;
+            }
+            let set: string = "";
+            if (fi < n && fstr[fi] == ']') {
+                set += "]";
+                fi += 1;
+            }
+            while (fi < n && fstr[fi] != ']') {
+                if (fstr[fi] == '-' && len(set) > 0 && fi + 1 < n && fstr[fi + 1] != ']') {
+                    let lo = (int)set[len(set) - 1];
+                    let hi = (int)fstr[fi + 1];
+                    let ch = lo + 1;
+                    while (ch <= hi) {
+                        set += (char)ch;
+                        ch += 1;
+                    }
+                    fi += 2;
+                } else {
+                    set += fstr[fi];
+                    fi += 1;
+                }
+            }
+            if (fi < n) fi += 1;
+            let s: string = "";
+            let used = 0;
+            while (ip < inn && used < maxw) {
+                let inset = set.index_of(input.substring(ip, 1)) >= 0;
+                if (inset == negate) break;
+                s += input[ip];
+                ip += 1;
+                used += 1;
+            }
+            if (len(s) == 0) break;
+            if (ip >= inn && !at_eof && width == 0) {
+                SCAN_NEED_MORE = true;
+                break;
+            }
+            any_conv = true;
+            if (!suppress) {
+                let p = va_ptr();
+                if (wide_dst || lm == "l") write_wstr(p, s); else write_cstr(p, s);
+                assigned += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    *consumed = ip;
+    if (!any_conv && ip >= inn && at_eof) return -1;
+    return assigned;
+}

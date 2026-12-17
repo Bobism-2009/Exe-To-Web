@@ -3,7 +3,8 @@ const GPU_DLL_RE =
   /^(opengl32|glu32|vulkan-1|vulkan|d3d9|d3d10|d3d11|d3d12|dxgi|d3dcompiler_\d+|libegl|libglesv2|glew\d*|nvapi\d*|amd_ags_x\d+)$/i;
 const OPENGL_DLL_RE = /^(opengl32|glu32|libegl|libglesv2|glew\d*)$/i;
 const HARD_GPU_DLL_RE =
-  /^(vulkan-1|vulkan|d3d9|d3d10|d3d11|d3d12|dxgi|d3dcompiler_\d+|nvapi\d*|amd_ags_x\d+)$/i;
+  /^(vulkan-1|vulkan|d3d10|d3d11|d3d12|dxgi|d3dcompiler_\d+|nvapi\d*|amd_ags_x\d+)$/i;
+const D3D9_DLL_RE = /^d3d9$/i;
 
 /**
  * Match real GL/D3D entry points. Must NOT use a blanket /i on `gl[A-Z]` —
@@ -45,15 +46,17 @@ export function detectUnsupportedGraphics(pkgOrNxw) {
   const apis = [...found].sort();
   const hasHard = apis.some((a) => HARD_GPU_DLL_RE.test(a));
   const hasGL = apis.some((a) => OPENGL_DLL_RE.test(a));
+  const hasD3D9 = apis.some((a) => D3D9_DLL_RE.test(a));
   // Prefer HostGL when OpenGL is available — DXGI may be an unused alternate backend.
-  const level = hasGL ? "hostgl" : hasHard ? "unsupported" : apis.length ? "unsupported" : "none";
+  // D3D9 alone can clear, present, and draw colored triangles.
+  const level = hasGL ? "hostgl" : hasD3D9 && !hasHard ? "d3d9" : hasHard ? "unsupported" : apis.length ? "unsupported" : "none";
   const labelApis = hasGL
     ? apis.filter((a) => OPENGL_DLL_RE.test(a) || a === "opengl32")
     : apis;
   return {
     apis,
     unsupported: level === "unsupported",
-    experimental: level === "hostgl",
+    experimental: level === "hostgl" || level === "d3d9",
     label: (labelApis.length ? labelApis : apis).join(", "),
     level,
   };

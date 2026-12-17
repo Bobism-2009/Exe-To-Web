@@ -1,0 +1,579 @@
+// D3DX9 math, BMP/TGA textures, and ID3DXSprite. d3dx9_43 and the other
+// versioned d3dx9 dlls share this family.
+
+fn d3dx_mzero(p: unsigned long) {
+    mem_fill(p, 0, 64);
+}
+
+fn d3dx_ident(p: unsigned long) {
+    d3dx_mzero(p);
+    d3d9_putf(p, 1.0);
+    d3d9_putf(p + 20, 1.0);
+    d3d9_putf(p + 40, 1.0);
+    d3d9_putf(p + 60, 1.0);
+}
+
+fn d3dx_at(p: unsigned long, i: int): float {
+    return d3d9_f(p + (unsigned long)(i * 4));
+}
+
+fn d3dx_put(p: unsigned long, i: int, v: float) {
+    d3d9_putf(p + (unsigned long)(i * 4), v);
+}
+
+fn d3dx_v3(p: unsigned long, i: int): float {
+    if (p == 0) return 0.0;
+    return d3d9_f(p + (unsigned long)(i * 4));
+}
+
+fn d3dx_wv(p: unsigned long, x: float, y: float, z: float) {
+    d3d9_putf(p, x);
+    d3d9_putf(p + 4, y);
+    d3d9_putf(p + 8, z);
+}
+
+fn d3dx_cross(ax: float, ay: float, az: float, bx: float, by: float, bz: float, o: unsigned long) {
+    d3dx_wv(o, ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx);
+}
+
+fn d3dx_dot(ax: float, ay: float, az: float, bx: float, by: float, bz: float): float {
+    return ax * bx + ay * by + az * bz;
+}
+
+fn d3dx_norm(x: float, y: float, z: float, o: unsigned long) {
+    let l = sqrt(x * x + y * y + z * z);
+    if (l == 0.0) d3dx_wv(o, 0.0, 0.0, 0.0);
+    else d3dx_wv(o, x / l, y / l, z / l);
+}
+
+fn d3dx_mul(o: unsigned long, a: unsigned long, b: unsigned long) {
+    let i = 0;
+    while (i < 4) {
+        let c = 0;
+        while (c < 4) {
+            let s = d3dx_at(a, i * 4 + 0) * d3dx_at(b, c) + d3dx_at(a, i * 4 + 1) * d3dx_at(b, 4 + c) + d3dx_at(a, i * 4 + 2) * d3dx_at(b, 8 + c) + d3dx_at(a, i * 4 + 3) * d3dx_at(b, 12 + c);
+            d3dx_put(o, i * 4 + c, s);
+            c += 1;
+        }
+        i += 1;
+    }
+}
+
+fn d3dx_rotx(p: unsigned long, a: float) {
+    let c = cos(a);
+    let s = sin(a);
+    d3dx_ident(p);
+    d3dx_put(p, 5, c);
+    d3dx_put(p, 6, s);
+    d3dx_put(p, 9, -s);
+    d3dx_put(p, 10, c);
+}
+
+fn d3dx_roty(p: unsigned long, a: float) {
+    let c = cos(a);
+    let s = sin(a);
+    d3dx_ident(p);
+    d3dx_put(p, 0, c);
+    d3dx_put(p, 2, -s);
+    d3dx_put(p, 8, s);
+    d3dx_put(p, 10, c);
+}
+
+fn d3dx_rotz(p: unsigned long, a: float) {
+    let c = cos(a);
+    let s = sin(a);
+    d3dx_ident(p);
+    d3dx_put(p, 0, c);
+    d3dx_put(p, 1, s);
+    d3dx_put(p, 4, -s);
+    d3dx_put(p, 5, c);
+}
+
+fn d3dx_inverse(outp: unsigned long, detp: unsigned long, inp: unsigned long): unsigned long {
+    let a: []float;
+    let inv: []float;
+    for (i, 16) {
+        a.push(d3dx_at(inp, i));
+        inv.push((i == 0 || i == 5 || i == 10 || i == 15) ? 1.0 : 0.0);
+    }
+    let det = 1.0;
+    for (col, 4) {
+        let piv = col;
+        let best = a[col * 4 + col];
+        if (best < 0.0) best = -best;
+        let r = col + 1;
+        while (r < 4) {
+            let v = a[r * 4 + col];
+            if (v < 0.0) v = -v;
+            if (v > best) {
+                best = v;
+                piv = r;
+            }
+            r += 1;
+        }
+        if (best < 0.00000001) return 0;
+        if (piv != col) {
+            det = -det;
+            for (c, 4) {
+                let t = a[col * 4 + c];
+                a[col * 4 + c] = a[piv * 4 + c];
+                a[piv * 4 + c] = t;
+                t = inv[col * 4 + c];
+                inv[col * 4 + c] = inv[piv * 4 + c];
+                inv[piv * 4 + c] = t;
+            }
+        }
+        let p = a[col * 4 + col];
+        det = det * p;
+        for (c, 4) {
+            a[col * 4 + c] = a[col * 4 + c] / p;
+            inv[col * 4 + c] = inv[col * 4 + c] / p;
+        }
+        for (rr, 4) {
+            if (rr == col) continue;
+            let f = a[rr * 4 + col];
+            for (c, 4) {
+                a[rr * 4 + c] = a[rr * 4 + c] - f * a[col * 4 + c];
+                inv[rr * 4 + c] = inv[rr * 4 + c] - f * inv[col * 4 + c];
+            }
+        }
+    }
+    if (detp != 0) d3d9_putf(detp, det);
+    if (outp == 0) return 0;
+    for (i, 16) d3dx_put(outp, i, inv[i]);
+    return outp;
+}
+
+let D3DX_FILL: map[unsigned long]int;
+
+fn d3dx_make_tex(w: int, h: int): unsigned long {
+    let tex = d9_make_texture(w, h);
+    D3DX_FILL[tex] = 0;
+    return tex;
+}
+
+// pixels arrive in order, top row first
+fn d3dx_push(tex: unsigned long, c: unsigned int) {
+    let i = D3DX_FILL.has(tex) ? D3DX_FILL[tex] : 0;
+    d3d9_tex_set(tex, i, c);
+    D3DX_FILL[tex] = i + 1;
+}
+
+fn d3dx_i32(v: unsigned long): int {
+    if ((v & 0x80000000) != 0) return (int)((v ^ 0xffffffff) + 1) * -1;
+    return (int)v;
+}
+
+let IMG_LOG: int = 0;
+
+fn d3dx_load_ptr(p: unsigned long, n: int): unsigned long {
+    if (p == 0 || n < 18) return 0;
+    let bmp = rd8(p) == 66 && rd8(p + 1) == 77;
+    if (!bmp && rd8(p + 2) != 2 && IMG_LOG < 12) {
+        IMG_LOG += 1;
+        con_log("[img] " + (string)n + " " + hex(rd32(p)) + " " + hex(rd32(p + 4)) + "\n");
+    }
+    let w = 0;
+    let h = 0;
+    let bpp = 0;
+    let off = 0;
+    let bottom = true;
+    if (bmp) {
+        if (n < 54) return 0;
+        off = (int)rd32(p + 10);
+        w = d3dx_i32(rd32(p + 18));
+        let hs = d3dx_i32(rd32(p + 22));
+        bottom = hs > 0;
+        h = hs < 0 ? -hs : hs;
+        bpp = (int)rd16(p + 28);
+    } else {
+        if (rd8(p + 2) != 2) return 0;
+        off = 18 + (int)rd8(p);
+        w = (int)rd16(p + 12);
+        h = (int)rd16(p + 14);
+        bpp = (int)rd8(p + 16);
+        bottom = (rd8(p + 17) & 32) == 0;
+    }
+    if (w < 1 || h < 1 || w > 4096 || h > 4096) return 0;
+    if (bpp != 24 && bpp != 32) return 0;
+    let bppb = bpp / 8;
+    let row = bmp ? ((w * bppb + 3) / 4) * 4 : w * bppb;
+    let tex = d3dx_make_tex(w, h);
+    for (y, h) {
+        let sy = bottom ? h - 1 - y : y;
+        for (x, w) {
+            let s = p + (unsigned long)(off + sy * row + x * bppb);
+            let b = (unsigned int)rd8(s);
+            let g = (unsigned int)rd8(s + 1);
+            let rr = (unsigned int)rd8(s + 2);
+            let a: unsigned int = 255;
+            if (bpp == 32) a = (unsigned int)rd8(s + 3);
+            d3dx_push(tex, (a << 24) | (rr << 16) | (g << 8) | b);
+        }
+    }
+    return tex;
+}
+
+fn d3dx_load_str(data: string): unsigned long {
+    let n = len(data);
+    if (n < 18) return 0;
+    let p = heap_alloc((unsigned long)n, true);
+    for (i, n) wr8(p + (unsigned long)i, (unsigned long)(unsigned char)data[i]);
+    return d3dx_load_ptr(p, n);
+}
+
+fn d3dx_file(path: string): unsigned long {
+    let full = full_path(path);
+    if (!fs_has_file(full)) return 0;
+    return d3dx_load_str(fs_get(full));
+}
+
+fn d3dx_sprite_vt(): unsigned long {
+    let names: []string;
+    let nargs: []int;
+    for (i, 14) {
+        names.push("ID3DXSprite::" + (string)i);
+        nargs.push(0);
+    }
+    names[3] = "ID3DXSprite::GetDevice";
+    nargs[3] = 1;
+    names[4] = "ID3DXSprite::GetTransform";
+    nargs[4] = 1;
+    names[5] = "ID3DXSprite::SetTransform";
+    nargs[5] = 1;
+    names[8] = "ID3DXSprite::Begin";
+    nargs[8] = 1;
+    names[9] = "ID3DXSprite::Draw";
+    nargs[9] = 5;
+    names[10] = "ID3DXSprite::Flush";
+    names[11] = "ID3DXSprite::End";
+    return dx_vtable("d3dxsprite", "d3dx9", names, nargs, fn (): unsigned long { return d3dx_sprite(); });
+}
+
+fn d3dx_tx(sp: unsigned long, x: float, y: float): float {
+    if (len(DX[sp].mworld) < 16) return x;
+    let m = DX[sp].mworld;
+    return x * m[0] + y * m[4] + m[12];
+}
+
+fn d3dx_ty(sp: unsigned long, x: float, y: float): float {
+    if (len(DX[sp].mworld) < 16) return y;
+    let m = DX[sp].mworld;
+    return x * m[1] + y * m[5] + m[13];
+}
+
+fn d3dx_vert(p: unsigned long, x: float, y: float, color: unsigned long, u: float, v: float) {
+    d3d9_putf(p, x);
+    d3d9_putf(p + 4, y);
+    d3d9_putf(p + 8, 0.0);
+    d3d9_putf(p + 12, 1.0);
+    wr32(p + 16, color);
+    d3d9_putf(p + 20, u);
+    d3d9_putf(p + 24, v);
+}
+
+fn d3dx_sprite(): unsigned long {
+    let m = dx_method();
+    let r = dx_iunknown(m);
+    if (r >= 0) return (unsigned long)r;
+    let id = dx_self();
+    if (!DX.has(id)) return 0x8876086c;
+    let dev = DX[id].back;
+    if (m == "GetDevice") {
+        if (arg(1) == 0) return 0x8876086c;
+        wrptr(arg(1), dev);
+        return 0;
+    }
+    if (m == "SetTransform") {
+        let p = arg(1);
+        DX[id].mworld.clear();
+        if (p != 0) {
+            for (i, 16) DX[id].mworld.push(d3dx_at(p, i));
+        }
+        return 0;
+    }
+    if (m == "GetTransform") {
+        let p = arg(1);
+        if (p == 0) return 0x8876086c;
+        if (len(DX[id].mworld) < 16) d3dx_ident(p);
+        else for (i, 16) d3dx_put(p, i, DX[id].mworld[i]);
+        return 0;
+    }
+    if (m == "Begin") {
+        DX[id].ver = 1;
+        if (DX.has(dev)) {
+            DX[id].ckey = (long)d3d9_rs(dev, 27);
+            DX[id].coop = (unsigned long)d3d9_rs(dev, 19);
+            DX[id].caps = (unsigned long)d3d9_rs(dev, 20);
+            if ((arg32(1) & 0x10) != 0) {
+                d3d9_set_rs(dev, 27, 1);
+                d3d9_set_rs(dev, 19, 5);
+                d3d9_set_rs(dev, 20, 6);
+            }
+        }
+        return 0;
+    }
+    if (m == "End") {
+        if (DX[id].ver != 0 && DX.has(dev)) {
+            d3d9_set_rs(dev, 27, (unsigned int)DX[id].ckey);
+            d3d9_set_rs(dev, 19, (unsigned int)DX[id].coop);
+            d3d9_set_rs(dev, 20, (unsigned int)DX[id].caps);
+        }
+        DX[id].ver = 0;
+        return 0;
+    }
+    if (m == "Flush") return 0;
+    if (m == "Draw") {
+        if (!DX.has(dev)) return 0x8876086c;
+        let tex = arg(1);
+        let tw0 = 0;
+        let th0 = 0;
+        d3d9_tex_size(tex, &tw0, &th0);
+        if (tw0 < 1 || th0 < 1) return 0x8876086c;
+        let rect = arg(2);
+        let center = arg(3);
+        let pos = arg(4);
+        let col = arg32(5);
+        if (col == 0) col = 0xffffffff;
+        let left = 0.0;
+        let top = 0.0;
+        let right = (float)tw0;
+        let bot = (float)th0;
+        if (rect != 0) {
+            left = (float)d3dx_i32(rd32(rect));
+            top = (float)d3dx_i32(rd32(rect + 4));
+            right = (float)d3dx_i32(rd32(rect + 8));
+            bot = (float)d3dx_i32(rd32(rect + 12));
+        }
+        let cx = center != 0 ? d3dx_v3(center, 0) : 0.0;
+        let cy = center != 0 ? d3dx_v3(center, 1) : 0.0;
+        let px = pos != 0 ? d3dx_v3(pos, 0) : 0.0;
+        let py = pos != 0 ? d3dx_v3(pos, 1) : 0.0;
+        let x0 = d3dx_tx(id, px + left - cx, py + top - cy);
+        let y0 = d3dx_ty(id, px + left - cx, py + top - cy);
+        let x1 = d3dx_tx(id, px + right - cx, py + top - cy);
+        let y1 = d3dx_ty(id, px + right - cx, py + top - cy);
+        let x2 = d3dx_tx(id, px + right - cx, py + bot - cy);
+        let y2 = d3dx_ty(id, px + right - cx, py + bot - cy);
+        let x3 = d3dx_tx(id, px + left - cx, py + bot - cy);
+        let y3 = d3dx_ty(id, px + left - cx, py + bot - cy);
+        let tw = (float)tw0;
+        let th = (float)th0;
+        if (D3D9_VPACK == 0) D3D9_VPACK = heap_alloc(256, true);
+        let b = D3D9_VPACK;
+        d3dx_vert(b, x0, y0, col, left / tw, top / th);
+        d3dx_vert(b + 28, x1, y1, col, right / tw, top / th);
+        d3dx_vert(b + 56, x2, y2, col, right / tw, bot / th);
+        d3dx_vert(b + 84, x3, y3, col, left / tw, bot / th);
+        d3d9_draw_quad(dev, tex, b);
+        return 0;
+    }
+    return 0;
+}
+
+fn reg_d3dx() {
+    api("d3dx9", "D3DXMatrixIdentity", 1, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        d3dx_ident(p);
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixTranslation", 4, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        d3dx_ident(p);
+        d3d9_putf(p + 48, argf32(1));
+        d3d9_putf(p + 52, argf32(2));
+        d3d9_putf(p + 56, argf32(3));
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixScaling", 4, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        d3dx_ident(p);
+        d3d9_putf(p, argf32(1));
+        d3d9_putf(p + 20, argf32(2));
+        d3d9_putf(p + 40, argf32(3));
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixRotationX", 2, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        d3dx_rotx(p, argf32(1));
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixRotationY", 2, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        d3dx_roty(p, argf32(1));
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixRotationZ", 2, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        d3dx_rotz(p, argf32(1));
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixRotationYawPitchRoll", 4, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        let y = heap_alloc(64, true);
+        let pi = heap_alloc(64, true);
+        let r = heap_alloc(64, true);
+        let t = heap_alloc(64, true);
+        d3dx_roty(y, argf32(1));
+        d3dx_rotx(pi, argf32(2));
+        d3dx_rotz(r, argf32(3));
+        d3dx_mul(t, y, pi);
+        d3dx_mul(p, t, r);
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixMultiply", 3, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        d3dx_mul(p, arg(1), arg(2));
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixTranspose", 2, fn (): unsigned long {
+        let p = arg(0);
+        let s = arg(1);
+        if (p == 0 || s == 0) return 0;
+        let tmp: []float;
+        for (i, 16) tmp.push(d3dx_at(s, i));
+        for (r, 4) {
+            for (c, 4) d3dx_put(p, r * 4 + c, tmp[c * 4 + r]);
+        }
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixInverse", 3, fn (): unsigned long {
+        return d3dx_inverse(arg(0), arg(1), arg(2));
+    });
+    api("d3dx9", "D3DXMatrixLookAtLH", 4, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        let eye = arg(1);
+        let at = arg(2);
+        let up = arg(3);
+        let zx = d3dx_v3(at, 0) - d3dx_v3(eye, 0);
+        let zy = d3dx_v3(at, 1) - d3dx_v3(eye, 1);
+        let zz = d3dx_v3(at, 2) - d3dx_v3(eye, 2);
+        let z = heap_alloc(16, true);
+        d3dx_norm(zx, zy, zz, z);
+        let x = heap_alloc(16, true);
+        d3dx_cross(d3dx_v3(up, 0), d3dx_v3(up, 1), d3dx_v3(up, 2), d3dx_at(z, 0), d3dx_at(z, 1), d3dx_at(z, 2), x);
+        d3dx_norm(d3dx_at(x, 0), d3dx_at(x, 1), d3dx_at(x, 2), x);
+        let y = heap_alloc(16, true);
+        d3dx_cross(d3dx_at(z, 0), d3dx_at(z, 1), d3dx_at(z, 2), d3dx_at(x, 0), d3dx_at(x, 1), d3dx_at(x, 2), y);
+        d3dx_ident(p);
+        d3dx_put(p, 0, d3dx_at(x, 0));
+        d3dx_put(p, 1, d3dx_at(y, 0));
+        d3dx_put(p, 2, d3dx_at(z, 0));
+        d3dx_put(p, 4, d3dx_at(x, 1));
+        d3dx_put(p, 5, d3dx_at(y, 1));
+        d3dx_put(p, 6, d3dx_at(z, 1));
+        d3dx_put(p, 8, d3dx_at(x, 2));
+        d3dx_put(p, 9, d3dx_at(y, 2));
+        d3dx_put(p, 10, d3dx_at(z, 2));
+        d3dx_put(p, 12, -d3dx_dot(d3dx_at(x, 0), d3dx_at(x, 1), d3dx_at(x, 2), d3dx_v3(eye, 0), d3dx_v3(eye, 1), d3dx_v3(eye, 2)));
+        d3dx_put(p, 13, -d3dx_dot(d3dx_at(y, 0), d3dx_at(y, 1), d3dx_at(y, 2), d3dx_v3(eye, 0), d3dx_v3(eye, 1), d3dx_v3(eye, 2)));
+        d3dx_put(p, 14, -d3dx_dot(d3dx_at(z, 0), d3dx_at(z, 1), d3dx_at(z, 2), d3dx_v3(eye, 0), d3dx_v3(eye, 1), d3dx_v3(eye, 2)));
+        return p;
+    });
+    api("d3dx9", "D3DXMatrixPerspectiveFovLH", 5, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0;
+        let fovy = argf32(1);
+        let aspect = argf32(2);
+        let zn = argf32(3);
+        let zf = argf32(4);
+        let ys = 1.0 / tan(fovy * 0.5);
+        let xs = aspect == 0.0 ? ys : ys / aspect;
+        d3dx_mzero(p);
+        d3dx_put(p, 0, xs);
+        d3dx_put(p, 5, ys);
+        d3dx_put(p, 10, zf / (zf - zn));
+        d3dx_put(p, 11, 1.0);
+        d3dx_put(p, 14, -zn * zf / (zf - zn));
+        return p;
+    });
+    api("d3dx9", "D3DXVec3Normalize", 2, fn (): unsigned long {
+        let o = arg(0);
+        let v = arg(1);
+        if (o == 0 || v == 0) return 0;
+        d3dx_norm(d3dx_v3(v, 0), d3dx_v3(v, 1), d3dx_v3(v, 2), o);
+        return o;
+    });
+    api("d3dx9", "D3DXVec3Subtract", 3, fn (): unsigned long {
+        let o = arg(0);
+        if (o == 0) return 0;
+        d3dx_wv(o, d3dx_v3(arg(1), 0) - d3dx_v3(arg(2), 0), d3dx_v3(arg(1), 1) - d3dx_v3(arg(2), 1), d3dx_v3(arg(1), 2) - d3dx_v3(arg(2), 2));
+        return o;
+    });
+    api("d3dx9", "D3DXVec3Add", 3, fn (): unsigned long {
+        let o = arg(0);
+        if (o == 0) return 0;
+        d3dx_wv(o, d3dx_v3(arg(1), 0) + d3dx_v3(arg(2), 0), d3dx_v3(arg(1), 1) + d3dx_v3(arg(2), 1), d3dx_v3(arg(1), 2) + d3dx_v3(arg(2), 2));
+        return o;
+    });
+    api("d3dx9", "D3DXVec3Cross", 3, fn (): unsigned long {
+        let o = arg(0);
+        if (o == 0) return 0;
+        d3dx_cross(d3dx_v3(arg(1), 0), d3dx_v3(arg(1), 1), d3dx_v3(arg(1), 2), d3dx_v3(arg(2), 0), d3dx_v3(arg(2), 1), d3dx_v3(arg(2), 2), o);
+        return o;
+    });
+    api("d3dx9", "D3DXVec3Dot", 2, fn (): unsigned long {
+        return ret_float(d3dx_dot(d3dx_v3(arg(0), 0), d3dx_v3(arg(0), 1), d3dx_v3(arg(0), 2), d3dx_v3(arg(1), 0), d3dx_v3(arg(1), 1), d3dx_v3(arg(1), 2)));
+    });
+    api("d3dx9", "D3DXVec3Length", 1, fn (): unsigned long {
+        let x = d3dx_v3(arg(0), 0);
+        let y = d3dx_v3(arg(0), 1);
+        let z = d3dx_v3(arg(0), 2);
+        return ret_float(sqrt(x * x + y * y + z * z));
+    });
+    api("d3dx9", "D3DXVec3TransformCoord", 3, fn (): unsigned long {
+        let o = arg(0);
+        let v = arg(1);
+        let m = arg(2);
+        if (o == 0 || v == 0 || m == 0) return 0;
+        let x = d3dx_v3(v, 0);
+        let y = d3dx_v3(v, 1);
+        let z = d3dx_v3(v, 2);
+        let w = x * d3dx_at(m, 3) + y * d3dx_at(m, 7) + z * d3dx_at(m, 11) + d3dx_at(m, 15);
+        if (w == 0.0) w = 1.0;
+        d3dx_wv(o, (x * d3dx_at(m, 0) + y * d3dx_at(m, 4) + z * d3dx_at(m, 8) + d3dx_at(m, 12)) / w, (x * d3dx_at(m, 1) + y * d3dx_at(m, 5) + z * d3dx_at(m, 9) + d3dx_at(m, 13)) / w, (x * d3dx_at(m, 2) + y * d3dx_at(m, 6) + z * d3dx_at(m, 10) + d3dx_at(m, 14)) / w);
+        return o;
+    });
+    api("d3dx9", "D3DXCreateTextureFromFileInMemory", 4, fn (): unsigned long {
+        let tex = d3dx_load_ptr(arg(1), (int)arg(2));
+        if (tex == 0 || arg(3) == 0) return 0x80004005;
+        wrptr(arg(3), tex);
+        return 0;
+    });
+    api("d3dx9", "D3DXCreateTextureFromFileInMemoryEx", 15, fn (): unsigned long {
+        let tex = d3dx_load_ptr(arg(1), (int)arg(2));
+        if (tex == 0 || arg(14) == 0) return 0x80004005;
+        wrptr(arg(14), tex);
+        return 0;
+    });
+    api("d3dx9", "D3DXCreateTextureFromFileA", 3, fn (): unsigned long {
+        let tex = d3dx_file(read_cstr(arg(1), 1024));
+        if (tex == 0 || arg(2) == 0) return 0x80004005;
+        wrptr(arg(2), tex);
+        return 0;
+    });
+    api("d3dx9", "D3DXCreateTextureFromFileW", 3, fn (): unsigned long {
+        let tex = d3dx_file(read_wstr(arg(1), 1024));
+        if (tex == 0 || arg(2) == 0) return 0x80004005;
+        wrptr(arg(2), tex);
+        return 0;
+    });
+    api("d3dx9", "D3DXCreateSprite", 2, fn (): unsigned long {
+        let outp = arg(1);
+        if (outp == 0) return 0x80004005;
+        let s = dx_new(DX_SPRITE, d3dx_sprite_vt(), 0x40);
+        DX[s].back = arg(0);
+        for (i, 16) DX[s].mworld.push((i == 0 || i == 5 || i == 10 || i == 15) ? 1.0 : 0.0);
+        wrptr(outp, s);
+        return 0;
+    });
+}

@@ -1,0 +1,157 @@
+// libc++ and libunwind, the C++ runtime clang links (Itanium names).
+// msvcp140 is the MSVC side and lives in w32msvcp.nxa. cout is a real guest
+// object: inline inserters call virtual xsputn, which writes the console.
+// throw still cannot unwind, so a catch does not run.
+
+let CX_VIRT: unsigned long = 0;
+let CX_XSPUTN: unsigned long = 0;
+let CX_OVT: unsigned long = 0;
+let CX_SVT: unsigned long = 0;
+
+fn cx_num(n: long): string {
+    if (n == 0) return "0";
+    let neg = n < 0;
+    let u: unsigned long = neg ? (unsigned long)(0 - n) : (unsigned long)n;
+    let s = "";
+    while (u > 0) {
+        s = (string)(u % 10) + s;
+        u = u / 10;
+    }
+    if (neg) s = "-" + s;
+    return s;
+}
+
+fn cx_stream(sb: unsigned long): unsigned long {
+    let o = heap_alloc(0x100, true);
+    wrptr(o, CX_OVT);
+    wrptr(o + 8, CX_OVT);
+    wr32(o + 16, 0x1002);
+    wr64(o + 24, 6);
+    wrptr(o + 48, sb);
+    wr32(o + 152, 0x20);
+    return o;
+}
+
+// vptr[-24] is the virtual-base offset (8 for ostream), [-16] offset-to-top, [-8] typeinfo.
+fn cx_vtable(xs: unsigned long): unsigned long {
+    let raw = heap_alloc(0xB0, true);
+    wr64(raw, 8);
+    let fns = raw + 24;
+    for (i, 14) wrptr(fns + (unsigned long)(i * 8), CX_VIRT);
+    if (xs != 0) wrptr(fns + 0x60, xs);
+    return fns;
+}
+
+fn cx_init_data() {
+    CX_VIRT = new_stub("libc++.dll", "__cx_virt");
+    CX_XSPUTN = new_stub("libc++.dll", "__cx_xsputn");
+    CX_OVT = cx_vtable(0);
+    CX_SVT = cx_vtable(CX_XSPUTN);
+    let sb = heap_alloc(0x40, true);
+    wrptr(sb, CX_SVT);
+    api_data("libc++", "_ZNSt3__14coutE", cx_stream(sb));
+    api_data("libc++", "_ZNSt3__14cerrE", cx_stream(sb));
+    api_data("libc++", "_ZNSt3__14clogE", cx_stream(sb));
+    api_data("libc++", "_ZNSt3__15ctypeIcE2idE", heap_alloc(8, true));
+    let ti = heap_alloc(0x40, true);
+    api_data("libc++", "_ZTVN10__cxxabiv117__class_type_infoE", ti);
+    api_data("libc++", "_ZTVN10__cxxabiv120__si_class_type_infoE", ti);
+    api_data("libc++", "_ZTVSt12length_error", ti);
+}
+
+fn reg_cxx() {
+    let c = "libc++";
+    api(c, "__cx_virt", 0, fn (): unsigned long { return 0; });
+    api(c, "__cx_xsputn", 3, fn (): unsigned long {
+        let p = arg(1);
+        let n = (long)arg(2);
+        if (n < 0) n = 0;
+        if (n > 0x100000) n = 0x100000;
+        if (p != 0 && n > 0) con_write(mem_read_str(p, (unsigned long)n));
+        return (unsigned long)n;
+    });
+    api(c, "_Znwy", 1, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    api(c, "_Znam", 1, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    api(c, "_ZdlPv", 1, fn (): unsigned long {
+        heap_free(arg(0));
+        return 0;
+    });
+    api(c, "_ZdaPv", 1, fn (): unsigned long {
+        heap_free(arg(0));
+        return 0;
+    });
+    api(c, "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEi", 2, fn (): unsigned long {
+        con_write(cx_num((long)sx32(arg(1))));
+        return arg(0);
+    });
+    api(c, "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEl", 2, fn (): unsigned long {
+        con_write(cx_num((long)arg(1)));
+        return arg(0);
+    });
+    api(c, "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEx", 2, fn (): unsigned long {
+        con_write(cx_num((long)arg(1)));
+        return arg(0);
+    });
+    api(c, "_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5flushEv", 1, fn (): unsigned long { return arg(0); });
+    api(c, "_ZNSt3__18ios_base5clearEj", 2, fn (): unsigned long {
+        let self = arg(0);
+        if (self >= 0x10000) wr32(self + 32, arg32(1));
+        return 0;
+    });
+    api(c, "_ZNSt3__18ios_base33__set_badbit_and_consider_rethrowEv", 1, fn (): unsigned long {
+        let self = arg(0);
+        if (self >= 0x10000) wr32(self + 32, rd32(self + 32) | 1);
+        return 0;
+    });
+    api(c, "_ZNSt13runtime_errorC1EPKc", 2, fn (): unsigned long {
+        let self = arg(0);
+        if (self >= 0x10000) {
+            wrptr(self, CX_OVT);
+            wrptr(self + 8, arg(1));
+        }
+        return self;
+    });
+    api(c, "_ZNSt11logic_errorC2EPKc", 2, fn (): unsigned long {
+        let self = arg(0);
+        if (self >= 0x10000) {
+            wrptr(self, CX_OVT);
+            wrptr(self + 8, arg(1));
+        }
+        return self;
+    });
+    api(c, "_ZNSt13runtime_errorD1Ev", 1, fn (): unsigned long { return arg(0); });
+    api(c, "_ZNSt12length_errorD1Ev", 1, fn (): unsigned long { return arg(0); });
+    api(c, "_ZNSt3__16localeD1Ev", 1, fn (): unsigned long { return 0; });
+    api(c, "_ZNKSt3__16locale9use_facetERNS0_2idE", 2, fn (): unsigned long { return heap_alloc(0x40, true); });
+    api(c, "_ZNKSt3__18ios_base6getlocEv", 1, fn (): unsigned long { return 0; });
+    api(c, "_ZSt19uncaught_exceptionsv", 0, fn (): unsigned long { return 0; });
+    api(c, "_ZSt9terminatev", 0, fn (): unsigned long {
+        process_exit(3, "exit code", false);
+        return 0;
+    });
+    api(c, "__cxa_allocate_exception", 1, fn (): unsigned long { return heap_alloc(arg(0) + 0x80, true); });
+    api(c, "__cxa_free_exception", 1, fn (): unsigned long {
+        heap_free(arg(0));
+        return 0;
+    });
+    api(c, "__cxa_begin_catch", 1, fn (): unsigned long { return arg(0); });
+    api(c, "__cxa_end_catch", 0, fn (): unsigned long { return 0; });
+    api(c, "__cxa_throw", 3, fn (): unsigned long {
+        let msg = "";
+        let obj = arg(0);
+        if (obj >= 0x10000) {
+            let p = rd64(obj + 8);
+            if (p >= 0x10000) msg = read_cstr(p, 200);
+        }
+        con_write("libc++abi: terminating due to uncaught exception");
+        if (len(msg) > 0) con_write(": " + msg);
+        con_write("\n");
+        process_exit(3, "exit code", false);
+        return 0;
+    });
+    api(c, "__gxx_personality_seh0", 6, fn (): unsigned long { return 8; });
+    api("libunwind", "_Unwind_Resume", 1, fn (): unsigned long {
+        process_exit(3, "exit code", false);
+        return 0;
+    });
+}

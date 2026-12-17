@@ -770,6 +770,272 @@ export class HostGL {
     return false;
   }
 
+  /** Make sure a backbuffer of this size is current. Used by D3D9 Present/Clear. */
+  ensureCurrent(width, height) {
+    const w = width | 0 || this.width;
+    const h = height | 0 || this.height;
+    if (!this.ensure(w, h)) return false;
+    if (!this.currentCtx) {
+      const id = this.createContext();
+      this.makeCurrent(0, id);
+    } else if (this.width !== w || this.height !== h) {
+      this.ensure(w, h);
+    }
+    return !!this.currentCtx;
+  }
+
+  /**
+   * Pixel-space colored triangles. verts is a flat list of x,y,r,g,b,a
+   * (0..1 color), three vertices per triangle. y grows downward.
+   */
+  drawScreenTris(verts, width, height) {
+    const w = width | 0 || this.width;
+    const h = height | 0 || this.height;
+    if (!this.ensureCurrent(w, h)) return;
+    if (this.gl) this._screenTrisGL(verts, w, h);
+    else this._screenTrisSoft(verts, w, h);
+    this.drawCount++;
+    if (this.display) this.display.contentDraws++;
+  }
+
+  _screenProgram() {
+    if (this._screenProg) return this._screenProg;
+    const gl = this.gl;
+    if (!gl) return null;
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(
+      vs,
+      "attribute vec2 aPos;attribute vec4 aColor;varying vec4 vColor;void main(){gl_Position=vec4(aPos,0.0,1.0);vColor=aColor;}"
+    );
+    gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(
+      fs,
+      "precision mediump float;varying vec4 vColor;void main(){gl_FragColor=vColor;}"
+    );
+    gl.compileShader(fs);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.bindAttribLocation(prog, 0, "aPos");
+    gl.bindAttribLocation(prog, 1, "aColor");
+    gl.linkProgram(prog);
+    this._screenProg = prog;
+    this._screenBuf = gl.createBuffer();
+    return prog;
+  }
+
+  _screenTrisGL(verts, w, h) {
+    const gl = this.gl;
+    const prog = this._screenProgram();
+    if (!prog) return;
+    const n = (verts.length / 6) | 0;
+    const data = new Float32Array(n * 6);
+    for (let i = 0; i < n; i++) {
+      const x = verts[i * 6];
+      const y = verts[i * 6 + 1];
+      data[i * 6] = (x / w) * 2 - 1;
+      data[i * 6 + 1] = 1 - (y / h) * 2;
+      data[i * 6 + 2] = verts[i * 6 + 2];
+      data[i * 6 + 3] = verts[i * 6 + 3];
+      data[i * 6 + 4] = verts[i * 6 + 4];
+      data[i * 6 + 5] = verts[i * 6 + 5];
+    }
+    gl.useProgram(prog);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._screenBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 24, 0);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 24, 8);
+    gl.disable(gl.DEPTH_TEST);
+    gl.drawArrays(gl.TRIANGLES, 0, n);
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  _screenTrisSoft(verts, w, h) {
+    if (!this._soft) return;
+    const pix = this._soft;
+    const triCount = (verts.length / 18) | 0;
+    for (let t = 0; t < triCount; t++) {
+      const b = t * 18;
+      const xs = [verts[b], verts[b + 6], verts[b + 12]];
+      const ys = [verts[b + 1], verts[b + 7], verts[b + 13]];
+      let minX = Math.max(0, Math.floor(Math.min(xs[0], xs[1], xs[2])));
+      let maxX = Math.min(w - 1, Math.ceil(Math.max(xs[0], xs[1], xs[2])));
+      let minY = Math.max(0, Math.floor(Math.min(ys[0], ys[1], ys[2])));
+      let maxY = Math.min(h - 1, Math.ceil(Math.max(ys[0], ys[1], ys[2])));
+      const area = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (xs[2] - xs[0]) * (ys[1] - ys[0]);
+      if (area === 0) continue;
+      for (let y = minY; y <= maxY; y++) {
+        for (let x = minX; x <= maxX; x++) {
+          const w0 = (xs[1] - x) * (ys[2] - y) - (xs[2] - x) * (ys[1] - y);
+          const w1 = (xs[2] - x) * (ys[0] - y) - (xs[0] - x) * (ys[2] - y);
+          const w2 = (xs[0] - x) * (ys[1] - y) - (xs[1] - x) * (ys[0] - y);
+          if (w0 * area < 0 || w1 * area < 0 || w2 * area < 0) continue;
+          const a0 = w0 / area;
+          const a1 = w1 / area;
+          const a2 = w2 / area;
+          const r = verts[b + 2] * a0 + verts[b + 8] * a1 + verts[b + 14] * a2;
+          const g = verts[b + 3] * a0 + verts[b + 9] * a1 + verts[b + 15] * a2;
+          const bl = verts[b + 4] * a0 + verts[b + 10] * a1 + verts[b + 16] * a2;
+          const al = verts[b + 5] * a0 + verts[b + 11] * a1 + verts[b + 17] * a2;
+          const i = (y * w + x) * 4;
+          pix[i] = Math.max(0, Math.min(255, (r * 255) | 0));
+          pix[i + 1] = Math.max(0, Math.min(255, (g * 255) | 0));
+          pix[i + 2] = Math.max(0, Math.min(255, (bl * 255) | 0));
+          pix[i + 3] = Math.max(0, Math.min(255, (al * 255) | 0));
+        }
+      }
+    }
+  }
+
+  /**
+   * Pixel-space textured triangles. verts is x,y,r,g,b,a,u,v per vertex
+   * (y down, u/v with v = 0 at the top). image is { w, h, rgba, rev }.
+   */
+  drawScreenTrisUV(verts, width, height, image) {
+    const w = width | 0 || this.width;
+    const h = height | 0 || this.height;
+    if (!image || !image.rgba || !this.ensureCurrent(w, h)) return;
+    if (this.gl) this._screenTrisUVGL(verts, w, h, image);
+    else this._screenTrisUVSoft(verts, w, h, image);
+    this.drawCount++;
+    if (this.display) this.display.contentDraws++;
+  }
+
+  _screenTexProgram() {
+    if (this._screenTexProg) return this._screenTexProg;
+    const gl = this.gl;
+    if (!gl) return null;
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(
+      vs,
+      "attribute vec2 aPos;attribute vec4 aColor;attribute vec2 aUv;varying vec4 vColor;varying vec2 vUv;void main(){gl_Position=vec4(aPos,0.0,1.0);vColor=aColor;vUv=aUv;}"
+    );
+    gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(
+      fs,
+      "precision mediump float;varying vec4 vColor;varying vec2 vUv;uniform sampler2D uTex;void main(){gl_FragColor=texture2D(uTex,vec2(vUv.x,1.0-vUv.y))*vColor;}"
+    );
+    gl.compileShader(fs);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.bindAttribLocation(prog, 0, "aPos");
+    gl.bindAttribLocation(prog, 1, "aColor");
+    gl.bindAttribLocation(prog, 2, "aUv");
+    gl.linkProgram(prog);
+    this._screenTexProg = prog;
+    this._screenTexBuf = gl.createBuffer();
+    return prog;
+  }
+
+  _uploadScreenTex(image) {
+    const gl = this.gl;
+    if (!image._glTex || image._glOwner !== gl) {
+      image._glTex = gl.createTexture();
+      image._glOwner = gl;
+      image._glRev = -1;
+    }
+    gl.bindTexture(gl.TEXTURE_2D, image._glTex);
+    if (image._glRev !== image.rev) {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, image.w, image.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, image.rgba);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      image._glRev = image.rev;
+    }
+  }
+
+  _screenTrisUVGL(verts, w, h, image) {
+    const gl = this.gl;
+    const prog = this._screenTexProgram();
+    if (!prog) return;
+    const n = (verts.length / 8) | 0;
+    const data = new Float32Array(n * 8);
+    for (let i = 0; i < n; i++) {
+      data[i * 8] = (verts[i * 8] / w) * 2 - 1;
+      data[i * 8 + 1] = 1 - (verts[i * 8 + 1] / h) * 2;
+      data[i * 8 + 2] = verts[i * 8 + 2];
+      data[i * 8 + 3] = verts[i * 8 + 3];
+      data[i * 8 + 4] = verts[i * 8 + 4];
+      data[i * 8 + 5] = verts[i * 8 + 5];
+      data[i * 8 + 6] = verts[i * 8 + 6];
+      data[i * 8 + 7] = verts[i * 8 + 7];
+    }
+    this._uploadScreenTex(image);
+    gl.useProgram(prog);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, image._glTex);
+    const loc = gl.getUniformLocation(prog, "uTex");
+    if (loc) gl.uniform1i(loc, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this._screenTexBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STREAM_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.enableVertexAttribArray(1);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 32, 0);
+    gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 32, 8);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawArrays(gl.TRIANGLES, 0, n);
+    gl.disable(gl.BLEND);
+    gl.enable(gl.DEPTH_TEST);
+  }
+
+  _screenTrisUVSoft(verts, w, h, image) {
+    if (!this._soft) return;
+    const pix = this._soft;
+    const tw = image.w | 0;
+    const th = image.h | 0;
+    const src = image.rgba;
+    const triCount = (verts.length / 24) | 0;
+    for (let t = 0; t < triCount; t++) {
+      const b = t * 24;
+      const xs = [verts[b], verts[b + 8], verts[b + 16]];
+      const ys = [verts[b + 1], verts[b + 9], verts[b + 17]];
+      let minX = Math.max(0, Math.floor(Math.min(xs[0], xs[1], xs[2])));
+      let maxX = Math.min(w - 1, Math.ceil(Math.max(xs[0], xs[1], xs[2])));
+      let minY = Math.max(0, Math.floor(Math.min(ys[0], ys[1], ys[2])));
+      let maxY = Math.min(h - 1, Math.ceil(Math.max(ys[0], ys[1], ys[2])));
+      const area = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (xs[2] - xs[0]) * (ys[1] - ys[0]);
+      if (area === 0) continue;
+      for (let y = minY; y <= maxY; y++) {
+        for (let x = minX; x <= maxX; x++) {
+          const w0 = (xs[1] - x) * (ys[2] - y) - (xs[2] - x) * (ys[1] - y);
+          const w1 = (xs[2] - x) * (ys[0] - y) - (xs[0] - x) * (ys[2] - y);
+          const w2 = (xs[0] - x) * (ys[1] - y) - (xs[1] - x) * (ys[0] - y);
+          if (w0 * area < 0 || w1 * area < 0 || w2 * area < 0) continue;
+          const a0 = w0 / area;
+          const a1 = w1 / area;
+          const a2 = w2 / area;
+          const u = verts[b + 6] * a0 + verts[b + 14] * a1 + verts[b + 22] * a2;
+          const v = verts[b + 7] * a0 + verts[b + 15] * a1 + verts[b + 23] * a2;
+          const tx = Math.max(0, Math.min(tw - 1, (u * tw) | 0));
+          const ty = Math.max(0, Math.min(th - 1, (v * th) | 0));
+          const s = (ty * tw + tx) * 4;
+          const ta = src[s + 3] / 255;
+          if (ta <= 0) continue;
+          const vr = verts[b + 2] * a0 + verts[b + 10] * a1 + verts[b + 18] * a2;
+          const vg = verts[b + 3] * a0 + verts[b + 11] * a1 + verts[b + 19] * a2;
+          const vb = verts[b + 4] * a0 + verts[b + 12] * a1 + verts[b + 20] * a2;
+          const i = (y * w + x) * 4;
+          const sa = ta * (verts[b + 5] * a0 + verts[b + 13] * a1 + verts[b + 21] * a2);
+          pix[i] = Math.max(0, Math.min(255, (src[s] * vr * sa + pix[i] * (1 - sa)) | 0));
+          pix[i + 1] = Math.max(0, Math.min(255, (src[s + 1] * vg * sa + pix[i + 1] * (1 - sa)) | 0));
+          pix[i + 2] = Math.max(0, Math.min(255, (src[s + 2] * vb * sa + pix[i + 2] * (1 - sa)) | 0));
+          pix[i + 3] = 255;
+        }
+      }
+    }
+  }
+
   flush() {
     if (this.gl) this.gl.flush();
   }

@@ -1,4 +1,7 @@
+import { inflateRaw } from "./zip.js";
+
 const NXW_MAGIC = 0x0157584e; // "NXW\x01" little-endian
+const NXW_DEFLATE = 4; // flags bit 2: payload is raw deflate
 
 export function parseNXW(buffer) {
   const view = new DataView(buffer);
@@ -11,6 +14,9 @@ export function parseNXW(buffer) {
   if (version !== 1) throw new Error(`Unsupported NXW version: ${version}`);
 
   const flags = view.getUint16(6, true);
+  if (flags & NXW_DEFLATE) {
+    throw new Error("Compressed NXW payload: use openNXW()");
+  }
   const machine = view.getUint16(8, true);
   const subsystem = view.getUint16(10, true);
   const entryPoint = view.getUint32(12, true);
@@ -61,7 +67,7 @@ export function parseNXW(buffer) {
   const payload = new Uint8Array(buffer, payloadStart);
 
   return {
-    flags,
+    flags: flags & ~NXW_DEFLATE,
     pe64: !!(flags & 1),
     isDll: !!(flags & 2) || !!manifest.dll,
     machine,
@@ -78,6 +84,27 @@ export function parseNXW(buffer) {
     payload,
     payloadStart,
   };
+}
+
+// Accepts a plain NXW or one whose payload was stored with --compress (raw deflate).
+export async function openNXW(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.byteLength < 52) throw new Error("File too small for NXW header");
+  const flags = view.getUint16(6, true);
+  if ((flags & NXW_DEFLATE) === 0) {
+    return parseNXW(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  }
+  const manifestLen = view.getUint32(32, true);
+  const numSections = view.getUint16(36, true);
+  const payloadStart = 52 + manifestLen + numSections * 32;
+  if (payloadStart > bytes.byteLength) throw new Error("Truncated compressed payload");
+  const inflated = await inflateRaw(bytes.subarray(payloadStart));
+  const out = new Uint8Array(payloadStart + inflated.length);
+  out.set(bytes.subarray(0, payloadStart), 0);
+  out.set(inflated, payloadStart);
+  out[6] = flags & ~NXW_DEFLATE;
+  return parseNXW(out.buffer);
 }
 
 export const MACHINE_NAMES = {

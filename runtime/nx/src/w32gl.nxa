@@ -1,0 +1,1488 @@
+// opengl32: a software OpenGL 1.1 subset (immediate mode, client arrays,
+// matrices, depth test, 2D textures, alpha blending) drawing into the
+// window's surface on SwapBuffers.
+#include <math.h>
+
+struct GlTex {
+    w: int;
+    h: int;
+    px: []int;
+    linear: bool;
+    clamp: bool;
+}
+
+let GL_ON: bool = false;
+let GL_HWND: unsigned long = 0;
+let GL_W: int = 0;
+let GL_H: int = 0;
+let GL_COLOR: []int;
+let GL_DEPTH: []float;
+let GL_SWAPS: int = 0;
+let GL_CALLS: int = 0;
+let GL_CLEAR: int = 0;
+let GL_CLEAR_A: float = 0.0;
+let GL_CLEAR_DEPTH: float = 1.0;
+let GL_VX: int = 0;
+let GL_VY: int = 0;
+let GL_VW: int = 0;
+let GL_VH: int = 0;
+let GL_MODE: int = 0x1700;
+let GL_MV: []float;
+let GL_PJ: []float;
+let GL_TM: []float;
+let GL_MV_STACK: []float;
+let GL_PJ_STACK: []float;
+let GL_TM_STACK: []float;
+let GL_CR: float = 1.0;
+let GL_CG: float = 1.0;
+let GL_CB: float = 1.0;
+let GL_CA: float = 1.0;
+let GL_TS: float = 0.0;
+let GL_TT: float = 0.0;
+let GL_PRIM: int = -1;
+// vertices of the current primitive: clip x y z w, r g b a, s t (10 floats each)
+let GL_VERTS: []float;
+let GL_DEPTH_TEST: bool = false;
+let GL_DEPTH_WRITE: bool = true;
+let GL_DEPTH_FUNC: int = 0x201;
+let GL_BLEND: bool = false;
+let GL_BLEND_SRC: int = 1;
+let GL_BLEND_DST: int = 0;
+let GL_TEX_ON: bool = false;
+let GL_CULL: bool = false;
+let GL_CULL_MODE: int = 0x405;
+let GL_FRONT_CCW: bool = true;
+let GL_ALPHA_TEST: bool = false;
+let GL_ALPHA_REF: float = 0.0;
+let GL_SCISSOR: bool = false;
+let GL_SX: int = 0;
+let GL_SY: int = 0;
+let GL_SW: int = 0;
+let GL_SH: int = 0;
+let GL_TEXS: map[int]GlTex;
+let GL_NEXT_TEX: int = 1;
+let GL_BOUND: int = 0;
+let GL_STRINGS: map[int]unsigned long;
+let GL_ERROR: unsigned long = 0;
+let GL_PFD_SET: bool = false;
+let GL_MASK_R: bool = true;
+let GL_POINT: float = 1.0;
+// client arrays: enabled, size, type, stride, pointer
+let GL_ARR_ON: []int;
+let GL_ARR_SIZE: []int;
+let GL_ARR_TYPE: []int;
+let GL_ARR_STRIDE: []int;
+let GL_ARR_PTR: []unsigned long;
+let GL_LISTS: int = 1;
+// GL 2+ objects: names only (shaders do not run in the software rasterizer)
+let GL_NEXT_NAME: unsigned long = 1;
+let GL_PROGRAM: unsigned long = 0;
+let GL_SHADER_NOTE: bool = false;
+
+fn gl_reset() {
+    GL_ON = false;
+    GL_HWND = 0;
+    GL_W = 0;
+    GL_H = 0;
+    GL_COLOR.clear();
+    GL_DEPTH.clear();
+    GL_SWAPS = 0;
+    GL_CALLS = 0;
+    GL_CLEAR = 0;
+    GL_PFD_SET = false;
+    GL_MV.clear();
+    GL_PJ.clear();
+    GL_TM.clear();
+    for (i, 16) {
+        let v = i % 5 == 0 ? 1.0 : 0.0;
+        GL_MV.push(v);
+        GL_PJ.push(v);
+        GL_TM.push(v);
+    }
+    GL_MV_STACK.clear();
+    GL_PJ_STACK.clear();
+    GL_TM_STACK.clear();
+    GL_MODE = 0x1700;
+    GL_CR = 1.0;
+    GL_CG = 1.0;
+    GL_CB = 1.0;
+    GL_CA = 1.0;
+    GL_PRIM = -1;
+    GL_VERTS.clear();
+    GL_DEPTH_TEST = false;
+    GL_BLEND = false;
+    GL_TEX_ON = false;
+    GL_CULL = false;
+    GL_ALPHA_TEST = false;
+    GL_SCISSOR = false;
+    GL_TEXS.clear();
+    GL_NEXT_TEX = 1;
+    GL_BOUND = 0;
+    GL_STRINGS.clear();
+    GL_ERROR = 0;
+    GL_ARR_ON.clear();
+    GL_ARR_SIZE.clear();
+    GL_ARR_TYPE.clear();
+    GL_ARR_STRIDE.clear();
+    GL_ARR_PTR.clear();
+    GL_NEXT_NAME = 1;
+    GL_PROGRAM = 0;
+    GL_SHADER_NOTE = false;
+    for (i, 3) {
+        GL_ARR_ON.push(0);
+        GL_ARR_SIZE.push(4);
+        GL_ARR_TYPE.push(0x1406);
+        GL_ARR_STRIDE.push(0);
+        GL_ARR_PTR.push(0);
+    }
+}
+
+fn gl_finish() {
+    if (GL_ON || GL_SWAPS > 0) host_print("[gl] presented " + (string)GL_SWAPS + " swap(s), " + (string)GL_CALLS + " draw/clear call(s)\n");
+}
+
+fn gl_set_pixel_format(hdc: unsigned long) {
+    GL_PFD_SET = true;
+    if (DCS.has(hdc)) GL_HWND = DCS[hdc].hwnd;
+}
+
+// make sure the GL buffers match the window client size
+fn gl_size() {
+    let h = GL_HWND;
+    if (!win_alive(h)) h = MAIN_HWND;
+    if (!win_alive(h)) return;
+    let w = client_w(WINS[h]);
+    let hh = client_h(WINS[h]);
+    if (w == GL_W && hh == GL_H && len(GL_COLOR) == w * hh) return;
+    let first = GL_W == 0;
+    GL_W = w;
+    GL_H = hh;
+    GL_COLOR.clear();
+    GL_DEPTH.clear();
+    for (i, w * hh) {
+        GL_COLOR.push(0);
+        GL_DEPTH.push(1.0);
+    }
+    if (first) {
+        GL_VX = 0;
+        GL_VY = 0;
+        GL_VW = w;
+        GL_VH = hh;
+    }
+}
+
+fn gl_swap(hdc: unsigned long) {
+    GL_SWAPS += 1;
+    gl_size();
+    let h = GL_HWND;
+    if (DCS.has(hdc) && win_alive(DCS[hdc].hwnd)) h = DCS[hdc].hwnd;
+    if (!win_alive(h)) return;
+    let tmp = new_dc(h);
+    if (dc_target(tmp)) {
+        let w = GL_W;
+        let hh = GL_H;
+        for (y, hh) {
+            let ty = T_OY + y;
+            if (ty < T_CY0 || ty >= T_CY1) continue;
+            let srow = (hh - 1 - y) * w;
+            for (x, w) {
+                let tx = T_OX + x;
+                if (tx < T_CX0 || tx >= T_CX1) continue;
+                WSURF[T_WIN][ty * T_W + tx] = GL_COLOR[srow + x];
+            }
+        }
+        dc_done();
+    }
+    DCS.remove(tmp);
+    DISPLAY_DIRTY = true;
+}
+
+// ------------------------------------------------------------ matrices
+
+fn gl_cur(): *[]float {
+    if (GL_MODE == 0x1701) return &GL_PJ;
+    if (GL_MODE == 0x1702) return &GL_TM;
+    return &GL_MV;
+}
+
+// m = m * b (column-major, like OpenGL)
+fn gl_mul(b: []float) {
+    let m = gl_cur();
+    let r: []float;
+    for (i, 16) r.push(0.0);
+    for (c, 4) {
+        for (rr, 4) {
+            let s = 0.0;
+            for (k, 4) s += (*m)[k * 4 + rr] * b[c * 4 + k];
+            r[c * 4 + rr] = s;
+        }
+    }
+    for (i, 16) (*m)[i] = r[i];
+}
+
+fn gl_identity(): []float {
+    let r: []float;
+    for (i, 16) r.push(i % 5 == 0 ? 1.0 : 0.0);
+    return r;
+}
+
+fn gl_translate(x: float, y: float, z: float) {
+    let t = gl_identity();
+    t[12] = x;
+    t[13] = y;
+    t[14] = z;
+    gl_mul(t);
+}
+
+fn gl_scale(x: float, y: float, z: float) {
+    let t = gl_identity();
+    t[0] = x;
+    t[5] = y;
+    t[10] = z;
+    gl_mul(t);
+}
+
+fn gl_rotate(deg: float, x0: float, y0: float, z0: float) {
+    let l = sqrt(x0 * x0 + y0 * y0 + z0 * z0);
+    if (l == 0.0) return;
+    let x = x0 / l;
+    let y = y0 / l;
+    let z = z0 / l;
+    let a = deg * 3.14159265358979323846 / 180.0;
+    let c = cos(a);
+    let s = sin(a);
+    let t = gl_identity();
+    t[0] = x * x * (1.0 - c) + c;
+    t[1] = y * x * (1.0 - c) + z * s;
+    t[2] = x * z * (1.0 - c) - y * s;
+    t[4] = x * y * (1.0 - c) - z * s;
+    t[5] = y * y * (1.0 - c) + c;
+    t[6] = y * z * (1.0 - c) + x * s;
+    t[8] = x * z * (1.0 - c) + y * s;
+    t[9] = y * z * (1.0 - c) - x * s;
+    t[10] = z * z * (1.0 - c) + c;
+    gl_mul(t);
+}
+
+fn gl_ortho(l: float, r: float, b: float, t: float, n: float, f: float) {
+    let m = gl_identity();
+    m[0] = 2.0 / (r - l);
+    m[5] = 2.0 / (t - b);
+    m[10] = -2.0 / (f - n);
+    m[12] = 0.0 - (r + l) / (r - l);
+    m[13] = 0.0 - (t + b) / (t - b);
+    m[14] = 0.0 - (f + n) / (f - n);
+    gl_mul(m);
+}
+
+fn gl_frustum(l: float, r: float, b: float, t: float, n: float, f: float) {
+    let m = gl_identity();
+    m[0] = 2.0 * n / (r - l);
+    m[5] = 2.0 * n / (t - b);
+    m[8] = (r + l) / (r - l);
+    m[9] = (t + b) / (t - b);
+    m[10] = 0.0 - (f + n) / (f - n);
+    m[11] = -1.0;
+    m[14] = -2.0 * f * n / (f - n);
+    m[15] = 0.0;
+    gl_mul(m);
+}
+
+fn gl_push() {
+    let m = gl_cur();
+    let st = GL_MODE == 0x1701 ? &GL_PJ_STACK : (GL_MODE == 0x1702 ? &GL_TM_STACK : &GL_MV_STACK);
+    for (i, 16) (*st).push((*m)[i]);
+}
+
+fn gl_pop() {
+    let m = gl_cur();
+    let st = GL_MODE == 0x1701 ? &GL_PJ_STACK : (GL_MODE == 0x1702 ? &GL_TM_STACK : &GL_MV_STACK);
+    if (len(*st) < 16) {
+        GL_ERROR = 0x504;
+        return;
+    }
+    let base = len(*st) - 16;
+    for (i, 16) (*m)[i] = (*st)[base + i];
+    for (i, 16) (*st).pop();
+}
+
+// ------------------------------------------------------------ vertices
+
+fn gl_vertex(x: float, y: float, z: float, w: float) {
+    if (GL_PRIM < 0) return;
+    // eye = MV * v, clip = PJ * eye
+    let ex = GL_MV[0] * x + GL_MV[4] * y + GL_MV[8] * z + GL_MV[12] * w;
+    let ey = GL_MV[1] * x + GL_MV[5] * y + GL_MV[9] * z + GL_MV[13] * w;
+    let ez = GL_MV[2] * x + GL_MV[6] * y + GL_MV[10] * z + GL_MV[14] * w;
+    let ew = GL_MV[3] * x + GL_MV[7] * y + GL_MV[11] * z + GL_MV[15] * w;
+    GL_VERTS.push(GL_PJ[0] * ex + GL_PJ[4] * ey + GL_PJ[8] * ez + GL_PJ[12] * ew);
+    GL_VERTS.push(GL_PJ[1] * ex + GL_PJ[5] * ey + GL_PJ[9] * ez + GL_PJ[13] * ew);
+    GL_VERTS.push(GL_PJ[2] * ex + GL_PJ[6] * ey + GL_PJ[10] * ez + GL_PJ[14] * ew);
+    GL_VERTS.push(GL_PJ[3] * ex + GL_PJ[7] * ey + GL_PJ[11] * ez + GL_PJ[15] * ew);
+    GL_VERTS.push(GL_CR);
+    GL_VERTS.push(GL_CG);
+    GL_VERTS.push(GL_CB);
+    GL_VERTS.push(GL_CA);
+    let s = GL_TM[0] * GL_TS + GL_TM[4] * GL_TT + GL_TM[12];
+    let t = GL_TM[1] * GL_TS + GL_TM[5] * GL_TT + GL_TM[13];
+    GL_VERTS.push(s);
+    GL_VERTS.push(t);
+}
+
+fn gl_begin(mode: int) {
+    gl_size();
+    GL_PRIM = mode;
+    GL_VERTS.clear();
+}
+
+// assemble the primitive into triangles / lines / points
+fn gl_end() {
+    let mode = GL_PRIM;
+    GL_PRIM = -1;
+    let n = len(GL_VERTS) / 10;
+    if (n == 0) return;
+    GL_CALLS += 1;
+    if (mode == 0) {
+        for (i, n) gl_point(i);
+    } else if (mode == 1) {
+        let i = 0;
+        while (i + 1 < n) {
+            gl_line(i, i + 1);
+            i += 2;
+        }
+    } else if (mode == 2 || mode == 3) {
+        for (i, n - 1) gl_line(i, i + 1);
+        if (mode == 2 && n > 2) gl_line(n - 1, 0);
+    } else if (mode == 4) {
+        let i = 0;
+        while (i + 2 < n) {
+            gl_tri(i, i + 1, i + 2);
+            i += 3;
+        }
+    } else if (mode == 5 || mode == 8) {
+        if (mode == 8) {
+            let i = 0;
+            while (i + 3 < n) {
+                gl_tri(i, i + 1, i + 3);
+                gl_tri(i, i + 3, i + 2);
+                i += 2;
+            }
+        } else {
+            for (i, n - 2) {
+                if (i % 2 == 0) gl_tri(i, i + 1, i + 2);
+                else gl_tri(i + 1, i, i + 2);
+            }
+        }
+    } else if (mode == 6 || mode == 9) {
+        for (i in 1..<n - 1) gl_tri(0, i, i + 1);
+    } else if (mode == 7) {
+        let i = 0;
+        while (i + 3 < n) {
+            gl_tri(i, i + 1, i + 2);
+            gl_tri(i, i + 2, i + 3);
+            i += 4;
+        }
+    }
+    GL_VERTS.clear();
+}
+
+// ------------------------------------------------------------ rasterizer
+
+fn gl_tex_sample(s: float, t: float): int {
+    if (!GL_TEXS.has(GL_BOUND)) return 0xffffffff;
+    let tx = &GL_TEXS[GL_BOUND];
+    if (tx.w == 0 || tx.h == 0) return 0xffffffff;
+    let u = s - floor(s);
+    let v = t - floor(t);
+    if (tx.clamp) {
+        u = s < 0.0 ? 0.0 : (s > 1.0 ? 1.0 : s);
+        v = t < 0.0 ? 0.0 : (t > 1.0 ? 1.0 : t);
+    }
+    let x = (int)(u * (float)tx.w);
+    let y = (int)(v * (float)tx.h);
+    if (x >= tx.w) x = tx.w - 1;
+    if (y >= tx.h) y = tx.h - 1;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    return tx.px[y * tx.w + x];
+}
+
+fn gl_depth_pass(z: float, old: float): bool {
+    switch (GL_DEPTH_FUNC) {
+        case 0x200: return false;
+        case 0x201: return z < old;
+        case 0x202: return z == old;
+        case 0x203: return z <= old;
+        case 0x204: return z > old;
+        case 0x205: return z != old;
+        case 0x206: return z >= old;
+        default: return true;
+    }
+    return true;
+}
+
+fn gl_factor(f: int, sa: float, da: float, src: float, dst: float, is_src: bool): float {
+    switch (f) {
+        case 0: return 0.0;
+        case 1: return 1.0;
+        case 0x300: return src;
+        case 0x301: return 1.0 - src;
+        case 0x302: return sa;
+        case 0x303: return 1.0 - sa;
+        case 0x304: return da;
+        case 0x305: return 1.0 - da;
+        case 0x306: return dst;
+        case 0x307: return 1.0 - dst;
+        default: return is_src ? 1.0 : 0.0;
+    }
+    return 1.0;
+}
+
+fn clampf(v: float): float {
+    if (v < 0.0) return 0.0;
+    if (v > 1.0) return 1.0;
+    return v;
+}
+
+// write one fragment (window coordinates, y up)
+fn gl_frag(x: int, y: int, z: float, r0: float, g0: float, b0: float, a0: float, s: float, t: float) {
+    if (x < 0 || y < 0 || x >= GL_W || y >= GL_H) return;
+    if (GL_SCISSOR && (x < GL_SX || y < GL_SY || x >= GL_SX + GL_SW || y >= GL_SY + GL_SH)) return;
+    let idx = y * GL_W + x;
+    if (GL_DEPTH_TEST) {
+        if (!gl_depth_pass(z, GL_DEPTH[idx])) return;
+    }
+    let r = r0;
+    let g = g0;
+    let b = b0;
+    let a = a0;
+    if (GL_TEX_ON) {
+        let c = gl_tex_sample(s, t);
+        r = r * (float)((c >> 16) & 255) / 255.0;
+        g = g * (float)((c >> 8) & 255) / 255.0;
+        b = b * (float)(c & 255) / 255.0;
+        a = a * (float)((c >> 24) & 255) / 255.0;
+    }
+    if (GL_ALPHA_TEST && a <= GL_ALPHA_REF) return;
+    if (GL_BLEND) {
+        let d = GL_COLOR[idx];
+        let dr = (float)((d >> 16) & 255) / 255.0;
+        let dg = (float)((d >> 8) & 255) / 255.0;
+        let db = (float)(d & 255) / 255.0;
+        let fs = gl_factor(GL_BLEND_SRC, a, 1.0, a, 1.0, true);
+        let fd = gl_factor(GL_BLEND_DST, a, 1.0, a, 1.0, false);
+        r = r * fs + dr * fd;
+        g = g * fs + dg * fd;
+        b = b * fs + db * fd;
+    }
+    let ir = (int)(clampf(r) * 255.0 + 0.5);
+    let ig = (int)(clampf(g) * 255.0 + 0.5);
+    let ib = (int)(clampf(b) * 255.0 + 0.5);
+    GL_COLOR[idx] = (ir << 16) | (ig << 8) | ib;
+    if (GL_DEPTH_TEST && GL_DEPTH_WRITE) GL_DEPTH[idx] = z;
+}
+
+// window coordinates of vertex i -> out (x, y, z, 1/w)
+fn gl_win(i: int, out: *[]float) {
+    let b = i * 10;
+    let w = GL_VERTS[b + 3];
+    if (w == 0.0) w = 0.000001;
+    let iw = 1.0 / w;
+    (*out).push((float)GL_VX + (GL_VERTS[b] * iw + 1.0) * 0.5 * (float)GL_VW);
+    (*out).push((float)GL_VY + (GL_VERTS[b + 1] * iw + 1.0) * 0.5 * (float)GL_VH);
+    (*out).push((GL_VERTS[b + 2] * iw + 1.0) * 0.5);
+    (*out).push(iw);
+}
+
+fn gl_point(i: int) {
+    let p: []float;
+    gl_win(i, &p);
+    let b = i * 10;
+    let sz = (int)GL_POINT;
+    if (sz < 1) sz = 1;
+    for (dy, sz) {
+        for (dx, sz) gl_frag((int)p[0] + dx - sz / 2, (int)p[1] + dy - sz / 2, p[2], GL_VERTS[b + 4], GL_VERTS[b + 5], GL_VERTS[b + 6], GL_VERTS[b + 7], GL_VERTS[b + 8], GL_VERTS[b + 9]);
+    }
+}
+
+fn gl_line(i: int, j: int) {
+    if (GL_VERTS[i * 10 + 3] <= 0.0 || GL_VERTS[j * 10 + 3] <= 0.0) return;
+    let p: []float;
+    gl_win(i, &p);
+    gl_win(j, &p);
+    let x0 = (int)p[0];
+    let y0 = (int)p[1];
+    let x1 = (int)p[4];
+    let y1 = (int)p[5];
+    let dx = x1 > x0 ? x1 - x0 : x0 - x1;
+    let dy = y1 > y0 ? y1 - y0 : y0 - y1;
+    let steps = dx > dy ? dx : dy;
+    if (steps == 0) steps = 1;
+    if (steps > 8192) steps = 8192;
+    let a = i * 10;
+    let b = j * 10;
+    for (k in 0..steps) {
+        let t = (float)k / (float)steps;
+        let x = (int)(p[0] + (p[4] - p[0]) * t);
+        let y = (int)(p[1] + (p[5] - p[1]) * t);
+        let z = p[2] + (p[6] - p[2]) * t;
+        gl_frag(x, y, z, GL_VERTS[a + 4] + (GL_VERTS[b + 4] - GL_VERTS[a + 4]) * t, GL_VERTS[a + 5] + (GL_VERTS[b + 5] - GL_VERTS[a + 5]) * t, GL_VERTS[a + 6] + (GL_VERTS[b + 6] - GL_VERTS[a + 6]) * t, GL_VERTS[a + 7], GL_VERTS[a + 8], GL_VERTS[a + 9]);
+    }
+}
+
+// clip a triangle against the near plane (z > -w) and w > 0, then rasterize
+fn gl_tri(i0: int, i1: int, i2: int) {
+    let poly: []float;
+    let ids: []int = [i0, i1, i2];
+    for (id in ids) {
+        for (k, 10) poly.push(GL_VERTS[id * 10 + k]);
+    }
+    let all_in = true;
+    for (v, 3) {
+        if (poly[v * 10 + 2] < 0.0 - poly[v * 10 + 3] || poly[v * 10 + 3] <= 0.00001) all_in = false;
+    }
+    if (all_in) {
+        gl_raster(&poly, 0, 1, 2);
+        return;
+    }
+    // Sutherland-Hodgman against z + w >= 0
+    let out: []float;
+    let n = 3;
+    for (v, n) {
+        let a = v * 10;
+        let b = ((v + 1) % n) * 10;
+        let da = poly[a + 2] + poly[a + 3];
+        let db = poly[b + 2] + poly[b + 3];
+        if (da >= 0.0) {
+            for (k, 10) out.push(poly[a + k]);
+        }
+        if ((da >= 0.0) != (db >= 0.0)) {
+            let t = da / (da - db);
+            for (k, 10) out.push(poly[a + k] + (poly[b + k] - poly[a + k]) * t);
+        }
+    }
+    let m = len(out) / 10;
+    if (m < 3) return;
+    for (k in 1..<m - 1) {
+        if (out[3] <= 0.00001 || out[k * 10 + 3] <= 0.00001 || out[(k + 1) * 10 + 3] <= 0.00001) continue;
+        gl_raster(&out, 0, k, k + 1);
+    }
+}
+
+fn gl_raster(vs: *[]float, ia: int, ib: int, ic: int) {
+    let a = ia * 10;
+    let b = ib * 10;
+    let c = ic * 10;
+    let wa = 1.0 / (*vs)[a + 3];
+    let wb = 1.0 / (*vs)[b + 3];
+    let wc = 1.0 / (*vs)[c + 3];
+    let ax = (float)GL_VX + ((*vs)[a] * wa + 1.0) * 0.5 * (float)GL_VW;
+    let ay = (float)GL_VY + ((*vs)[a + 1] * wa + 1.0) * 0.5 * (float)GL_VH;
+    let bx = (float)GL_VX + ((*vs)[b] * wb + 1.0) * 0.5 * (float)GL_VW;
+    let by = (float)GL_VY + ((*vs)[b + 1] * wb + 1.0) * 0.5 * (float)GL_VH;
+    let cx = (float)GL_VX + ((*vs)[c] * wc + 1.0) * 0.5 * (float)GL_VW;
+    let cy = (float)GL_VY + ((*vs)[c + 1] * wc + 1.0) * 0.5 * (float)GL_VH;
+    let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+    if (area == 0.0) return;
+    if (GL_CULL) {
+        let ccw = area > 0.0;
+        let front = ccw == GL_FRONT_CCW;
+        if (GL_CULL_MODE == 0x408) return;
+        if (GL_CULL_MODE == 0x405 && !front) return;
+        if (GL_CULL_MODE == 0x404 && front) return;
+    }
+    let za = ((*vs)[a + 2] * wa + 1.0) * 0.5;
+    let zb = ((*vs)[b + 2] * wb + 1.0) * 0.5;
+    let zc = ((*vs)[c + 2] * wc + 1.0) * 0.5;
+    let minx = (int)floor(ax < bx ? (ax < cx ? ax : cx) : (bx < cx ? bx : cx));
+    let maxx = (int)ceil(ax > bx ? (ax > cx ? ax : cx) : (bx > cx ? bx : cx));
+    let miny = (int)floor(ay < by ? (ay < cy ? ay : cy) : (by < cy ? by : cy));
+    let maxy = (int)ceil(ay > by ? (ay > cy ? ay : cy) : (by > cy ? by : cy));
+    if (minx < 0) minx = 0;
+    if (miny < 0) miny = 0;
+    if (maxx > GL_W) maxx = GL_W;
+    if (maxy > GL_H) maxy = GL_H;
+    let inv = 1.0 / area;
+    let flat = true;
+    for (k in 4..<8) {
+        if ((*vs)[a + k] != (*vs)[b + k] || (*vs)[a + k] != (*vs)[c + k]) flat = false;
+    }
+    for (y in miny..<maxy) {
+        let py = (float)y + 0.5;
+        for (x in minx..<maxx) {
+            let px = (float)x + 0.5;
+            let l0 = ((bx - px) * (cy - py) - (cx - px) * (by - py)) * inv;
+            let l1 = ((cx - px) * (ay - py) - (ax - px) * (cy - py)) * inv;
+            let l2 = 1.0 - l0 - l1;
+            if (l0 < 0.0 || l1 < 0.0 || l2 < 0.0) continue;
+            let z = l0 * za + l1 * zb + l2 * zc;
+            // perspective-correct attributes
+            let p0 = l0 * wa;
+            let p1 = l1 * wb;
+            let p2 = l2 * wc;
+            let ps = p0 + p1 + p2;
+            if (ps == 0.0) continue;
+            p0 = p0 / ps;
+            p1 = p1 / ps;
+            p2 = p2 / ps;
+            let r = (*vs)[a + 4];
+            let g = (*vs)[a + 5];
+            let bb = (*vs)[a + 6];
+            let al = (*vs)[a + 7];
+            if (!flat) {
+                r = p0 * (*vs)[a + 4] + p1 * (*vs)[b + 4] + p2 * (*vs)[c + 4];
+                g = p0 * (*vs)[a + 5] + p1 * (*vs)[b + 5] + p2 * (*vs)[c + 5];
+                bb = p0 * (*vs)[a + 6] + p1 * (*vs)[b + 6] + p2 * (*vs)[c + 6];
+                al = p0 * (*vs)[a + 7] + p1 * (*vs)[b + 7] + p2 * (*vs)[c + 7];
+            }
+            let s = 0.0;
+            let t = 0.0;
+            if (GL_TEX_ON) {
+                s = p0 * (*vs)[a + 8] + p1 * (*vs)[b + 8] + p2 * (*vs)[c + 8];
+                t = p0 * (*vs)[a + 9] + p1 * (*vs)[b + 9] + p2 * (*vs)[c + 9];
+            }
+            gl_frag(x, y, z, r, g, bb, al, s, t);
+        }
+    }
+}
+
+fn gl_clear(mask: unsigned long) {
+    gl_size();
+    GL_CALLS += 1;
+    if ((mask & 0x4000) != 0) {
+        for (i, len(GL_COLOR)) {
+            if (GL_SCISSOR) {
+                let x = i % GL_W;
+                let y = i / GL_W;
+                if (x < GL_SX || y < GL_SY || x >= GL_SX + GL_SW || y >= GL_SY + GL_SH) continue;
+            }
+            GL_COLOR[i] = GL_CLEAR;
+        }
+    }
+    if ((mask & 0x100) != 0) {
+        for (i, len(GL_DEPTH)) GL_DEPTH[i] = GL_CLEAR_DEPTH;
+    }
+}
+
+// ------------------------------------------------------------ client arrays
+
+fn gl_arr_get(a: int, i: int, k: int): float {
+    let size = GL_ARR_SIZE[a];
+    if (k >= size) return k == 3 ? 1.0 : 0.0;
+    let typ = GL_ARR_TYPE[a];
+    let esz = typ == 0x140a ? 8 : (typ == 0x1401 || typ == 0x1400 ? 1 : (typ == 0x1402 || typ == 0x1403 ? 2 : 4));
+    let stride = GL_ARR_STRIDE[a] != 0 ? GL_ARR_STRIDE[a] : size * esz;
+    let p = GL_ARR_PTR[a] + (unsigned long)(i * stride + k * esz);
+    if (typ == 0x1406) return (float)from_bits32((unsigned int)rd32(p));
+    if (typ == 0x140a) return from_bits64(rd64(p));
+    if (typ == 0x1401) return (float)rd8(p) / 255.0;
+    if (typ == 0x1400) return (float)sx8(rd8(p));
+    if (typ == 0x1402) return (float)(long)sx16(rd16(p));
+    if (typ == 0x1403) return (float)rd16(p);
+    if (typ == 0x1404) return (float)(long)sx32((unsigned long)rd32(p));
+    return (float)rd32(p);
+}
+
+fn gl_array_element(i: int) {
+    if (GL_ARR_ON[1] != 0) {
+        GL_CR = gl_arr_get(1, i, 0);
+        GL_CG = gl_arr_get(1, i, 1);
+        GL_CB = gl_arr_get(1, i, 2);
+        GL_CA = GL_ARR_SIZE[1] >= 4 ? gl_arr_get(1, i, 3) : 1.0;
+    }
+    if (GL_ARR_ON[2] != 0) {
+        GL_TS = gl_arr_get(2, i, 0);
+        GL_TT = gl_arr_get(2, i, 1);
+    }
+    if (GL_ARR_ON[0] != 0) {
+        let w = GL_ARR_SIZE[0] >= 4 ? gl_arr_get(0, i, 3) : 1.0;
+        gl_vertex(gl_arr_get(0, i, 0), gl_arr_get(0, i, 1), GL_ARR_SIZE[0] >= 3 ? gl_arr_get(0, i, 2) : 0.0, w);
+    }
+}
+
+fn gl_arr_index(c: unsigned long): int {
+    if (c == 0x8074) return 0;
+    if (c == 0x8076) return 1;
+    if (c == 0x8078) return 2;
+    return -1;
+}
+
+// ------------------------------------------------------------ textures
+
+fn gl_tex_image(w: int, h: int, fmt: unsigned long, typ: unsigned long, p: unsigned long) {
+    if (!GL_TEXS.has(GL_BOUND)) {
+        let t: GlTex;
+        GL_TEXS[GL_BOUND] = t;
+    }
+    let tx = &GL_TEXS[GL_BOUND];
+    tx.w = w;
+    tx.h = h;
+    tx.px.clear();
+    let comps = 4;
+    if (fmt == 0x1907 || fmt == 0x80e0) comps = 3;
+    else if (fmt == 0x1909 || fmt == 0x1906 || fmt == 0x1903) comps = 1;
+    else if (fmt == 0x190a) comps = 2;
+    let row = w * comps;
+    if (row % 4 != 0) row += 4 - row % 4;
+    for (y, h) {
+        for (x, w) {
+            if (p == 0 || typ != 0x1401) {
+                tx.px.push((int)0xffffffff);
+                continue;
+            }
+            let q = p + (unsigned long)(y * row + x * comps);
+            let r: unsigned long = 255;
+            let g: unsigned long = 255;
+            let b: unsigned long = 255;
+            let a: unsigned long = 255;
+            if (comps >= 3) {
+                r = (unsigned long)rd8(q);
+                g = (unsigned long)rd8(q + 1);
+                b = (unsigned long)rd8(q + 2);
+                if (fmt == 0x80e0 || fmt == 0x80e1) {
+                    let t = r;
+                    r = b;
+                    b = t;
+                }
+                if (comps == 4) a = (unsigned long)rd8(q + 3);
+            } else if (comps == 1) {
+                let v = (unsigned long)rd8(q);
+                if (fmt == 0x1906) a = v;
+                else {
+                    r = v;
+                    g = v;
+                    b = v;
+                }
+            } else {
+                let v = (unsigned long)rd8(q);
+                r = v;
+                g = v;
+                b = v;
+                a = (unsigned long)rd8(q + 1);
+            }
+            tx.px.push((int)((a << 24) | (r << 16) | (g << 8) | b));
+        }
+    }
+}
+
+fn gl_string(name: int): unsigned long {
+    if (GL_STRINGS.has(name)) return GL_STRINGS[name];
+    let s = "";
+    if (name == 0x1f00) s = "Nexa";
+    else if (name == 0x1f01) s = "Nexa software rasterizer";
+    else if (name == 0x1f02) s = "1.1.0";
+    else if (name == 0x1f03) s = "GL_EXT_bgra";
+    else return 0;
+    let p = heap_alloc((unsigned long)len(s) + 1, true);
+    write_cstr(p, s);
+    GL_STRINGS[name] = p;
+    return p;
+}
+
+// double argument k of a function whose arguments are all doubles
+fn gld(k: int): float {
+    return PE64 ? argf(k) : argf(k * 2);
+}
+
+fn glf(k: int): float {
+    return argf32(k);
+}
+
+// a draw through a shader program: nothing can be drawn
+fn gl_shader_draw(): bool {
+    if (GL_PROGRAM == 0) return false;
+    GL_CALLS += 1;
+    if (!GL_SHADER_NOTE) {
+        GL_SHADER_NOTE = true;
+        con_log("[gl] this program draws with shaders, which the software renderer cannot run; only clears are shown");
+    }
+    return true;
+}
+
+fn reg_gl_modern() {
+    let o = "opengl32";
+    for (nm in ["glCreateShader", "glCreateProgram"]) {
+        api(o, nm, nm == "glCreateShader" ? 1 : 0, fn (): unsigned long {
+            let v = GL_NEXT_NAME;
+            GL_NEXT_NAME += 1;
+            return v;
+        });
+    }
+    for (nm in ["glGenBuffers", "glGenVertexArrays", "glGenFramebuffers", "glGenRenderbuffers", "glGenQueries", "glGenSamplers"]) {
+        api(o, nm, 2, fn (): unsigned long {
+            for (i, (int)arg32(0)) {
+                wr32(arg(1) + (unsigned long)(i * 4), GL_NEXT_NAME);
+                GL_NEXT_NAME += 1;
+            }
+            return 0;
+        });
+    }
+    api(o, "glUseProgram", 1, fn (): unsigned long {
+        GL_PROGRAM = arg32(0);
+        return 0;
+    });
+    for (nm in ["glGetShaderiv", "glGetProgramiv"]) {
+        api(o, nm, 3, fn (): unsigned long {
+            // COMPILE_STATUS / LINK_STATUS / VALIDATE_STATUS succeed, lengths are 0
+            let pname = arg32(1);
+            let v: unsigned long = 0;
+            if (pname == 0x8b81 || pname == 0x8b82 || pname == 0x8b83) v = 1;
+            if (arg(2) != 0) wr32(arg(2), v);
+            return 0;
+        });
+    }
+    for (nm in ["glGetShaderInfoLog", "glGetProgramInfoLog"]) {
+        api(o, nm, 4, fn (): unsigned long {
+            if (arg(2) != 0) wr32(arg(2), 0);
+            if (arg(3) != 0 && arg32(1) > 0) wr8(arg(3), 0);
+            return 0;
+        });
+    }
+    for (nm in ["glGetUniformLocation", "glGetAttribLocation"]) {
+        api(o, nm, 2, fn (): unsigned long {
+            let v = GL_NEXT_NAME;
+            GL_NEXT_NAME += 1;
+            return v & 0xffff;
+        });
+    }
+    api(o, "glCheckFramebufferStatus", 1, fn (): unsigned long { return 0x8cd5; });
+    api(o, "glGetStringi", 2, fn (): unsigned long { return gl_string(0x1f03); });
+    api(o, "glIsProgram", 1, fn (): unsigned long { return 1; });
+    api(o, "glIsShader", 1, fn (): unsigned long { return 1; });
+    api(o, "glMapBuffer", 2, fn (): unsigned long { return heap_alloc(0x100000, true); });
+    api(o, "glUnmapBuffer", 1, fn (): unsigned long { return 1; });
+    api(o, "glFenceSync", 2, fn (): unsigned long { return 1; });
+    api(o, "glClientWaitSync", PE64 ? 3 : 4, fn (): unsigned long { return 0x911a; });
+    let quiet: []string = ["glShaderSource:4", "glCompileShader:1", "glAttachShader:2", "glDetachShader:2", "glLinkProgram:1", "glValidateProgram:1", "glDeleteShader:1", "glDeleteProgram:1", "glBindAttribLocation:3", "glBindBuffer:2", "glBufferData:4", "glBufferSubData:4", "glDeleteBuffers:2", "glBindVertexArray:1", "glDeleteVertexArrays:2", "glEnableVertexAttribArray:1", "glDisableVertexAttribArray:1", "glVertexAttribPointer:6", "glVertexAttribIPointer:5", "glVertexAttribDivisor:2", "glBindFramebuffer:2", "glDeleteFramebuffers:2", "glFramebufferTexture2D:5", "glFramebufferRenderbuffer:4", "glBindRenderbuffer:2", "glDeleteRenderbuffers:2", "glRenderbufferStorage:4", "glRenderbufferStorageMultisample:5", "glBlitFramebuffer:10", "glDrawBuffers:2", "glActiveTexture:1", "glClientActiveTexture:1", "glGenerateMipmap:1", "glBlendEquation:1", "glBlendEquationSeparate:2", "glBlendFuncSeparate:4", "glBlendColor:4", "glClearDepthf:1", "glDepthRangef:2", "glUniform1f:2", "glUniform2f:3", "glUniform3f:4", "glUniform4f:5", "glUniform1i:2", "glUniform2i:3", "glUniform3i:4", "glUniform4i:5", "glUniform1fv:3", "glUniform2fv:3", "glUniform3fv:3", "glUniform4fv:3", "glUniform1iv:3", "glUniformMatrix2fv:4", "glUniformMatrix3fv:4", "glUniformMatrix4fv:4", "glVertexAttrib1f:2", "glVertexAttrib2f:3", "glVertexAttrib3f:4", "glVertexAttrib4f:5", "glVertexAttrib4fv:2", "glDrawArraysInstanced:4", "glDrawElementsInstanced:5", "glDrawRangeElements:6", "glStencilFuncSeparate:4", "glStencilOpSeparate:4", "glStencilMaskSeparate:2", "glDeleteSync:1", "glBindSampler:2", "glSamplerParameteri:3", "glDeleteSamplers:2", "glDeleteQueries:2", "glBeginQuery:2", "glEndQuery:1", "glGetQueryObjectuiv:3", "glPolygonOffsetClamp:3", "glDebugMessageCallback:2", "glDebugMessageControl:6", "glObjectLabel:4", "glCompressedTexImage2D:8", "glTexImage3D:10", "glTexStorage2D:5", "glPrimitiveRestartIndex:1", "glPixelStorei:2"];
+    for (q in quiet) {
+        let c = q.index_of(":");
+        let nm = q.substring(0, c);
+        let used = 0;
+        let n = (int)nx_strtod(q.substring(c + 1, -1), &used);
+        if (api_lookup("opengl32", nm) >= 0) continue;
+        api(o, nm, n, fn (): unsigned long { return 0; });
+    }
+    api(o, "wglChoosePixelFormatARB", 6, fn (): unsigned long {
+        if (arg(4) != 0 && arg32(3) > 0) wr32(arg(4), 1);
+        if (arg(5) != 0) wr32(arg(5), 1);
+        return 1;
+    });
+    api(o, "wglCreateContextAttribsARB", 3, fn (): unsigned long {
+        if (DCS.has(arg(0))) GL_HWND = DCS[arg(0)].hwnd;
+        GL_ON = true;
+        return 1;
+    });
+    api(o, "wglGetPixelFormatAttribivARB", 6, fn (): unsigned long {
+        for (i, (int)arg32(3)) wr32(arg(5) + (unsigned long)(i * 4), 1);
+        return 1;
+    });
+}
+
+fn reg_gl() {
+    let o = "opengl32";
+    api(o, "wglCreateContext", 1, fn (): unsigned long {
+        if (DCS.has(arg(0))) GL_HWND = DCS[arg(0)].hwnd;
+        GL_ON = true;
+        return 1;
+    });
+    api(o, "wglCreateLayerContext", 2, fn (): unsigned long { return 1; });
+    api(o, "wglDeleteContext", 1, fn (): unsigned long { return 1; });
+    api(o, "wglMakeCurrent", 2, fn (): unsigned long {
+        if (arg(1) != 0 && DCS.has(arg(0))) {
+            GL_HWND = DCS[arg(0)].hwnd;
+            GL_ON = true;
+            gl_size();
+        }
+        return 1;
+    });
+    api(o, "wglGetCurrentContext", 0, fn (): unsigned long { return GL_ON ? (unsigned long)1 : (unsigned long)0; });
+    api(o, "wglGetCurrentDC", 0, fn (): unsigned long { return dc_of_window(GL_HWND); });
+    api(o, "wglShareLists", 2, fn (): unsigned long { return 1; });
+    api(o, "wglSwapBuffers", 1, fn (): unsigned long {
+        gl_swap(arg(0));
+        return 1;
+    });
+    api(o, "wglSwapLayerBuffers", 2, fn (): unsigned long {
+        gl_swap(arg(0));
+        return 1;
+    });
+    api(o, "wglChoosePixelFormat", 2, fn (): unsigned long { return 1; });
+    api(o, "wglSetPixelFormat", 3, fn (): unsigned long {
+        gl_set_pixel_format(arg(0));
+        return 1;
+    });
+    api(o, "wglDescribePixelFormat", 4, fn (): unsigned long { return 1; });
+    api(o, "wglGetPixelFormat", 1, fn (): unsigned long { return 1; });
+    api(o, "wglUseFontBitmapsA", 4, fn (): unsigned long { return 1; });
+    api(o, "wglUseFontBitmapsW", 4, fn (): unsigned long { return 1; });
+    api(o, "wglGetProcAddress", 1, fn (): unsigned long {
+        let name = arg_str(0);
+        if (api_lookup("opengl32", name) < 0) return 0;
+        return new_stub("opengl32.dll", name);
+    });
+    api(o, "wglSwapIntervalEXT", 1, fn (): unsigned long { return 1; });
+    api(o, "wglGetSwapIntervalEXT", 0, fn (): unsigned long { return 1; });
+    api(o, "wglGetExtensionsStringARB", 1, fn (): unsigned long { return gl_string(0x1f03); });
+    api(o, "wglGetExtensionsStringEXT", 0, fn (): unsigned long { return gl_string(0x1f03); });
+
+    api(o, "glGetError", 0, fn (): unsigned long {
+        let e = GL_ERROR;
+        GL_ERROR = 0;
+        return e;
+    });
+    api(o, "glGetString", 1, fn (): unsigned long { return gl_string((int)arg32(0)); });
+    api(o, "glClearColor", 4, fn (): unsigned long {
+        let r = (int)(clampf(glf(0)) * 255.0 + 0.5);
+        let g = (int)(clampf(glf(1)) * 255.0 + 0.5);
+        let b = (int)(clampf(glf(2)) * 255.0 + 0.5);
+        GL_CLEAR = (r << 16) | (g << 8) | b;
+        GL_CLEAR_A = glf(3);
+        return 0;
+    });
+    api(o, "glClearDepth", PE64 ? 1 : 2, fn (): unsigned long {
+        GL_CLEAR_DEPTH = clampf(gld(0));
+        return 0;
+    });
+    api(o, "glClear", 1, fn (): unsigned long {
+        gl_clear(arg32(0));
+        return 0;
+    });
+    api(o, "glViewport", 4, fn (): unsigned long {
+        gl_size();
+        GL_VX = (int)sx32(arg(0));
+        GL_VY = (int)sx32(arg(1));
+        GL_VW = (int)sx32(arg(2));
+        GL_VH = (int)sx32(arg(3));
+        return 0;
+    });
+    api(o, "glScissor", 4, fn (): unsigned long {
+        GL_SX = (int)sx32(arg(0));
+        GL_SY = (int)sx32(arg(1));
+        GL_SW = (int)sx32(arg(2));
+        GL_SH = (int)sx32(arg(3));
+        return 0;
+    });
+    for (nm in ["glEnable", "glDisable"]) {
+        api(o, nm, 1, fn (): unsigned long {
+            let on = API_FN == "glEnable";
+            let cap = arg32(0);
+            if (cap == 0xb71) GL_DEPTH_TEST = on;
+            else if (cap == 0xbe2) GL_BLEND = on;
+            else if (cap == 0xde1) GL_TEX_ON = on;
+            else if (cap == 0xb44) GL_CULL = on;
+            else if (cap == 0xbc0) GL_ALPHA_TEST = on;
+            else if (cap == 0xc11) GL_SCISSOR = on;
+            return 0;
+        });
+    }
+    api(o, "glIsEnabled", 1, fn (): unsigned long {
+        let cap = arg32(0);
+        let v = false;
+        if (cap == 0xb71) v = GL_DEPTH_TEST;
+        else if (cap == 0xbe2) v = GL_BLEND;
+        else if (cap == 0xde1) v = GL_TEX_ON;
+        else if (cap == 0xb44) v = GL_CULL;
+        return v ? (unsigned long)1 : (unsigned long)0;
+    });
+    for (nm in ["glEnableClientState", "glDisableClientState"]) {
+        api(o, nm, 1, fn (): unsigned long {
+            let i = gl_arr_index(arg32(0));
+            if (i >= 0) GL_ARR_ON[i] = API_FN == "glEnableClientState" ? 1 : 0;
+            return 0;
+        });
+    }
+    api(o, "glVertexPointer", 4, fn (): unsigned long {
+        GL_ARR_SIZE[0] = (int)arg32(0);
+        GL_ARR_TYPE[0] = (int)arg32(1);
+        GL_ARR_STRIDE[0] = (int)arg32(2);
+        GL_ARR_PTR[0] = arg(3);
+        return 0;
+    });
+    api(o, "glColorPointer", 4, fn (): unsigned long {
+        GL_ARR_SIZE[1] = (int)arg32(0);
+        GL_ARR_TYPE[1] = (int)arg32(1);
+        GL_ARR_STRIDE[1] = (int)arg32(2);
+        GL_ARR_PTR[1] = arg(3);
+        return 0;
+    });
+    api(o, "glTexCoordPointer", 4, fn (): unsigned long {
+        GL_ARR_SIZE[2] = (int)arg32(0);
+        GL_ARR_TYPE[2] = (int)arg32(1);
+        GL_ARR_STRIDE[2] = (int)arg32(2);
+        GL_ARR_PTR[2] = arg(3);
+        return 0;
+    });
+    api(o, "glNormalPointer", 3, fn (): unsigned long { return 0; });
+    api(o, "glDrawArrays", 3, fn (): unsigned long {
+        if (gl_shader_draw()) return 0;
+        gl_begin((int)arg32(0));
+        let first = (int)arg32(1);
+        for (i, (int)arg32(2)) gl_array_element(first + i);
+        gl_end();
+        return 0;
+    });
+    api(o, "glDrawElements", 4, fn (): unsigned long {
+        if (gl_shader_draw()) return 0;
+        gl_begin((int)arg32(0));
+        let typ = arg32(2);
+        let p = arg(3);
+        for (i, (int)arg32(1)) {
+            let idx = 0;
+            if (typ == 0x1401) idx = (int)rd8(p + (unsigned long)i);
+            else if (typ == 0x1403) idx = (int)rd16(p + (unsigned long)(i * 2));
+            else idx = (int)rd32(p + (unsigned long)(i * 4));
+            gl_array_element(idx);
+        }
+        gl_end();
+        return 0;
+    });
+    api(o, "glArrayElement", 1, fn (): unsigned long {
+        gl_array_element((int)arg32(0));
+        return 0;
+    });
+    api(o, "glBegin", 1, fn (): unsigned long {
+        gl_begin((int)arg32(0));
+        return 0;
+    });
+    api(o, "glEnd", 0, fn (): unsigned long {
+        gl_end();
+        return 0;
+    });
+    api(o, "glVertex2f", 2, fn (): unsigned long {
+        gl_vertex(glf(0), glf(1), 0.0, 1.0);
+        return 0;
+    });
+    api(o, "glVertex3f", 3, fn (): unsigned long {
+        gl_vertex(glf(0), glf(1), glf(2), 1.0);
+        return 0;
+    });
+    api(o, "glVertex4f", 4, fn (): unsigned long {
+        gl_vertex(glf(0), glf(1), glf(2), glf(3));
+        return 0;
+    });
+    api(o, "glVertex2d", PE64 ? 2 : 4, fn (): unsigned long {
+        gl_vertex(gld(0), gld(1), 0.0, 1.0);
+        return 0;
+    });
+    api(o, "glVertex3d", PE64 ? 3 : 6, fn (): unsigned long {
+        gl_vertex(gld(0), gld(1), gld(2), 1.0);
+        return 0;
+    });
+    api(o, "glVertex2i", 2, fn (): unsigned long {
+        gl_vertex((float)(long)sx32(arg(0)), (float)(long)sx32(arg(1)), 0.0, 1.0);
+        return 0;
+    });
+    api(o, "glVertex3i", 3, fn (): unsigned long {
+        gl_vertex((float)(long)sx32(arg(0)), (float)(long)sx32(arg(1)), (float)(long)sx32(arg(2)), 1.0);
+        return 0;
+    });
+    api(o, "glVertex2s", 2, fn (): unsigned long {
+        gl_vertex((float)(long)sx16(arg(0) & 0xffff), (float)(long)sx16(arg(1) & 0xffff), 0.0, 1.0);
+        return 0;
+    });
+    api(o, "glVertex2fv", 1, fn (): unsigned long {
+        let p = arg(0);
+        gl_vertex((float)from_bits32((unsigned int)rd32(p)), (float)from_bits32((unsigned int)rd32(p + 4)), 0.0, 1.0);
+        return 0;
+    });
+    api(o, "glVertex3fv", 1, fn (): unsigned long {
+        let p = arg(0);
+        gl_vertex((float)from_bits32((unsigned int)rd32(p)), (float)from_bits32((unsigned int)rd32(p + 4)), (float)from_bits32((unsigned int)rd32(p + 8)), 1.0);
+        return 0;
+    });
+    api(o, "glVertex3dv", 1, fn (): unsigned long {
+        let p = arg(0);
+        gl_vertex(from_bits64(rd64(p)), from_bits64(rd64(p + 8)), from_bits64(rd64(p + 16)), 1.0);
+        return 0;
+    });
+    api(o, "glColor3f", 3, fn (): unsigned long {
+        GL_CR = glf(0);
+        GL_CG = glf(1);
+        GL_CB = glf(2);
+        GL_CA = 1.0;
+        return 0;
+    });
+    api(o, "glColor4f", 4, fn (): unsigned long {
+        GL_CR = glf(0);
+        GL_CG = glf(1);
+        GL_CB = glf(2);
+        GL_CA = glf(3);
+        return 0;
+    });
+    api(o, "glColor3d", PE64 ? 3 : 6, fn (): unsigned long {
+        GL_CR = gld(0);
+        GL_CG = gld(1);
+        GL_CB = gld(2);
+        GL_CA = 1.0;
+        return 0;
+    });
+    api(o, "glColor4d", PE64 ? 4 : 8, fn (): unsigned long {
+        GL_CR = gld(0);
+        GL_CG = gld(1);
+        GL_CB = gld(2);
+        GL_CA = gld(3);
+        return 0;
+    });
+    api(o, "glColor3ub", 3, fn (): unsigned long {
+        GL_CR = (float)(arg32(0) & 255) / 255.0;
+        GL_CG = (float)(arg32(1) & 255) / 255.0;
+        GL_CB = (float)(arg32(2) & 255) / 255.0;
+        GL_CA = 1.0;
+        return 0;
+    });
+    api(o, "glColor4ub", 4, fn (): unsigned long {
+        GL_CR = (float)(arg32(0) & 255) / 255.0;
+        GL_CG = (float)(arg32(1) & 255) / 255.0;
+        GL_CB = (float)(arg32(2) & 255) / 255.0;
+        GL_CA = (float)(arg32(3) & 255) / 255.0;
+        return 0;
+    });
+    api(o, "glColor3fv", 1, fn (): unsigned long {
+        let p = arg(0);
+        GL_CR = (float)from_bits32((unsigned int)rd32(p));
+        GL_CG = (float)from_bits32((unsigned int)rd32(p + 4));
+        GL_CB = (float)from_bits32((unsigned int)rd32(p + 8));
+        GL_CA = 1.0;
+        return 0;
+    });
+    api(o, "glColor4fv", 1, fn (): unsigned long {
+        let p = arg(0);
+        GL_CR = (float)from_bits32((unsigned int)rd32(p));
+        GL_CG = (float)from_bits32((unsigned int)rd32(p + 4));
+        GL_CB = (float)from_bits32((unsigned int)rd32(p + 8));
+        GL_CA = (float)from_bits32((unsigned int)rd32(p + 12));
+        return 0;
+    });
+    api(o, "glColor3ubv", 1, fn (): unsigned long {
+        let p = arg(0);
+        GL_CR = (float)rd8(p) / 255.0;
+        GL_CG = (float)rd8(p + 1) / 255.0;
+        GL_CB = (float)rd8(p + 2) / 255.0;
+        GL_CA = 1.0;
+        return 0;
+    });
+    api(o, "glColor4ubv", 1, fn (): unsigned long {
+        let p = arg(0);
+        GL_CR = (float)rd8(p) / 255.0;
+        GL_CG = (float)rd8(p + 1) / 255.0;
+        GL_CB = (float)rd8(p + 2) / 255.0;
+        GL_CA = (float)rd8(p + 3) / 255.0;
+        return 0;
+    });
+    api(o, "glTexCoord2f", 2, fn (): unsigned long {
+        GL_TS = glf(0);
+        GL_TT = glf(1);
+        return 0;
+    });
+    api(o, "glTexCoord2d", PE64 ? 2 : 4, fn (): unsigned long {
+        GL_TS = gld(0);
+        GL_TT = gld(1);
+        return 0;
+    });
+    api(o, "glTexCoord2i", 2, fn (): unsigned long {
+        GL_TS = (float)(long)sx32(arg(0));
+        GL_TT = (float)(long)sx32(arg(1));
+        return 0;
+    });
+    api(o, "glTexCoord2fv", 1, fn (): unsigned long {
+        GL_TS = (float)from_bits32((unsigned int)rd32(arg(0)));
+        GL_TT = (float)from_bits32((unsigned int)rd32(arg(0) + 4));
+        return 0;
+    });
+    for (nm in ["glNormal3f", "glNormal3fv", "glNormal3d"]) {
+        let n = nm == "glNormal3fv" ? 1 : (nm == "glNormal3d" ? (PE64 ? 3 : 6) : 3);
+        api(o, nm, n, fn (): unsigned long { return 0; });
+    }
+    api(o, "glMatrixMode", 1, fn (): unsigned long {
+        GL_MODE = (int)arg32(0);
+        return 0;
+    });
+    api(o, "glLoadIdentity", 0, fn (): unsigned long {
+        let m = gl_cur();
+        for (i, 16) (*m)[i] = i % 5 == 0 ? 1.0 : 0.0;
+        return 0;
+    });
+    api(o, "glLoadMatrixf", 1, fn (): unsigned long {
+        let m = gl_cur();
+        for (i, 16) (*m)[i] = (float)from_bits32((unsigned int)rd32(arg(0) + (unsigned long)(i * 4)));
+        return 0;
+    });
+    api(o, "glLoadMatrixd", 1, fn (): unsigned long {
+        let m = gl_cur();
+        for (i, 16) (*m)[i] = from_bits64(rd64(arg(0) + (unsigned long)(i * 8)));
+        return 0;
+    });
+    api(o, "glMultMatrixf", 1, fn (): unsigned long {
+        let b: []float;
+        for (i, 16) b.push((float)from_bits32((unsigned int)rd32(arg(0) + (unsigned long)(i * 4))));
+        gl_mul(b);
+        return 0;
+    });
+    api(o, "glMultMatrixd", 1, fn (): unsigned long {
+        let b: []float;
+        for (i, 16) b.push(from_bits64(rd64(arg(0) + (unsigned long)(i * 8))));
+        gl_mul(b);
+        return 0;
+    });
+    api(o, "glPushMatrix", 0, fn (): unsigned long {
+        gl_push();
+        return 0;
+    });
+    api(o, "glPopMatrix", 0, fn (): unsigned long {
+        gl_pop();
+        return 0;
+    });
+    api(o, "glTranslatef", 3, fn (): unsigned long {
+        gl_translate(glf(0), glf(1), glf(2));
+        return 0;
+    });
+    api(o, "glTranslated", PE64 ? 3 : 6, fn (): unsigned long {
+        gl_translate(gld(0), gld(1), gld(2));
+        return 0;
+    });
+    api(o, "glScalef", 3, fn (): unsigned long {
+        gl_scale(glf(0), glf(1), glf(2));
+        return 0;
+    });
+    api(o, "glScaled", PE64 ? 3 : 6, fn (): unsigned long {
+        gl_scale(gld(0), gld(1), gld(2));
+        return 0;
+    });
+    api(o, "glRotatef", 4, fn (): unsigned long {
+        gl_rotate(glf(0), glf(1), glf(2), glf(3));
+        return 0;
+    });
+    api(o, "glRotated", PE64 ? 4 : 8, fn (): unsigned long {
+        gl_rotate(gld(0), gld(1), gld(2), gld(3));
+        return 0;
+    });
+    api(o, "glOrtho", PE64 ? 6 : 12, fn (): unsigned long {
+        gl_ortho(gld(0), gld(1), gld(2), gld(3), gld(4), gld(5));
+        return 0;
+    });
+    api(o, "glFrustum", PE64 ? 6 : 12, fn (): unsigned long {
+        gl_frustum(gld(0), gld(1), gld(2), gld(3), gld(4), gld(5));
+        return 0;
+    });
+    api(o, "glDepthFunc", 1, fn (): unsigned long {
+        GL_DEPTH_FUNC = (int)arg32(0);
+        return 0;
+    });
+    api(o, "glDepthMask", 1, fn (): unsigned long {
+        GL_DEPTH_WRITE = arg32(0) != 0;
+        return 0;
+    });
+    api(o, "glDepthRange", PE64 ? 2 : 4, fn (): unsigned long { return 0; });
+    api(o, "glBlendFunc", 2, fn (): unsigned long {
+        GL_BLEND_SRC = (int)arg32(0);
+        GL_BLEND_DST = (int)arg32(1);
+        return 0;
+    });
+    api(o, "glAlphaFunc", 2, fn (): unsigned long {
+        GL_ALPHA_REF = glf(1);
+        return 0;
+    });
+    api(o, "glCullFace", 1, fn (): unsigned long {
+        GL_CULL_MODE = (int)arg32(0);
+        return 0;
+    });
+    api(o, "glFrontFace", 1, fn (): unsigned long {
+        GL_FRONT_CCW = arg32(0) == 0x901;
+        return 0;
+    });
+    api(o, "glPointSize", 1, fn (): unsigned long {
+        GL_POINT = glf(0);
+        return 0;
+    });
+    api(o, "glGenTextures", 2, fn (): unsigned long {
+        for (i, (int)arg32(0)) {
+            let t: GlTex;
+            t.clamp = false;
+            GL_TEXS[GL_NEXT_TEX] = t;
+            wr32(arg(1) + (unsigned long)(i * 4), (unsigned long)GL_NEXT_TEX);
+            GL_NEXT_TEX += 1;
+        }
+        return 0;
+    });
+    api(o, "glDeleteTextures", 2, fn (): unsigned long {
+        for (i, (int)arg32(0)) GL_TEXS.remove((int)rd32(arg(1) + (unsigned long)(i * 4)));
+        return 0;
+    });
+    api(o, "glBindTexture", 2, fn (): unsigned long {
+        GL_BOUND = (int)arg32(1);
+        if (!GL_TEXS.has(GL_BOUND)) {
+            let t: GlTex;
+            GL_TEXS[GL_BOUND] = t;
+        }
+        return 0;
+    });
+    api(o, "glIsTexture", 1, fn (): unsigned long { return GL_TEXS.has((int)arg32(0)) ? (unsigned long)1 : (unsigned long)0; });
+    api(o, "glTexImage2D", 9, fn (): unsigned long {
+        if (arg32(1) != 0) return 0;
+        gl_tex_image((int)arg32(3), (int)arg32(4), arg32(6), arg32(7), arg(8));
+        return 0;
+    });
+    api(o, "glTexSubImage2D", 9, fn (): unsigned long {
+        if (arg32(1) != 0 || !GL_TEXS.has(GL_BOUND)) return 0;
+        // rebuild a temporary texture and copy it in
+        let saved = GL_TEXS[GL_BOUND];
+        let xo = (int)arg32(2);
+        let yo = (int)arg32(3);
+        let w = (int)arg32(4);
+        let h = (int)arg32(5);
+        gl_tex_image(w, h, arg32(6), arg32(7), arg(8));
+        let sub = GL_TEXS[GL_BOUND];
+        GL_TEXS[GL_BOUND] = saved;
+        let tx = &GL_TEXS[GL_BOUND];
+        for (y, h) {
+            for (x, w) {
+                let tx2 = xo + x;
+                let ty2 = yo + y;
+                if (tx2 < tx.w && ty2 < tx.h && tx2 >= 0 && ty2 >= 0) tx.px[ty2 * tx.w + tx2] = sub.px[y * w + x];
+            }
+        }
+        return 0;
+    });
+    for (nm in ["glTexParameteri", "glTexParameterf"]) {
+        api(o, nm, 3, fn (): unsigned long {
+            let pname = arg32(1);
+            let v = API_FN == "glTexParameterf" ? (unsigned long)(long)glf(2) : arg32(2);
+            if (GL_TEXS.has(GL_BOUND) && (pname == 0x2802 || pname == 0x2803)) GL_TEXS[GL_BOUND].clamp = v == 0x2900 || v == 0x812f;
+            return 0;
+        });
+    }
+    for (nm in ["glTexEnvi", "glTexEnvf", "glTexEnvfv", "glTexParameterfv", "glTexParameteriv", "glPixelStorei", "glPixelStoref", "glHint", "glShadeModel", "glPolygonMode", "glLineWidth", "glLightf", "glLighti", "glLightfv", "glLightModelfv", "glLightModeli", "glMaterialf", "glMaterialfv", "glColorMaterial", "glFogi", "glFogf", "glFogfv", "glPolygonOffset", "glStencilFunc", "glStencilOp", "glStencilMask", "glClearStencil", "glColorMask", "glFlush", "glFinish", "glDrawBuffer", "glReadBuffer", "glLineStipple", "glPushAttrib", "glPopAttrib", "glPushClientAttrib", "glPopClientAttrib", "glRasterPos2f", "glRasterPos2i", "glRasterPos3f", "glBitmap", "glListBase", "glCallLists", "glCallList", "glNewList", "glEndList", "glDeleteLists", "glClipPlane", "glTexGeni", "glTexGenfv", "glNormal3s", "glEdgeFlag", "glLoadName", "glPushName", "glPopName", "glInitNames", "glRenderMode", "glSelectBuffer", "glAccum", "glClearAccum", "glIndexi", "glLogicOp", "glPolygonStipple", "glCopyTexImage2D", "glCopyTexSubImage2D", "glDrawPixels", "glPixelZoom", "glPixelTransferf", "glPixelTransferi", "glReadPixels", "glInterleavedArrays", "glPrioritizeTextures", "glMap1f", "glMap2f", "glEvalCoord1f", "glEvalCoord2f", "glMapGrid1f", "glMapGrid2f", "glEvalMesh1", "glEvalMesh2", "glRectf", "glRecti", "glRectd"]) {
+        let n = 1;
+        if (nm == "glFlush" || nm == "glFinish" || nm == "glPopAttrib" || nm == "glPopClientAttrib" || nm == "glEndList" || nm == "glInitNames" || nm == "glPopName") n = 0;
+        else if (nm == "glTexEnvi" || nm == "glTexEnvf" || nm == "glTexEnvfv" || nm == "glTexParameterfv" || nm == "glTexParameteriv" || nm == "glLightf" || nm == "glLighti" || nm == "glLightfv" || nm == "glMaterialf" || nm == "glMaterialfv" || nm == "glStencilFunc" || nm == "glStencilOp" || nm == "glTexGeni" || nm == "glTexGenfv" || nm == "glRasterPos3f" || nm == "glNormal3s" || nm == "glCallLists") n = 3;
+        else if (nm == "glPixelStorei" || nm == "glPixelStoref" || nm == "glHint" || nm == "glPolygonMode" || nm == "glLightModelfv" || nm == "glLightModeli" || nm == "glColorMaterial" || nm == "glFogi" || nm == "glFogf" || nm == "glFogfv" || nm == "glPolygonOffset" || nm == "glLineStipple" || nm == "glRasterPos2f" || nm == "glRasterPos2i" || nm == "glNewList" || nm == "glDeleteLists" || nm == "glClipPlane" || nm == "glSelectBuffer" || nm == "glAccum" || nm == "glPixelZoom" || nm == "glPixelTransferf" || nm == "glPixelTransferi" || nm == "glInterleavedArrays" || nm == "glEvalCoord2f") n = 2;
+        else if (nm == "glColorMask" || nm == "glClearAccum" || nm == "glRectf" || nm == "glRecti") n = 4;
+        else if (nm == "glBitmap" || nm == "glDrawPixels" || nm == "glMapGrid2f") n = nm == "glBitmap" ? 7 : (nm == "glDrawPixels" ? 5 : 6);
+        else if (nm == "glCopyTexImage2D" || nm == "glCopyTexSubImage2D") n = 8;
+        else if (nm == "glReadPixels") n = 7;
+        else if (nm == "glPrioritizeTextures" || nm == "glMapGrid1f" || nm == "glEvalMesh1") n = 3;
+        else if (nm == "glEvalMesh2") n = 5;
+        else if (nm == "glMap1f") n = 6;
+        else if (nm == "glMap2f") n = 10;
+        else if (nm == "glRectd") n = PE64 ? 4 : 8;
+        api(o, nm, n, fn (): unsigned long {
+            if (API_FN == "glRenderMode") return 0;
+            if (API_FN == "glRectf" || API_FN == "glRecti" || API_FN == "glRectd") {
+                let x0 = 0.0;
+                let y0 = 0.0;
+                let x1 = 0.0;
+                let y1 = 0.0;
+                if (API_FN == "glRectf") {
+                    x0 = glf(0);
+                    y0 = glf(1);
+                    x1 = glf(2);
+                    y1 = glf(3);
+                } else if (API_FN == "glRecti") {
+                    x0 = (float)(long)sx32(arg(0));
+                    y0 = (float)(long)sx32(arg(1));
+                    x1 = (float)(long)sx32(arg(2));
+                    y1 = (float)(long)sx32(arg(3));
+                } else {
+                    x0 = gld(0);
+                    y0 = gld(1);
+                    x1 = gld(2);
+                    y1 = gld(3);
+                }
+                gl_begin(7);
+                gl_vertex(x0, y0, 0.0, 1.0);
+                gl_vertex(x1, y0, 0.0, 1.0);
+                gl_vertex(x1, y1, 0.0, 1.0);
+                gl_vertex(x0, y1, 0.0, 1.0);
+                gl_end();
+            }
+            if (API_FN == "glReadPixels") {
+                gl_size();
+                let x0 = (int)sx32(arg(0));
+                let y0 = (int)sx32(arg(1));
+                let w = (int)sx32(arg(2));
+                let h = (int)sx32(arg(3));
+                let fmt = arg32(4);
+                let p = arg(6);
+                let comps = fmt == 0x1907 || fmt == 0x80e0 ? 3 : 4;
+                for (y, h) {
+                    for (x, w) {
+                        let sx = x0 + x;
+                        let sy = y0 + y;
+                        let c = sx >= 0 && sy >= 0 && sx < GL_W && sy < GL_H ? GL_COLOR[sy * GL_W + sx] : 0;
+                        let q = p + (unsigned long)((y * w + x) * comps);
+                        let r = (unsigned long)((c >> 16) & 255);
+                        let b = (unsigned long)(c & 255);
+                        if (fmt == 0x80e0 || fmt == 0x80e1) {
+                            let t = r;
+                            r = b;
+                            b = t;
+                        }
+                        wr8(q, r);
+                        wr8(q + 1, (unsigned long)((c >> 8) & 255));
+                        wr8(q + 2, b);
+                        if (comps == 4) wr8(q + 3, 255);
+                    }
+                }
+            }
+            return 0;
+        });
+    }
+    api(o, "glGenLists", 1, fn (): unsigned long {
+        let first = GL_LISTS;
+        GL_LISTS += (int)arg32(0);
+        return (unsigned long)first;
+    });
+    api(o, "glIsList", 1, fn (): unsigned long { return 0; });
+    for (nm in ["glGetIntegerv", "glGetFloatv", "glGetDoublev", "glGetBooleanv"]) {
+        api(o, nm, 2, fn (): unsigned long {
+            let pname = arg32(0);
+            let p = arg(1);
+            let vals: []float;
+            if (pname == 0xba2) {
+                vals.push((float)GL_VX);
+                vals.push((float)GL_VY);
+                vals.push((float)GL_VW);
+                vals.push((float)GL_VH);
+            } else if (pname == 0xba6) {
+                for (v in GL_MV) vals.push(v);
+            } else if (pname == 0xba7) {
+                for (v in GL_PJ) vals.push(v);
+            } else if (pname == 0xd33) {
+                vals.push(4096.0);
+            } else if (pname == 0xd32 || pname == 0xd36 || pname == 0xd38) {
+                vals.push(32.0);
+            } else if (pname == 0xd50 || pname == 0xd52 || pname == 0xd53 || pname == 0xd54 || pname == 0xd55) {
+                vals.push(8.0);
+            } else if (pname == 0xd56) {
+                vals.push(24.0);
+            } else if (pname == 0xba0) {
+                vals.push(GL_MODE == 0x1700 ? 5888.0 : (GL_MODE == 0x1701 ? 5889.0 : 5890.0));
+            } else if (pname == 0x8069) {
+                vals.push((float)GL_BOUND);
+            } else if (pname == 0x821b) {
+                vals.push(1.0);
+            } else if (pname == 0x821c) {
+                vals.push(1.0);
+            } else {
+                vals.push(0.0);
+            }
+            for (i, v in vals) {
+                if (API_FN == "glGetIntegerv") wr32(p + (unsigned long)(i * 4), (unsigned long)(long)v & 0xffffffff);
+                else if (API_FN == "glGetFloatv") wr32(p + (unsigned long)(i * 4), (unsigned long)bits((float32)v));
+                else if (API_FN == "glGetDoublev") wr64(p + (unsigned long)(i * 8), bits(v));
+                else wr8(p + (unsigned long)i, v != 0.0 ? (unsigned long)1 : (unsigned long)0);
+            }
+            return 0;
+        });
+    }
+    api(o, "glGetTexLevelParameteriv", 4, fn (): unsigned long {
+        let v: unsigned long = 0;
+        if (GL_TEXS.has(GL_BOUND)) {
+            if (arg32(2) == 0x1000) v = (unsigned long)GL_TEXS[GL_BOUND].w;
+            if (arg32(2) == 0x1001) v = (unsigned long)GL_TEXS[GL_BOUND].h;
+        }
+        wr32(arg(3), v);
+        return 0;
+    });
+    reg_gl_modern();
+}

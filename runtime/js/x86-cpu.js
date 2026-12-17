@@ -13,7 +13,7 @@ export class X86CPU {
     this.halted = false;
     this.output = [];
     this.importCalls = 0;
-    // PVZ Init/loadbar needs ~150M+; default was 60M and silently stopped the GUI.
+    // Soft step cap for run(); runAsync callers may override via opts.maxSteps.
     this.maxSteps = 500_000_000;
     /** When > 0, run() yields once steps reach this value (keeps UI responsive). */
     this.sliceLimit = 0;
@@ -21,10 +21,7 @@ export class X86CPU {
     this.jitEnabled = options.jit !== false;
     /** When false, skip tryRunBlock until host sets true (e.g. after DD/DSound init). */
     this.jitReady = options.jitReady !== false;
-    /**
-     * If true, cpu.run() (main thread) uses the interpreter only; worker pumps
-     * still JIT when jitReady. Avoids PopCap main-thread JIT divergence after DD.
-     */
+    /** If true, cpu.run() (main thread) interprets only; worker pumps still JIT. */
     this.jitWorkersOnly = !!options.jitWorkersOnly;
     this.jit = null;
     this.onMemorySwap = null;
@@ -1386,12 +1383,10 @@ export class X86CPU {
       }
       if (m.reg === 2) {
         const target = this.getMem32(m) >>> 0;
-        // PopCap often call-eax through a null Image*/vtable slot after a
-        // failed GetImage. Treat call-to-null as "return NULL" instead of
-        // executing the PE DOS stub at 0x400000.
         if (target < 0x10000) {
-          this.eax = 0;
-          return;
+          throw new Error(
+            `Call to invalid address 0x${target.toString(16)} at EIP=0x${(this.eip >>> 0).toString(16)}`
+          );
         }
         this.jumpToTarget(target, true);
         return;
@@ -1719,7 +1714,7 @@ export class X86CPU {
           for (let i = 0; i < 8; i++) this.writeU8(m.addr + i, this.xmm[xmm][i + 8]);
           return;
         }
-        // UNPCKLPS / UNPCKHPS — interleave single-precision lanes (PopCap draw).
+        // UNPCKLPS / UNPCKHPS — interleave single-precision lanes.
         if (op2 === 0x14 || op2 === 0x15) {
           const dst = this.xmm[xmm];
           const src = new Uint8Array(16);
@@ -2274,7 +2269,7 @@ export class X86CPU {
   }
 
   /**
-   * x87 FPU — enough for PopCap ImageLib JPEG/GIF and CRT math.
+   * x87 FPU — enough for common image decoders and CRT math.
    * Stack grows downward (FLD pushes by decrementing TOP).
    */
   execX87(op) {

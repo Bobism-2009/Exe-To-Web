@@ -1,4 +1,4 @@
-import { parseNXW } from "./nxw-format.js";
+import { openNXW } from "./nxw-format.js";
 import { readZip } from "./zip.js";
 
 /**
@@ -25,7 +25,7 @@ export async function parseNXP(buffer) {
     for (const [path, data] of files) {
       if (!path.startsWith("modules/")) continue;
       if (!/\.(nxw|nxd)$/i.test(path)) continue;
-      const nxw = parseNXW(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+      const nxw = await openNXW(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
       const base = path.split("/").pop().replace(/\.(nxw|nxd)$/i, "");
       modules.push({
         file: path,
@@ -38,7 +38,7 @@ export async function parseNXP(buffer) {
       const path = m.file.startsWith("modules/") ? m.file : `modules/${m.file}`;
       const data = files.get(path);
       if (!data) throw new Error(`Missing module file: ${path}`);
-      const nxw = parseNXW(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+      const nxw = await openNXW(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
       modules.push({
         file: path,
         name: m.name || guessModuleName(nxw, path),
