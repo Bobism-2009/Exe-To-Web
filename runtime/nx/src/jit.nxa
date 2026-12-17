@@ -167,8 +167,17 @@ static bool decode_one(Dec d0, Ins& ins) {
         }
         return finish();
     }
-    // Byte MOV imm (B0–B7) left to the interpreter for now — AH/CH paths
-    // need more validation before compiling.
+    // Byte MOV imm into AL/CL/DL/BL only (avoid AH/CH/DH/BH merges).
+    if (!d.is64 && op >= 0xb0 && op <= 0xb3) {
+        uint8_t b = d.fetch();
+        if (!d.ok) return false;
+        ins.kind = K_MOV8;
+        ins.rd = op & 7;
+        ins.imm = 1;
+        ins.val = b;
+        ins.sz = 1;
+        return finish();
+    }
     if (op == 0xe9 || op == 0xeb) {
         int32_t rel = 0;
         if (op == 0xeb) { uint8_t b = d.fetch(); rel = (int8_t)b; }
@@ -238,6 +247,18 @@ static bool decode_one(Dec d0, Ins& ins) {
             else ins.rs = rmreg;
             return finish();
         }
+        // SETCC r/m8 — low regs only (AL..BL); high-byte needs more care.
+        if (!d.is64 && s >= 0x90 && s <= 0x9f) {
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            if (!ismem && rmreg >= 4) return false;
+            ins.kind = K_SETCC;
+            ins.cc = s & 0xf;
+            ins.sz = 1;
+            if (ismem) { ins.memdst = 1; ins.ea = ea; }
+            else ins.rd = rmreg;
+            return finish();
+        }
         if (s == 0x1f || s == 0x1e) { // multi-byte NOP
             EA ea; int regf = 0, rmreg = 0, ismem = 0;
             if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
@@ -265,6 +286,25 @@ static bool decode_one(Dec d0, Ins& ins) {
         } else {
             ins.rd = regf;
             if (ismem) { ins.memsrc = 1; }
+            else ins.rs = rmreg;
+        }
+        return finish();
+    }
+    // mov r/m8, r8 / mov r8, r/m8 — AL..BL only (no AH..BH).
+    if (!d.is64 && (op == 0x88 || op == 0x8a)) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        if (regf >= 4) return false;
+        if (!ismem && rmreg >= 4) return false;
+        ins.kind = K_MOV8;
+        ins.sz = 1;
+        if (op == 0x88) {
+            ins.rs = regf;
+            if (ismem) { ins.memdst = 1; ins.ea = ea; }
+            else ins.rd = rmreg;
+        } else {
+            ins.rd = regf;
+            if (ismem) { ins.memsrc = 1; ins.ea = ea; }
             else ins.rs = rmreg;
         }
         return finish();
