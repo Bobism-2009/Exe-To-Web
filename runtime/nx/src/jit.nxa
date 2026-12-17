@@ -252,6 +252,17 @@ static bool decode_one(Dec d0, Ins& ins) {
             ins.kind = K_JCC; ins.cc = s & 0xf; ins.target = d.ip + rel;
             return finish();
         }
+        // IMUL r32, r/m32
+        if (s == 0xaf) {
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            ins.kind = K_ALU;
+            ins.alu = 12;
+            ins.rd = regf;
+            if (ismem) { ins.memsrc = 1; ins.ea = ea; }
+            else ins.rs = rmreg;
+            return finish();
+        }
         // MOVZX/MOVSX r, r/m8|16 — hot on MSVC/Clickteam; missing these
         // truncates every surrounding JIT block.
         if (s == 0xb6 || s == 0xb7 || s == 0xbe || s == 0xbf) {
@@ -419,6 +430,25 @@ static bool decode_one(Dec d0, Ins& ins) {
         }
         ins.kind = K_ALU; ins.alu = regf; ins.imm = 1; ins.val = (uint64_t)(int64_t)imm; ins.ea = ea;
         if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+        return finish();
+    }
+    // imul r32, r/m32, imm8/imm32
+    if (op == 0x6b || op == 0x69) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        int32_t imm = 0;
+        if (op == 0x6b) {
+            uint8_t b = d.fetch();
+            if (!d.ok) return false;
+            imm = (int8_t)b;
+        } else if (!d.imm32(imm)) return false;
+        ins.kind = K_ALU;
+        ins.alu = 12;
+        ins.imm = 1;
+        ins.val = (uint64_t)(int64_t)imm;
+        ins.rd = regf;
+        if (ismem) { ins.memsrc = 1; ins.ea = ea; }
+        else ins.rs = rmreg;
         return finish();
     }
     if (op == 0x05 || op == 0x0d || op == 0x25 || op == 0x2d || op == 0x35 || op == 0x3d) {

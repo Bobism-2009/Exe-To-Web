@@ -3209,9 +3209,16 @@ fn d9_dev_call(): unsigned long {
     let dev = dx_self();
     if (!D9.has(dev)) return D3DERR_INVALIDCALL;
     if (idx >= 81 && idx <= 84) {
+        if (!GUI_STATS) {
+            let r2 = d9_dev_draw(dev, idx);
+            D9_FR_COST += 0.05;
+            return r2;
+        }
         let t0 = now_ms();
         let r2 = d9_dev_draw(dev, idx);
-        D9_T_DRAW += now_ms() - t0;
+        let dt = now_ms() - t0;
+        D9_T_DRAW += dt;
+        D9_FR_COST += dt;
         return r2;
     }
     if (idx == 34) {

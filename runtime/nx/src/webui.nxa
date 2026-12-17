@@ -844,10 +844,41 @@ static bool w_ins(W& w, const Ins& ins) {
         return true;
     }
     if (ins.kind == K_TEST || ins.kind == K_ALU) {
-        if (ins.kind == K_ALU && ins.alu != 0 && ins.alu != 1 && ins.alu != 4 && ins.alu != 5 && ins.alu != 6 && ins.alu != 7 && ins.alu != 8) return false;
+        if (ins.kind == K_ALU && ins.alu != 0 && ins.alu != 1 && ins.alu != 4 && ins.alu != 5 && ins.alu != 6 && ins.alu != 7 && ins.alu != 8 && ins.alu != 12) return false;
         int logic = ins.kind == K_TEST || (ins.kind == K_ALU && (ins.alu == 1 || ins.alu == 4 || ins.alu == 6));
         int sub = ins.kind == K_ALU && (ins.alu == 5 || ins.alu == 7);
         int is_mov = ins.kind == K_ALU && ins.alu == 8;
+        if (ins.kind == K_ALU && ins.alu == 12) {
+            // IMUL r, r/m[, imm] — product in rd; CF/OF only roughly set.
+            if (ins.imm) {
+                if (ins.memsrc) {
+                    if (!w_read(w, V_TMP, 0, 1, ins.ea, sz, ins.ip, false)) return false;
+                } else {
+                    if (!w_read(w, V_TMP, ins.rs, 0, ins.ea, sz, ins.ip, true)) return false;
+                }
+                w.i64c((int64_t)ins.val); w.set(V_TMP2);
+            } else if (ins.memsrc) {
+                if (!w_read(w, V_TMP, ins.rd, 0, ins.ea, sz, ins.ip, true)) return false;
+                if (!w_read(w, V_TMP2, 0, 1, ins.ea, sz, ins.ip, false)) return false;
+            } else {
+                if (!w_read(w, V_TMP, ins.rd, 0, ins.ea, sz, ins.ip, true)) return false;
+                if (!w_read(w, V_TMP2, ins.rs, 0, ins.ea, sz, ins.ip, true)) return false;
+            }
+            if (sz == 4) {
+                w.get(V_TMP); w.u8(0xa7); w.get(V_TMP2); w.u8(0xa7);
+                w.u8(0x6c); // i32.mul
+                w.u8(0xad);
+            } else {
+                w.get(V_TMP); w.get(V_TMP2); w.u8(0x7e); // i64.mul
+            }
+            w.set(V_RES);
+            w_write_reg(w, ins.rd, sz);
+            w.i32c(0); w.set(V_ACC);
+            w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
+            w.get(V_RES); w.i64c(sz == 8 ? 63 : 31); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
+            w_merge(w, 0x8c1);
+            return true;
+        }
         if (is_mov) {
             if (ins.memdst) {
                 if (!w_read(w, V_RES, ins.rs, 0, ins.ea, sz, ins.ip, true)) return false;
@@ -1617,7 +1648,7 @@ fn ui_main(): int {
     while (!UI_CLOSED) {
         if (UI_PENDING_RUN && !RUN_ACTIVE) ui_start();
         if (RUN_ACTIVE) {
-            if (!run_some(12.0)) {
+            if (!run_some(20.0)) {
                 UI_STATUS = UI_FILE + " ended";
                 UI_STDIN_WANT = false;
                 disp_release_keys();

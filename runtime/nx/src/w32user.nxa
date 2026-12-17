@@ -481,12 +481,17 @@ fn message_box(text: string, caption: string, flags: unsigned long): unsigned lo
     return 1;
 }
 
+// Throttle empty PeekMessage yields — Clickteam spins this every frame and
+// yielding on every miss chops guest JIT slices to almost nothing.
+let PEEK_EMPTY_N: int = 0;
+
 fn get_message_impl(remove_flag: bool, blocking: bool): unsigned long {
     let p = arg(0);
     let hwnd = arg(1);
     let lo = arg32(2);
     let hi = arg32(3);
     if (next_message(p, hwnd, lo, hi, remove_flag)) {
+        PEEK_EMPTY_N = 0;
         let m = (unsigned long)rd32(p + ptr_size());
         if (!blocking) return 1;
         return m == 0x12 ? (unsigned long)0 : (unsigned long)1;
@@ -496,8 +501,11 @@ fn get_message_impl(remove_flag: bool, blocking: bool): unsigned long {
         gui_close_main();
     }
     if (!blocking) {
-        // an empty PeekMessage loop: give other threads and the host a turn
-        SWITCH_REQ = true;
+        PEEK_EMPTY_N += 1;
+        if (PEEK_EMPTY_N >= 64) {
+            PEEK_EMPTY_N = 0;
+            SWITCH_REQ = true;
+        }
         return 0;
     }
     api_wait_expired(0xffffffff);
