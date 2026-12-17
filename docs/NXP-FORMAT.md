@@ -61,8 +61,8 @@ and relocation info so the loader can rebase modules into one guest address spac
 
 ```powershell
 # Convert individually
-.\exe2nxw.exe game.exe
-.\exe2nxw.exe engine.dll
+.\bin\exe2nxw.exe game.exe
+.\bin\exe2nxw.exe engine.dll
 
 # Or pack from sources / converted modules
 node tools\nxwpack.mjs -o game.nxp samples\game\game.exe samples\game\engine.dll

@@ -1,40 +1,59 @@
 # Exe-To-Web
 
-Exe-To-Web turns a Windows program into a package you can run on the desktop or in a browser. A converter reads an EXE or DLL, a packer bundles the modules and any files they open, and a runtime executes the package.
+Exe-To-Web turns a Windows program into a package you can run on the desktop or in a browser. A converter reads an EXE or DLL, a packer bundles modules and side files, and a runtime executes the package.
 
-The runtime is written in [Nexa](https://github.com/Bobism-2009/Nexa-Lang). It interprets x86 and x86-64, and it implements the Win32 and Direct3D 9 calls that the included samples use.
+The runtime is written in [Nexa](https://github.com/Bobism-2009/Nexa-Lang). It interprets x86 and x86-64, and it implements the Win32 and Direct3D 9 calls that the samples use.
+
+## Install
+
+You need [NexaC](https://github.com/Bobism-2009/Nexa-Lang) on your `PATH`. Node.js is used for packing and for the local web server.
+
+From the repository root:
+
+```powershell
+NexaC install.nxa -o install
+.\install.exe
+```
+
+That builds the converter and the desktop runtime into `bin/`. Options:
+
+| Flag | Effect |
+|------|--------|
+| `--web` | Also build the browser page (needs the Emscripten SDK on `PATH`) |
+| `--path` | Add `bin/` to your user `PATH` on Windows |
+| `--yes` | Skip the menu and do the default install |
+
+Without flags, the installer asks which of those to do.
+
+After a successful install:
+
+```powershell
+.\bin\exe2nxw.exe path\to\app.exe
+.\bin\nxrun.exe path\to\app.nxw
+```
 
 ## What is in the repository
 
 | Path | Role |
 |------|------|
-| `src/exe2nxw.nxa` | Converts a PE file into an `.nxw` module (EXE) or an `.nxd` module (DLL) |
+| `install.nxa` | Builds the tools into `bin/` |
+| `src/exe2nxw.nxa` | Converts a PE file into an `.nxw` or `.nxd` module |
 | `tools/nxwpack.mjs` | Packs modules and side files into an `.nxp` package |
-| `runtime/nx/` | The runtime. `nxrun` is the desktop program; `web.nxa` builds the browser page |
+| `runtime/nx/` | Desktop and browser runtime sources |
 | `tools/serve.mjs` | Local server for the browser build |
-| `samples/` | Small programs used to check the runtime |
-| `docs/NXW-FORMAT.md` | Module file format |
-| `docs/NXP-FORMAT.md` | Package file format |
-| `docs/GRAPHICS.md` | Which graphics calls are implemented |
+| `samples/` | Source programs used to check the runtime |
+| `docs/` | Module and package formats, graphics notes |
 
-You need the Nexa compiler, `NexaC`, on your `PATH`. Packing and the local server need Node.js. Rebuilding the C and C++ samples needs a MinGW clang.
+Compiled EXEs, DLLs, and packages are not checked in. Rebuild them with the installer and the sample commands below.
 
 ## Convert a program
 
-Build the converter from the repository root:
-
 ```powershell
-NexaC src\exe2nxw.nxa -o exe2nxw
+.\bin\exe2nxw.exe path\to\app.exe
+.\bin\exe2nxw.exe path\to\helper.dll
 ```
 
-Convert one module:
-
-```powershell
-.\exe2nxw.exe path\to\app.exe
-.\exe2nxw.exe path\to\helper.dll
-```
-
-That writes `app.nxw` or `helper.nxd` beside the input. Add `--html page.html` to also write a page that runs the module. `--separate` keeps the module as its own file next to the page. `--compress` stores the payload with raw deflate. The HTML and compress options shell out to Node.js.
+That writes `app.nxw` or `helper.nxd` beside the input. Add `--html page.html` to also write a page that runs the module. `--separate` keeps the module as its own file next to the page. `--compress` stores the payload with raw deflate.
 
 A program that loads DLLs, or that opens files next to the EXE, should be packed:
 
@@ -43,17 +62,15 @@ node tools\nxwpack.mjs -o app.nxp app.exe helper.dll
 node tools\nxwpack.mjs -o app.nxp --dir path\to\folder
 ```
 
-`--dir` packs the EXE and DLLs in that folder. If the folder has an `assets` directory, those files are packed too. At run time the package is the program's current directory, so a `CreateFile` of a name beside the EXE resolves inside the package. Files that are larger than you want inside the package can stay next to the `.nxp`; the browser runtime fetches them by HTTP range as the program reads them.
+`--dir` packs the EXE and DLLs in that folder. If the folder has an `assets` directory, those files are packed too. At run time the package is the program's current directory. Files that are larger than you want inside the package can stay next to the `.nxp`; the browser runtime fetches them by HTTP range as the program reads them.
 
 ## Run it on the desktop
 
 ```powershell
-cd runtime\nx
-NexaC nxrun.nxa -o build\nxrun
-.\build\nxrun.exe path\to\app.nxp
+.\bin\nxrun.exe path\to\app.nxp
 ```
 
-Arguments after the package are passed to the guest program. These flags are for the runtime:
+Arguments after the package are passed to the guest program. Runtime flags:
 
 | Flag | Effect |
 |------|--------|
@@ -69,31 +86,37 @@ Arguments after the package are passed to the guest program. These flags are for
 
 ## Run it in a browser
 
-Build the page:
+Build the page with the installer (`--web`) or by hand:
 
 ```powershell
 cd runtime\nx
 $env:NEXA_CXXFLAGS = "-msimd128"
-NexaC web.nxa --wasm -o build\web\nxrun
+NexaC web.nxa --wasm -o ..\..\bin\web\nxrun
 ```
 
-`-msimd128` lets the Direct3D pixel shader use WebAssembly SIMD. From the repository root, start the server and open the page:
+`-msimd128` lets the Direct3D pixel shader use WebAssembly SIMD. From the repository root:
 
 ```powershell
 npm start
 ```
 
 ```
-http://localhost:8080/runtime/nx/build/web/nxrun.html?pkg=/samples/sprite.nxw
+http://localhost:8080/bin/web/nxrun.html?pkg=/path/to/app.nxw
 ```
 
 `npm start` runs `tools/serve.mjs`. The server sends the cross-origin isolation headers the threaded page needs, and it answers HTTP range requests so a large file next to the package is not downloaded all at once.
 
-The same page can open a module or package from the file picker. Dropping a file and the `?pkg=` link both end in the runtime.
+The same page can open a module or package from the file picker.
 
 ## Samples
 
-The samples are small stand-ins for the kinds of programs the runtime can start. They are not a content library.
+The samples are small stand-ins for the kinds of programs the runtime can start. They are source only; rebuild them with a MinGW clang, then convert:
+
+```powershell
+clang -target i686-w64-mingw32 -Os -o samples\hello32.exe samples\hello32.c
+.\bin\exe2nxw.exe samples\hello32.exe
+.\bin\nxrun.exe samples\hello32.nxw --headless
+```
 
 | Sample | What it checks |
 |--------|----------------|
@@ -111,11 +134,9 @@ The samples are small stand-ins for the kinds of programs the runtime can start.
 | `samples/game/` | An EXE that loads a DLL with `LoadLibrary` |
 | `samples/glclear64` | An OpenGL clear, for the older page under `runtime/` |
 
-Rebuild a sample with a MinGW clang, then convert it:
-
 ```powershell
 clang -target i686-w64-mingw32 -Os -mwindows -o samples\gui32.exe samples\gui32.c
-.\exe2nxw.exe samples\gui32.exe
+.\bin\exe2nxw.exe samples\gui32.exe
 
 clang -target i686-w64-mingw32 -Os -shared -o samples\game\engine.dll samples\game\engine.c
 clang -target i686-w64-mingw32 -Os -o samples\game\game.exe samples\game\game.c

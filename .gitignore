@@ -13,9 +13,20 @@ tools/player.bundle.js
 *.log
 .DS_Store
 Thumbs.db
+*.lnk
 
 tests-of-progress/
 
-# build output
+# Build and install output
 /build/
+/bin/
+/install.exe
+/install
 runtime/nx/build/
+
+# Compiled PE and packages (rebuild from source)
+*.exe
+*.dll
+*.nxw
+*.nxd
+*.nxp

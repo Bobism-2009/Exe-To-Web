@@ -42,6 +42,6 @@ XNA/FNA programs on Windows render through **Direct3D**, not OpenGL. They depend
 
 ```powershell
 clang -target x86_64-w64-mingw32 -Os -mwindows -o samples\glclear64.exe samples\glclear64.c -lopengl32 -lgdi32
-.\exe2nxw.exe samples\glclear64.exe samples\glclear64.nxw
+.\bin\exe2nxw.exe samples\glclear64.exe samples\glclear64.nxw
 # runtime → drop glclear64.nxw → Run → Screen should pulse teal via WebGL
 ```
