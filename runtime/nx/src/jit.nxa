@@ -53,7 +53,7 @@ struct Ins {
     uint64_t target;
 };
 
-enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET };
+enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX };
 
 static bool read_ea(Dec& d, EA& ea, int& regf, int& rmreg, int& ismem) {
     uint8_t modrm = d.fetch();
@@ -183,6 +183,20 @@ static bool decode_one(Dec d0, Ins& ins) {
             int32_t rel;
             if (!d.imm32(rel)) return false;
             ins.kind = K_JCC; ins.cc = s & 0xf; ins.target = d.ip + rel;
+            return finish();
+        }
+        // MOVZX/MOVSX r, r/m8|16 — hot on MSVC/Clickteam; missing these
+        // truncates every surrounding JIT block.
+        if (s == 0xb6 || s == 0xb7 || s == 0xbe || s == 0xbf) {
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            ins.kind = (s == 0xb6 || s == 0xb7) ? K_MOVZX : K_MOVSX;
+            ins.sz = (s == 0xb6 || s == 0xbe) ? 1 : 2;
+            ins.rd = regf;
+            // Dest width: REX.W -> 64, else 32 (even in long mode without REX.W).
+            ins.val = (d.is64 && (d.rex & 8)) ? 8 : 4;
+            if (ismem) { ins.memsrc = 1; ins.ea = ea; }
+            else ins.rs = rmreg;
             return finish();
         }
         return false;

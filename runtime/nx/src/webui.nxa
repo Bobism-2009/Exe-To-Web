@@ -638,6 +638,41 @@ static bool w_ins(W& w, const Ins& ins) {
         w.u8(0x0b);
         return true;
     }
+    if (ins.kind == K_MOVZX || ins.kind == K_MOVSX) {
+        int vd = vreg(ins.rd);
+        if (vd < 0) return false;
+        int src = ins.sz; // 1 or 2
+        int sign = ins.kind == K_MOVSX;
+        if (ins.memsrc) {
+            if (!w_addr(w, ins.ea, src, ins.ip)) return false;
+            w.get(V_ACC);
+            // i32.load8_u/s or i32.load16_u/s
+            uint8_t lop = src == 1 ? (sign ? 0x2c : 0x2d) : (sign ? 0x2e : 0x2f);
+            w.memop(lop);
+            w.u8(sign ? 0xac : 0xad); // i64.extend_i32_s/u
+            w.set(vd);
+            return true;
+        }
+        int vs = vreg(ins.rs);
+        if (vs < 0) return false;
+        w.get(vs);
+        if (src == 1) {
+            w.i64c(0xff); w.u8(0x83);
+            if (sign) {
+                w.i64c(56); w.u8(0x86);
+                w.i64c(56); w.u8(0x87);
+            }
+        } else {
+            w.i64c(0xffff); w.u8(0x83);
+            if (sign) {
+                w.i64c(48); w.u8(0x86);
+                w.i64c(48); w.u8(0x87);
+            }
+        }
+        if (ins.val == 4) { w.u8(0xa7); w.u8(0xad); }
+        w.set(vd);
+        return true;
+    }
     if (ins.kind == K_TEST || ins.kind == K_ALU) {
         if (ins.kind == K_ALU && ins.alu != 0 && ins.alu != 1 && ins.alu != 4 && ins.alu != 5 && ins.alu != 6 && ins.alu != 7 && ins.alu != 8) return false;
         int logic = ins.kind == K_TEST || (ins.kind == K_ALU && (ins.alu == 1 || ins.alu == 4 || ins.alu == 6));
