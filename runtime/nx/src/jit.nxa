@@ -53,7 +53,7 @@ struct Ins {
     uint64_t target;
 };
 
-enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX };
+enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX, K_MOV8, K_SETCC, K_LEAVE };
 
 static bool read_ea(Dec& d, EA& ea, int& regf, int& rmreg, int& ismem) {
     uint8_t modrm = d.fetch();
@@ -98,12 +98,15 @@ static bool decode_one(Dec d0, Ins& ins) {
     Dec d = d0;
     d.rex = 0;
     d.ok = true;
+    int f3 = 0;
     uint8_t op = 0;
     for (;;) {
         op = d.fetch();
         if (!d.ok) return false;
         if (op == 0x2e || op == 0x3e || op == 0x26 || op == 0x36) continue;
-        if (op == 0x66 || op == 0x67 || op == 0xf0 || op == 0xf2 || op == 0xf3 || op == 0x64 || op == 0x65) return false;
+        // MSVC "rep ret" padding — treat as a plain ret.
+        if (op == 0xf3) { f3 = 1; continue; }
+        if (op == 0x66 || op == 0x67 || op == 0xf0 || op == 0xf2 || op == 0x64 || op == 0x65) return false;
         if (d.is64 && op >= 0x40 && op <= 0x4f) { d.rex = op; continue; }
         break;
     }
@@ -113,6 +116,7 @@ static bool decode_one(Dec d0, Ins& ins) {
     ins.sz = sz;
     ins.rd = -1; ins.rs = -1;
     auto finish = [&]() { ins.next = d.ip; return d.ok; };
+    if (f3 && op != 0xc3 && op != 0xc2) return false;
     if (op == 0x90 && d.rex == 0) { ins.kind = K_NOP; return finish(); }
     if (!d.is64 && op >= 0x40 && op <= 0x4f) {
         ins.kind = (op >= 0x48) ? K_DEC : K_INC;
@@ -122,6 +126,23 @@ static bool decode_one(Dec d0, Ins& ins) {
     }
     if (op >= 0x50 && op <= 0x57) { ins.kind = K_PUSH; ins.rd = (op & 7) | ((d.rex & 1) ? 8 : 0); ins.sz = d.is64 ? 8 : 4; return finish(); }
     if (op >= 0x58 && op <= 0x5f) { ins.kind = K_POP; ins.rd = (op & 7) | ((d.rex & 1) ? 8 : 0); ins.sz = d.is64 ? 8 : 4; return finish(); }
+    // push imm8 / imm32
+    if (op == 0x6a || op == 0x68) {
+        ins.kind = K_PUSH;
+        ins.imm = 1;
+        ins.sz = d.is64 ? 8 : 4;
+        if (op == 0x6a) {
+            uint8_t b = d.fetch();
+            if (!d.ok) return false;
+            ins.val = (uint64_t)(int64_t)(int8_t)b;
+        } else {
+            int32_t v;
+            if (!d.imm32(v)) return false;
+            ins.val = (uint64_t)(int64_t)v;
+        }
+        return finish();
+    }
+    // leave (C9) — emit exists; enable after more epilogue testing.
     if (op >= 0xb8 && op <= 0xbf) {
         ins.kind = K_MOVI; ins.rd = (op & 7) | ((d.rex & 1) ? 8 : 0);
         if (sz == 8) {
@@ -136,6 +157,8 @@ static bool decode_one(Dec d0, Ins& ins) {
         }
         return finish();
     }
+    // Byte MOV imm (B0–B7) left to the interpreter for now — AH/CH paths
+    // need more validation before compiling.
     if (op == 0xe9 || op == 0xeb) {
         int32_t rel = 0;
         if (op == 0xeb) { uint8_t b = d.fetch(); rel = (int8_t)b; }
@@ -158,6 +181,7 @@ static bool decode_one(Dec d0, Ins& ins) {
         ins.sz = d.is64 ? 8 : 4;
         return finish();
     }
+    // retn (C2) stays interpreted until stdcall epilogues are validated.
     if (!d.is64 && (op == 0xa1 || op == 0xa3)) {
         int32_t abs;
         if (!d.imm32(abs)) return false;
@@ -197,6 +221,12 @@ static bool decode_one(Dec d0, Ins& ins) {
             ins.val = (d.is64 && (d.rex & 8)) ? 8 : 4;
             if (ismem) { ins.memsrc = 1; ins.ea = ea; }
             else ins.rs = rmreg;
+            return finish();
+        }
+        if (s == 0x1f || s == 0x1e) { // multi-byte NOP
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            ins.kind = K_NOP;
             return finish();
         }
         return false;
@@ -248,6 +278,20 @@ static bool decode_one(Dec d0, Ins& ins) {
         }
         return finish();
     }
+    // test r/m32, imm32
+    if (op == 0xf7) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        if (regf != 0) return false;
+        int32_t imm;
+        if (!d.imm32(imm)) return false;
+        ins.kind = K_TEST;
+        ins.imm = 1;
+        ins.val = (uint64_t)(int64_t)imm;
+        ins.ea = ea;
+        if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+        return finish();
+    }
     if (op == 0x81 || op == 0x83 || op == 0xc7) {
         EA ea; int regf = 0, rmreg = 0, ismem = 0;
         if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
@@ -278,11 +322,21 @@ static bool decode_one(Dec d0, Ins& ins) {
     if (op == 0xff) {
         EA ea; int regf = 0, rmreg = 0, ismem = 0;
         if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
-        if (regf > 1) return false;
-        ins.kind = regf == 0 ? K_INC : K_DEC;
-        ins.ea = ea;
-        if (ismem) ins.memdst = 1; else ins.rd = rmreg;
-        return finish();
+        if (regf == 0 || regf == 1) {
+            ins.kind = regf == 0 ? K_INC : K_DEC;
+            ins.ea = ea;
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            return finish();
+        }
+        // FF /6 push r/m — safe. Indirect call/jmp stay interpreted for now.
+        if (regf == 6) {
+            ins.kind = K_PUSH;
+            ins.sz = d.is64 ? 8 : 4;
+            if (ismem) { ins.memsrc = 1; ins.ea = ea; }
+            else ins.rd = rmreg;
+            return finish();
+        }
+        return false;
     }
     if (op == 0xc1 || op == 0xd1 || op == 0xd3) {
         EA ea; int regf = 0, rmreg = 0, ismem = 0;

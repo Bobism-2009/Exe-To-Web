@@ -306,24 +306,46 @@ static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
     for (size_t i = 0; i + 1 < ins.size(); i++) if (ins[i].kind == K_JCC || ins[i].kind == K_JMP) return 0;
     int lastk = ins.back().kind;
     int loop = (lastk == K_JCC || lastk == K_JMP) && ins.back().target == entry;
-    // Block-ending call/ret are fine (push+exit / pop+exit). Do not inline
-    // leaves into the caller — that path jumped into unmapped guest memory.
+    // Block-ending call/ret/jmp are fine. Do not inline leaves into the caller.
     if (loop) {
         if (lastk == K_CALL || lastk == K_RET) return 0;
-    } else if (lastk == K_CALL || lastk == K_RET) {
-        if ((int)ins.size() < 2) return 0;
-    } else if ((int)ins.size() < 4) {
+    } else if ((int)ins.size() < 2) {
         return 0;
     }
     for (auto& it : ins) {
         if (w_uses(it, 10) || w_uses(it, 11)) return 0;
+        if (it.kind == K_LEAVE || it.kind == K_NOP) continue;
         if (it.kind == K_PUSH || it.kind == K_POP) {
+            if (it.imm) continue;
+            if (it.memsrc) {
+                if (it.ea.rip == 1) return 0;
+                if (it.ea.rip == 2) { if (W64) return 0; }
+                else if (it.ea.base < 0 && it.ea.index < 0) return 0;
+                if (it.ea.base >= 0 && vreg(it.ea.base) < 0) return 0;
+                if (it.ea.index >= 0 && vreg(it.ea.index) < 0) return 0;
+                continue;
+            }
             if (it.rd >= 0 && vreg(it.rd) < 0) return 0;
             continue;
         }
-        if (it.kind == K_CALL || it.kind == K_RET) continue;
-        if (it.rd >= 0 && vreg(it.rd) < 0) return 0;
-        if (it.rs >= 0 && vreg(it.rs) < 0) return 0;
+        if (it.kind == K_CALL || it.kind == K_RET || it.kind == K_JMP) {
+            if (it.imm && it.memsrc) {
+                if (it.ea.rip == 1) return 0;
+                if (it.ea.rip == 2) { if (W64) return 0; }
+                else if (it.ea.base < 0 && it.ea.index < 0) return 0;
+                if (it.ea.base >= 0 && vreg(it.ea.base) < 0) return 0;
+                if (it.ea.index >= 0 && vreg(it.ea.index) < 0) return 0;
+            } else if (it.imm && it.rs >= 0 && vreg(it.rs) < 0) return 0;
+            continue;
+        }
+        if (it.kind == K_MOV8 || it.kind == K_SETCC) {
+            // 8-bit high regs AH/CH/DH/BH map to EAX..EBX
+            if (it.rd >= 0 && it.rd < 8 && vreg(it.rd & 3) < 0) return 0;
+            if (it.rs >= 0 && it.rs < 8 && vreg(it.rs & 3) < 0) return 0;
+        } else {
+            if (it.rd >= 0 && vreg(it.rd) < 0) return 0;
+            if (it.rs >= 0 && vreg(it.rs) < 0) return 0;
+        }
         if (it.memdst || it.memsrc || it.kind == K_LEA) {
             if (it.ea.rip == 1) return 0;
             if (it.ea.rip == 2) {
@@ -509,10 +531,64 @@ static bool w_push_res(W& w, int sz, uint64_t ip) {
     return true;
 }
 
+static void w_cc(W& w, int cc);
+
+// Read an 8-bit register (AL..BH) into V_RES as 0..255.
+static bool w_get8(W& w, int r) {
+    if (r < 0 || r > 7) return false;
+    int v = vreg(r & 3);
+    if (v < 0) return false;
+    w.get(v);
+    if (r >= 4) { w.i64c(8); w.u8(0x88); } // shr 8 for AH..BH
+    w.i64c(0xff); w.u8(0x83);
+    w.set(V_RES);
+    return true;
+}
+
+// Merge V_RES low byte into 8-bit register r.
+static bool w_set8(W& w, int r) {
+    if (r < 0 || r > 7) return false;
+    int v = vreg(r & 3);
+    if (v < 0) return false;
+    w.get(v);
+    if (r < 4) {
+        w.i64c(~0xffLL); w.u8(0x83);
+        w.get(V_RES); w.i64c(0xff); w.u8(0x83); w.u8(0x84);
+    } else {
+        w.i64c(~0xff00LL); w.u8(0x83);
+        w.get(V_RES); w.i64c(0xff); w.u8(0x83); w.i64c(8); w.u8(0x86); w.u8(0x84);
+    }
+    w.set(v);
+    return true;
+}
+
 static bool w_ins(W& w, const Ins& ins) {
     int sz = ins.sz == 8 ? 8 : 4;
     if (ins.kind == K_NOP) return true;
+    if (ins.kind == K_LEAVE) {
+        int vb = vreg(5), vs = vreg(4);
+        if (vb < 0 || vs < 0) return false;
+        w.get(vb); w.set(vs); // mov esp, ebp
+        if (!w_sp_addr(w, sz, ins.ip)) return false;
+        w_load_addr(w, sz);
+        if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+        w.set(vb);
+        w.get(vs); w.i64c((int64_t)sz); w.u8(0x7c);
+        if (!W64) w_mask32(w);
+        w.set(vs);
+        return true;
+    }
     if (ins.kind == K_PUSH) {
+        if (ins.imm) {
+            w.i64c((int64_t)ins.val);
+            if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+            w.set(V_RES);
+            return w_push_res(w, sz, ins.ip);
+        }
+        if (ins.memsrc) {
+            if (!w_read(w, V_RES, 0, 1, ins.ea, sz, ins.ip, false)) return false;
+            return w_push_res(w, sz, ins.ip);
+        }
         int v = vreg(ins.rd);
         if (v < 0) return false;
         w.get(v);
@@ -534,6 +610,40 @@ static bool w_ins(W& w, const Ins& ins) {
         if (!W64) w_mask32(w);
         w.set(vs);
         return true;
+    }
+    if (ins.kind == K_MOV8) {
+        if (ins.imm) {
+            w.i64c((int64_t)(ins.val & 0xff));
+            w.set(V_RES);
+            return w_set8(w, ins.rd);
+        }
+        if (ins.memdst) {
+            if (!w_get8(w, ins.rs)) return false;
+            if (!w_addr(w, ins.ea, 1, ins.ip)) return false;
+            w.get(V_ACC); w.get(V_RES); w.u8(0xa7);
+            w.memop(0x3a); // i32.store8
+            return true;
+        }
+        if (ins.memsrc) {
+            if (!w_addr(w, ins.ea, 1, ins.ip)) return false;
+            w.get(V_ACC); w.memop(0x2d); w.u8(0xad); // load8_u
+            w.set(V_RES);
+            return w_set8(w, ins.rd);
+        }
+        if (!w_get8(w, ins.rs)) return false;
+        return w_set8(w, ins.rd);
+    }
+    if (ins.kind == K_SETCC) {
+        w_cc(w, ins.cc); w.u8(0xad); // i32 -> extend: already i32 0/1 from w_cc
+        // w_cc leaves i32 on stack; extend to i64
+        w.set(V_RES);
+        if (ins.memdst) {
+            if (!w_addr(w, ins.ea, 1, ins.ip)) return false;
+            w.get(V_ACC); w.get(V_RES); w.u8(0xa7);
+            w.memop(0x3a);
+            return true;
+        }
+        return w_set8(w, ins.rd);
     }
     if (ins.kind == K_MOVI && !ins.memdst) {
         int v = vreg(ins.rd);
@@ -778,16 +888,17 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
     Dec d{ mem, base, size, entry, is64, 0, true };
     std::vector<Ins> ins;
     uint64_t ip = entry;
-    for (int n = 0; n < 32; n++) {
+    for (int n = 0; n < 64; n++) {
         Dec cur = d; cur.ip = ip;
         Ins one;
         if (!decode_one(cur, one)) break;
-        // Mid-block call/ret end the scan; the terminator itself is kept.
-        if ((one.kind == K_CALL || one.kind == K_RET) && !ins.empty()) {
+        // Mid-block call/ret/indirect-jmp end the scan; keep the terminator.
+        int term = one.kind == K_CALL || one.kind == K_RET || (one.kind == K_JMP && one.imm);
+        if (term && !ins.empty()) {
             ins.push_back(one);
             break;
         }
-        if (one.kind == K_CALL || one.kind == K_RET) break;
+        if (term) break;
         ins.push_back(one);
         ip = one.next;
         if (one.kind == K_JMP || one.kind == K_JCC) break;
@@ -848,7 +959,23 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
             w.u8(0x0c); w.leb(2);
             w.u8(0x0b);
         };
-        if (last == K_JMP) {
+        auto load_indirect = [&](const Ins& i) -> bool {
+            int szi = i.sz == 8 ? 8 : 4;
+            if (i.memsrc) {
+                if (!w_read(w, V_RIP, 0, 1, i.ea, szi, i.ip, false)) return false;
+            } else {
+                int vr = vreg(i.rs);
+                if (vr < 0) return false;
+                w.get(vr);
+                if (szi == 4) { w.u8(0xa7); w.u8(0xad); }
+                w.set(V_RIP);
+            }
+            return true;
+        };
+        if (last == K_JMP && ins.back().imm) {
+            if (!load_indirect(ins.back())) return -1;
+            leave_dyn();
+        } else if (last == K_JMP) {
             leave(ins.back().target);
         } else if (last == K_JCC) {
             w_cc(w, ins.back().cc); w.u8(0x45);
@@ -857,25 +984,30 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
             w.u8(0x0b);
             leave(ins.back().target);
         } else if (last == K_RET) {
-            if (!w_sp_addr(w, ins.back().sz, ins.back().ip)) return -1;
-            w_load_addr(w, ins.back().sz);
-            if (ins.back().sz == 4) { w.u8(0xa7); w.u8(0xad); }
+            int szi = ins.back().sz == 8 ? 8 : 4;
+            if (!w_sp_addr(w, szi, ins.back().ip)) return -1;
+            w_load_addr(w, szi);
+            if (szi == 4) { w.u8(0xa7); w.u8(0xad); }
             w.set(V_RIP);
             int vs = vreg(4);
             w.get(vs);
-            w.i64c((int64_t)ins.back().sz);
+            w.i64c((int64_t)szi + (ins.back().imm ? (int64_t)ins.back().val : 0));
             w.u8(0x7c);
             if (!W64) w_mask32(w);
             w.set(vs);
             leave_dyn();
         } else if (last == K_CALL) {
-            // Push return address and exit to the callee (no leaf inlining).
-            int sz = ins.back().sz == 8 ? 8 : 4;
+            int szi = ins.back().sz == 8 ? 8 : 4;
             w.i64c((int64_t)ins.back().next);
-            if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+            if (szi == 4) { w.u8(0xa7); w.u8(0xad); }
             w.set(V_RES);
-            if (!w_push_res(w, sz, ins.back().ip)) return -1;
-            leave(ins.back().target);
+            if (!w_push_res(w, szi, ins.back().ip)) return -1;
+            if (ins.back().imm) {
+                if (!load_indirect(ins.back())) return -1;
+                leave_dyn();
+            } else {
+                leave(ins.back().target);
+            }
         } else {
             leave(ins.back().next);
         }
@@ -937,7 +1069,14 @@ extern "C" int nx_jit_exec(unsigned long long* R, unsigned long long* io, uint8_
     if (e->fn < 0) {
         if (e->hits < 4) { e->hits++; return 0; }
         int id = compile_wasm(mem, mem_base, mem_size, rip, is64);
-        if (id < 0) { e->never = 1; return 0; }
+        if (id < 0) {
+            // Soft fail: retry after more interpreter hits; blacklist only after
+            // many failed compiles (hits counts attempts past the warm-up).
+            e->hits++;
+            if (e->hits > 40) e->never = 1;
+            else e->hits = 0;
+            return 0;
+        }
         e->fn = id;
     }
     unsigned long long before = io[2];

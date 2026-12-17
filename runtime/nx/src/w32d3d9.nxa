@@ -1754,6 +1754,7 @@ fn d9_present_copy(dev: unsigned long) {
     }
     let src = &D9I[img].px;
     let dst = &WSURF[hwnd];
+    // Opaque backbuffers still need the host RGB view; SIMD strip is cheap.
     d9k_strip_rgb(&(*dst)[0], &(*src)[0], w * h);
     WINS[hwnd].dirty = true;
     DISPLAY_DIRTY = true;
@@ -6229,10 +6230,13 @@ fn d9_draw(dev: unsigned long, prim: int, start: int, count: int, indexed: bool,
     DR_E_PSZ = d9_find_el(4, 0);
     for (t, 8) DR_E_TEX[t] = d9_find_el(5, t);
     DR_LIGHT = d->rs[137] != 0 && !DR_PT && !DR_VS;
-    let wv = d9_mul(&d->world, &d->view);
-    DR_WV = wv;
-    DR_WVP = d9_mul(&wv, &d->proj);
-    if (DR_LIGHT) d9_light_setup(d);
+    // Pretransformed (XYZRHW) 2D draws skip the world/view/proj chain.
+    if (!DR_PT) {
+        let wv = d9_mul(&d->world, &d->view);
+        DR_WV = wv;
+        DR_WVP = d9_mul(&wv, &d->proj);
+        if (DR_LIGHT) d9_light_setup(d);
+    }
     DR_VPX = (float)d->vpx;
     DR_VPY = (float)d->vpy;
     DR_VPW = (float)d->vpw;
