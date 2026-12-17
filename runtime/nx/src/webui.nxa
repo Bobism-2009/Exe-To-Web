@@ -306,10 +306,15 @@ static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
     for (size_t i = 0; i + 1 < ins.size(); i++) if (ins[i].kind == K_JCC || ins[i].kind == K_JMP) return 0;
     int lastk = ins.back().kind;
     int loop = (lastk == K_JCC || lastk == K_JMP) && ins.back().target == entry;
-    // Call, ret, and inlined leaves are interpreted. A bad ret or a leaf that
-    // touched the return address was jumping into unmapped guest memory.
-    if (lastk == K_CALL || lastk == K_RET) return 0;
-    if (!loop && (int)ins.size() < 4) return 0;
+    // Block-ending call/ret are fine (push+exit / pop+exit). Do not inline
+    // leaves into the caller — that path jumped into unmapped guest memory.
+    if (loop) {
+        if (lastk == K_CALL || lastk == K_RET) return 0;
+    } else if (lastk == K_CALL || lastk == K_RET) {
+        if ((int)ins.size() < 2) return 0;
+    } else if ((int)ins.size() < 4) {
+        return 0;
+    }
     for (auto& it : ins) {
         if (w_uses(it, 10) || w_uses(it, 11)) return 0;
         if (it.kind == K_PUSH || it.kind == K_POP) {
@@ -738,10 +743,15 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
     Dec d{ mem, base, size, entry, is64, 0, true };
     std::vector<Ins> ins;
     uint64_t ip = entry;
-    for (int n = 0; n < 24; n++) {
+    for (int n = 0; n < 32; n++) {
         Dec cur = d; cur.ip = ip;
         Ins one;
         if (!decode_one(cur, one)) break;
+        // Mid-block call/ret end the scan; the terminator itself is kept.
+        if ((one.kind == K_CALL || one.kind == K_RET) && !ins.empty()) {
+            ins.push_back(one);
+            break;
+        }
         if (one.kind == K_CALL || one.kind == K_RET) break;
         ins.push_back(one);
         ip = one.next;
@@ -783,7 +793,7 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
         w.u8(0x0c); w.leb(0);
     } else {
         int last = ins.back().kind;
-        int transfer = last == K_JMP || last == K_JCC;
+        int transfer = last == K_JMP || last == K_JCC || last == K_RET || last == K_CALL;
         size_t body = transfer ? ins.size() - 1 : ins.size();
         for (size_t i = 0; i < body; i++) if (!w_ins(w, ins[i])) return -1;
         w.get(V_STEPS); w.i64c((int64_t)ins.size()); w.u8(0x7c); w.set(V_STEPS);
@@ -797,6 +807,12 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
             w_exit(w, rip);
             w.u8(0x0b);
         };
+        auto leave_dyn = [&]() {
+            w.i32c(1);
+            w.u8(0x04); w.u8(0x40);
+            w.u8(0x0c); w.leb(2);
+            w.u8(0x0b);
+        };
         if (last == K_JMP) {
             leave(ins.back().target);
         } else if (last == K_JCC) {
@@ -804,6 +820,26 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
             w.u8(0x04); w.u8(0x40);
             w_exit(w, ins.back().next);
             w.u8(0x0b);
+            leave(ins.back().target);
+        } else if (last == K_RET) {
+            if (!w_sp_addr(w, ins.back().sz, ins.back().ip)) return -1;
+            w_load_addr(w, ins.back().sz);
+            if (ins.back().sz == 4) { w.u8(0xa7); w.u8(0xad); }
+            w.set(V_RIP);
+            int vs = vreg(4);
+            w.get(vs);
+            w.i64c((int64_t)ins.back().sz);
+            w.u8(0x7c);
+            if (!W64) w_mask32(w);
+            w.set(vs);
+            leave_dyn();
+        } else if (last == K_CALL) {
+            // Push return address and exit to the callee (no leaf inlining).
+            int sz = ins.back().sz == 8 ? 8 : 4;
+            w.i64c((int64_t)ins.back().next);
+            if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+            w.set(V_RES);
+            if (!w_push_res(w, sz, ins.back().ip)) return -1;
             leave(ins.back().target);
         } else {
             leave(ins.back().next);
@@ -1327,6 +1363,7 @@ fn ui_main(): int {
     }
     if (nx_query("nojit") == "1") JIT_OFF = true;
     if (nx_query("stats") == "1") GUI_STATS = true;
+    if (nx_query("nofameskip") == "1" || nx_query("noframeskip") == "1") D9_FRAMESKIP = false;
     let q_args: string = nx_query("args");
     if (len(q_args) > 0) UI_ARGS = q_args;
     let pkg: string = nx_query("pkg");

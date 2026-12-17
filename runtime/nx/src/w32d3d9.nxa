@@ -1686,6 +1686,7 @@ let D9_SKIPPED: int = 0;
 let D9_SKIP_RUN: int = 0;
 let D9_FR_COST: float = 0.0;
 let D9_NEXT_DRAW: float = 0.0;
+let D9_LAST_PRES_MS: float = 0.0;
 
 fn d9_present(dev: unsigned long) {
     D3D_PRES += 1;
@@ -1710,18 +1711,29 @@ fn d9_present(dev: unsigned long) {
         host_print("[draw] ---- present " + (string)D3D_PRES + "\n");
     }
     let t0 = now_ms();
+    let gap = D9_LAST_PRES_MS > 0.0 ? t0 - D9_LAST_PRES_MS : 0.0;
+    D9_LAST_PRES_MS = t0;
     let was_skip = D9_SKIP;
     if (was_skip) {
         D9_SKIPPED += 1;
         D9_SKIP_RUN += 1;
+        // Cool-down may already have expired while the guest was busy.
+        D9_SKIP = D9_FRAMESKIP && now_ms() < D9_NEXT_DRAW && D9_SKIP_RUN < 8;
     } else {
         d9_present_copy(dev);
         D9_SKIP_RUN = 0;
-        // allow as much time for the guest as the last drawn frame took to raster
-        D9_NEXT_DRAW = now_ms() + D9_FR_COST + (now_ms() - t0);
+        let cost = D9_FR_COST + (now_ms() - t0);
+        // Only arm a skip when raster is slower than the guest's present pace.
+        // The old "now < now+cost" check forced a skip after every drawn frame.
+        if (D9_FRAMESKIP && gap > 1.0 && cost > gap * 0.9) {
+            D9_NEXT_DRAW = now_ms() + cost;
+            D9_SKIP = D9_SKIP_RUN < 8;
+        } else {
+            D9_NEXT_DRAW = 0.0;
+            D9_SKIP = false;
+        }
     }
     D9_FR_COST = 0.0;
-    D9_SKIP = D9_FRAMESKIP && now_ms() < D9_NEXT_DRAW && D9_SKIP_RUN < 8;
 }
 
 fn d9_present_copy(dev: unsigned long) {
