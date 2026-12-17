@@ -68,6 +68,9 @@ inline_cpp! {
 #include <condition_variable>
 #include <atomic>
 #include <thread>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 static float d9k_u8[256];
 
@@ -337,6 +340,354 @@ extern "C" void d9k_ramp(float* d, float b, float s, int n) {
     for (int j = 0; j < n; j++) d[j] = b + s * (float)j;
 }
 
+// Integer fast-path spans: white×texture, point filter. Clickteam's common UI blit.
+// kind 1=replace, 2=srca/invsrca; col/alp 1=tex 2=diff 3=modulate. Point filter.
+extern "C" void d9k_fast_point(uint32_t* px, int base, int n,
+        uint32_t* tex, int tw, int th, int au, int av, uint32_t border,
+        long long U, long long V, long long dU, long long dV,
+        long long CR, long long CG, long long CB, long long CA,
+        long long dR, long long dG, long long dB, long long dA,
+        int col, int alp, int kind, int opaque) {
+    uint32_t* dst = px + base;
+    int need_diff = (col != 1 || alp != 1);
+    // 1:1 opaque replace from an in-bounds texel row: one memcpy.
+    if (!need_diff && kind == 1 && dV == 0 && dU == 65536 && (U & 0xffff) == 0) {
+        int ix = (int)(U >> 16);
+        int iy = (int)(V >> 16);
+        if (iy >= 0 && iy < th && ix >= 0 && ix + n <= tw) {
+            uint32_t* s = tex + (size_t)iy * (size_t)tw + (size_t)ix;
+            if (opaque) {
+                for (int i = 0; i < n; i++) dst[i] = s[i] | 0xff000000u;
+            } else {
+                memcpy(dst, s, (size_t)n * sizeof(uint32_t));
+            }
+            return;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        int ix = (int)(U >> 16);
+        int iy = (int)(V >> 16);
+        if (ix < 0 || ix >= tw) ix = d9k_addr(ix, tw, au);
+        if (iy < 0 || iy >= th) iy = d9k_addr(iy, th, av);
+        uint32_t t = (ix < 0 || iy < 0) ? border : tex[(size_t)iy * (size_t)tw + (size_t)ix];
+        uint32_t sr = (t >> 16) & 255, sg = (t >> 8) & 255, sb = t & 255, sa = t >> 24;
+        if (need_diff) {
+            uint32_t vr = CR <= 0 ? 0u : (CR >= 16777216 ? 256u : (uint32_t)(CR >> 16));
+            uint32_t vg = CG <= 0 ? 0u : (CG >= 16777216 ? 256u : (uint32_t)(CG >> 16));
+            uint32_t vb = CB <= 0 ? 0u : (CB >= 16777216 ? 256u : (uint32_t)(CB >> 16));
+            uint32_t va = CA <= 0 ? 0u : (CA >= 16777216 ? 256u : (uint32_t)(CA >> 16));
+            if (col == 2) { sr = vr > 255 ? 255u : vr; sg = vg > 255 ? 255u : vg; sb = vb > 255 ? 255u : vb; }
+            else if (col == 3) { sr = (sr * vr) >> 8; sg = (sg * vg) >> 8; sb = (sb * vb) >> 8; }
+            if (alp == 2) sa = va > 255 ? 255u : va;
+            else if (alp == 3) sa = (sa * va) >> 8;
+            CR += dR; CG += dG; CB += dB; CA += dA;
+        }
+        if (kind == 1) {
+            dst[i] = (opaque ? 0xff000000u : (sa << 24)) | (sr << 16) | (sg << 8) | sb;
+        } else if (sa == 0) {
+            /* skip */
+        } else if (sa == 255) {
+            dst[i] = 0xff000000u | (sr << 16) | (sg << 8) | sb;
+        } else {
+            uint32_t dc = dst[i];
+            uint32_t a = sa + (sa >> 7);
+            uint32_t ia = 256 - a;
+            uint32_t nr = (sr * a + ((dc >> 16) & 255) * ia) >> 8;
+            uint32_t ng = (sg * a + ((dc >> 8) & 255) * ia) >> 8;
+            uint32_t nb = (sb * a + (dc & 255) * ia) >> 8;
+            uint32_t d3 = opaque ? 255u : (dc >> 24);
+            uint32_t na = (sa * a + d3 * ia) >> 8;
+            if (nr > 255) nr = 255;
+            if (ng > 255) ng = 255;
+            if (nb > 255) nb = 255;
+            if (na > 255) na = 255;
+            dst[i] = (opaque ? 0xff000000u : (na << 24)) | (nr << 16) | (ng << 8) | nb;
+        }
+        U += dU;
+        V += dV;
+    }
+}
+
+static inline uint32_t d9k_sample_lin(uint32_t* tex, int tw, int th, int au, int av, uint32_t border, long long U, long long V) {
+    int x0 = (int)(U >> 16);
+    int y0 = (int)(V >> 16);
+    uint32_t wx = (uint32_t)((U >> 8) & 255);
+    uint32_t wy = (uint32_t)((V >> 8) & 255);
+    int x1 = x0 + 1;
+    int y1 = y0 + 1;
+    if (x0 < 0 || x1 >= tw || y0 < 0 || y1 >= th) {
+        x0 = d9k_addr(x0, tw, au);
+        x1 = d9k_addr(x1, tw, au);
+        y0 = d9k_addr(y0, th, av);
+        y1 = d9k_addr(y1, th, av);
+    }
+    uint32_t c00 = (x0 < 0 || y0 < 0) ? border : tex[(size_t)y0 * (size_t)tw + (size_t)x0];
+    if (wx == 0 && wy == 0) return c00;
+    uint32_t c10 = (x1 < 0 || y0 < 0) ? border : tex[(size_t)y0 * (size_t)tw + (size_t)x1];
+    uint32_t c01 = (x0 < 0 || y1 < 0) ? border : tex[(size_t)y1 * (size_t)tw + (size_t)x0];
+    uint32_t c11 = (x1 < 0 || y1 < 0) ? border : tex[(size_t)y1 * (size_t)tw + (size_t)x1];
+    if (c00 == c10 && c00 == c01 && c00 == c11) return c00;
+    uint32_t iwx = 256 - wx;
+    uint32_t iwy = 256 - wy;
+    uint32_t rb0 = ((c00 & 0xff00ffu) * iwx + (c10 & 0xff00ffu) * wx) >> 8;
+    uint32_t rb1 = ((c01 & 0xff00ffu) * iwx + (c11 & 0xff00ffu) * wx) >> 8;
+    uint32_t rbv = (((rb0 & 0xff00ffu) * iwy + (rb1 & 0xff00ffu) * wy) >> 8) & 0xff00ffu;
+    uint32_t ag0 = (((c00 >> 8) & 0xff00ffu) * iwx + ((c10 >> 8) & 0xff00ffu) * wx) >> 8;
+    uint32_t ag1 = (((c01 >> 8) & 0xff00ffu) * iwx + ((c11 >> 8) & 0xff00ffu) * wx) >> 8;
+    uint32_t ag = (((ag0 & 0xff00ffu) * iwy + (ag1 & 0xff00ffu) * wy) >> 8) & 0xff00ffu;
+    return rbv | (ag << 8);
+}
+
+extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
+        uint32_t* tex, int tw, int th, int au, int av, uint32_t border,
+        long long U, long long V, long long dU, long long dV,
+        long long CR, long long CG, long long CB, long long CA,
+        long long dR, long long dG, long long dB, long long dA,
+        int col, int alp, int kind, int opaque) {
+    uint32_t* dst = px + base;
+    int need_diff = (col != 1 || alp != 1);
+    for (int i = 0; i < n; i++) {
+        uint32_t t = d9k_sample_lin(tex, tw, th, au, av, border, U, V);
+        uint32_t sr = (t >> 16) & 255, sg = (t >> 8) & 255, sb = t & 255, sa = t >> 24;
+        if (need_diff) {
+            uint32_t vr = CR <= 0 ? 0u : (CR >= 16777216 ? 256u : (uint32_t)(CR >> 16));
+            uint32_t vg = CG <= 0 ? 0u : (CG >= 16777216 ? 256u : (uint32_t)(CG >> 16));
+            uint32_t vb = CB <= 0 ? 0u : (CB >= 16777216 ? 256u : (uint32_t)(CB >> 16));
+            uint32_t va = CA <= 0 ? 0u : (CA >= 16777216 ? 256u : (uint32_t)(CA >> 16));
+            if (col == 2) { sr = vr > 255 ? 255u : vr; sg = vg > 255 ? 255u : vg; sb = vb > 255 ? 255u : vb; }
+            else if (col == 3) { sr = (sr * vr) >> 8; sg = (sg * vg) >> 8; sb = (sb * vb) >> 8; }
+            if (alp == 2) sa = va > 255 ? 255u : va;
+            else if (alp == 3) sa = (sa * va) >> 8;
+            CR += dR; CG += dG; CB += dB; CA += dA;
+        }
+        if (kind == 1) {
+            dst[i] = (opaque ? 0xff000000u : (sa << 24)) | (sr << 16) | (sg << 8) | sb;
+        } else if (sa == 0) {
+            /* skip */
+        } else if (sa == 255) {
+            dst[i] = 0xff000000u | (sr << 16) | (sg << 8) | sb;
+        } else {
+            uint32_t dc = dst[i];
+            uint32_t a = sa + (sa >> 7);
+            uint32_t ia = 256 - a;
+            uint32_t nr = (sr * a + ((dc >> 16) & 255) * ia) >> 8;
+            uint32_t ng = (sg * a + ((dc >> 8) & 255) * ia) >> 8;
+            uint32_t nb = (sb * a + (dc & 255) * ia) >> 8;
+            uint32_t d3 = opaque ? 255u : (dc >> 24);
+            uint32_t na = (sa * a + d3 * ia) >> 8;
+            if (nr > 255) nr = 255;
+            if (ng > 255) ng = 255;
+            if (nb > 255) nb = 255;
+            if (na > 255) na = 255;
+            dst[i] = (opaque ? 0xff000000u : (na << 24)) | (nr << 16) | (ng << 8) | nb;
+        }
+        U += dU;
+        V += dV;
+    }
+}
+
+// Whole AABB of an axis-aligned quad: keep the Y loop in C.
+extern "C" void d9k_fast_rect(uint32_t* px, int rtw, int xl, int xr, int y0, int y1,
+        uint32_t* tex, int tw, int th, int au, int av, uint32_t border,
+        long long U0, long long V0, long long dUx, long long dVx, long long dUy, long long dVy,
+        long long CR0, long long CG0, long long CB0, long long CA0,
+        long long dRx, long long dGx, long long dBx, long long dAx,
+        long long dRy, long long dGy, long long dBy, long long dAy,
+        int col, int alp, int kind, int opaque, int lin) {
+    int n = xr - xl + 1;
+    if (n <= 0 || y1 < y0) return;
+    for (int y = y0; y <= y1; y++) {
+        long long dy = (long long)(y - y0);
+        long long U = U0 + dy * dUy;
+        long long V = V0 + dy * dVy;
+        long long CR = CR0 + dy * dRy;
+        long long CG = CG0 + dy * dGy;
+        long long CB = CB0 + dy * dBy;
+        long long CA = CA0 + dy * dAy;
+        int base = y * rtw + xl;
+        if (!lin) d9k_fast_point(px, base, n, tex, tw, th, au, av, border, U, V, dUx, dVx, CR, CG, CB, CA, dRx, dGx, dBx, dAx, col, alp, kind, opaque);
+        else d9k_fast_lin(px, base, n, tex, tw, th, au, av, border, U, V, dUx, dVx, CR, CG, CB, CA, dRx, dGx, dBx, dAx, col, alp, kind, opaque);
+    }
+}
+
+// Strip alpha for the host window surface (0xAARRGGBB -> 0x00RRGGBB).
+extern "C" void d9k_strip_rgb(int* dst, uint32_t* src, int n) {
+    int i = 0;
+#if defined(__wasm_simd128__)
+    v128_t mask = wasm_i32x4_splat((int)0x00ffffff);
+    for (; i + 4 <= n; i += 4) {
+        v128_t v = wasm_v128_load(src + i);
+        wasm_v128_store(dst + i, wasm_v128_and(v, mask));
+    }
+#endif
+    for (; i + 7 < n; i += 8) {
+        dst[i] = (int)(src[i] & 0x00ffffffu);
+        dst[i + 1] = (int)(src[i + 1] & 0x00ffffffu);
+        dst[i + 2] = (int)(src[i + 2] & 0x00ffffffu);
+        dst[i + 3] = (int)(src[i + 3] & 0x00ffffffu);
+        dst[i + 4] = (int)(src[i + 4] & 0x00ffffffu);
+        dst[i + 5] = (int)(src[i + 5] & 0x00ffffffu);
+        dst[i + 6] = (int)(src[i + 6] & 0x00ffffffu);
+        dst[i + 7] = (int)(src[i + 7] & 0x00ffffffu);
+    }
+    for (; i < n; i++) dst[i] = (int)(src[i] & 0x00ffffffu);
+}
+
+// Host display fit: nearest scale with a precomputed X map.
+extern "C" void d9k_scale_nn(int* dst, int dw, int dh, int* src, int sw, int sh, int* xmap) {
+    for (int y = 0; y < dh; y++) {
+        int row = (int)(((long long)y * (long long)sh) / (long long)dh) * sw;
+        int* d = dst + y * dw;
+        for (int x = 0; x < dw; x++) d[x] = src[row + xmap[x]];
+    }
+}
+
+// 1:1 StretchRect row copy (optional force-opaque OR mask).
+extern "C" void d9k_blit_row(uint32_t* dst, uint32_t* src, int n, uint32_t orr) {
+    if (n <= 0) return;
+    if (orr == 0) {
+        memcpy(dst, src, (size_t)n * sizeof(uint32_t));
+        return;
+    }
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        dst[i] = src[i] | orr;
+        dst[i + 1] = src[i + 1] | orr;
+        dst[i + 2] = src[i + 2] | orr;
+        dst[i + 3] = src[i + 3] | orr;
+    }
+    for (; i < n; i++) dst[i] = src[i] | orr;
+}
+
+// Contiguous same-size surface copy.
+extern "C" void d9k_blit_copy(uint32_t* dst, uint32_t* src, int n, uint32_t orr) {
+    d9k_blit_row(dst, src, n, orr);
+}
+
+// Clipped 1:1 rectangle copy (one C entry for the whole rect).
+extern "C" void d9k_blit_rect(uint32_t* dst, int dw, int dh,
+        uint32_t* src, int sw, int sh,
+        int sx, int sy, int dx, int dy, int w, int h, uint32_t orr) {
+    if (w <= 0 || h <= 0) return;
+    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+    if (dx + w > dw) w = dw - dx;
+    if (dy + h > dh) h = dh - dy;
+    if (sx + w > sw) w = sw - sx;
+    if (sy + h > sh) h = sh - sy;
+    if (w <= 0 || h <= 0) return;
+    if (orr == 0 && dst == src && dx == sx && dy == sy && dw == sw) return;
+    for (int y = 0; y < h; y++) {
+        d9k_blit_row(dst + (size_t)(dy + y) * (size_t)dw + (size_t)dx,
+                     src + (size_t)(sy + y) * (size_t)sw + (size_t)sx, w, orr);
+    }
+}
+
+static inline uint32_t d9k_lerp2(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t fx, uint32_t fy) {
+    uint32_t ifx = 256 - fx;
+    uint32_t ify = 256 - fy;
+    uint32_t rb0 = ((c00 & 0xff00ffu) * ifx + (c10 & 0xff00ffu) * fx) >> 8;
+    uint32_t rb1 = ((c01 & 0xff00ffu) * ifx + (c11 & 0xff00ffu) * fx) >> 8;
+    uint32_t rbv = (((rb0 & 0xff00ffu) * ify + (rb1 & 0xff00ffu) * fy) >> 8) & 0xff00ffu;
+    uint32_t ag0 = (((c00 >> 8) & 0xff00ffu) * ifx + ((c10 >> 8) & 0xff00ffu) * fx) >> 8;
+    uint32_t ag1 = (((c01 >> 8) & 0xff00ffu) * ifx + ((c11 >> 8) & 0xff00ffu) * fx) >> 8;
+    uint32_t ag = (((ag0 & 0xff00ffu) * ify + (ag1 & 0xff00ffu) * fy) >> 8) & 0xff00ffu;
+    return rbv | (ag << 8);
+}
+
+// Nearest-neighbor StretchRect into a clipped destination rectangle.
+extern "C" void d9k_stretch_nn(uint32_t* dst, int dw, int dh,
+        uint32_t* src, int sw, int sh,
+        int sx0, int sy0, int sx1, int sy1,
+        int dx0, int dy0, int dx1, int dy1, uint32_t orr) {
+    int ow = dx1 - dx0;
+    int oh = dy1 - dy0;
+    int rw = sx1 - sx0;
+    int rh = sy1 - sy0;
+    if (ow <= 0 || oh <= 0 || rw <= 0 || rh <= 0) return;
+    int x_lo = dx0 < 0 ? -dx0 : 0;
+    int y_lo = dy0 < 0 ? -dy0 : 0;
+    int x_hi = (dx0 + ow > dw) ? (dw - dx0) : ow;
+    int y_hi = (dy0 + oh > dh) ? (dh - dy0) : oh;
+    if (x_lo >= x_hi || y_lo >= y_hi) return;
+    long long stepx = ((long long)rw << 16) / ow;
+    long long stepy = ((long long)rh << 16) / oh;
+    long long v0 = ((long long)sy0 << 16) + (stepy >> 1) + (long long)y_lo * stepy;
+    long long u0 = ((long long)sx0 << 16) + (stepx >> 1) + (long long)x_lo * stepx;
+    for (int y = y_lo; y < y_hi; y++) {
+        int ty = dy0 + y;
+        long long vy = v0 + (long long)(y - y_lo) * stepy;
+        int iy = (int)(vy >> 16);
+        if (iy < sy0) iy = sy0;
+        if (iy >= sy1) iy = sy1 - 1;
+        if (iy < 0) iy = 0;
+        if (iy >= sh) iy = sh - 1;
+        uint32_t* srow = src + (size_t)iy * (size_t)sw;
+        uint32_t* drow = dst + (size_t)ty * (size_t)dw + (size_t)dx0;
+        long long vx = u0;
+        for (int x = x_lo; x < x_hi; x++) {
+            int ix = (int)(vx >> 16);
+            if (ix < sx0) ix = sx0;
+            if (ix >= sx1) ix = sx1 - 1;
+            if (ix < 0) ix = 0;
+            if (ix >= sw) ix = sw - 1;
+            drow[x] = srow[ix] | orr;
+            vx += stepx;
+        }
+    }
+}
+
+// Bilinear StretchRect (filter == D3DTEXF_LINEAR).
+extern "C" void d9k_stretch_lin(uint32_t* dst, int dw, int dh,
+        uint32_t* src, int sw, int sh,
+        int sx0, int sy0, int sx1, int sy1,
+        int dx0, int dy0, int dx1, int dy1, uint32_t orr) {
+    int ow = dx1 - dx0;
+    int oh = dy1 - dy0;
+    int rw = sx1 - sx0;
+    int rh = sy1 - sy0;
+    if (ow <= 0 || oh <= 0 || rw <= 0 || rh <= 0) return;
+    int x_lo = dx0 < 0 ? -dx0 : 0;
+    int y_lo = dy0 < 0 ? -dy0 : 0;
+    int x_hi = (dx0 + ow > dw) ? (dw - dx0) : ow;
+    int y_hi = (dy0 + oh > dh) ? (dh - dy0) : oh;
+    if (x_lo >= x_hi || y_lo >= y_hi) return;
+    // source sample at pixel centers, then -0.5 for texel centers
+    double fx = (double)rw / (double)ow;
+    double fy = (double)rh / (double)oh;
+    for (int y = y_lo; y < y_hi; y++) {
+        int ty = dy0 + y;
+        double ay = (double)sy0 + ((double)y + 0.5) * fy - 0.5;
+        int iy = (int)floor(ay);
+        uint32_t wy = (uint32_t)((ay - (double)iy) * 256.0);
+        if (wy > 255) wy = 255;
+        int y0 = iy < sy0 ? sy0 : (iy >= sy1 ? sy1 - 1 : iy);
+        int y1 = iy + 1 < sy0 ? sy0 : (iy + 1 >= sy1 ? sy1 - 1 : iy + 1);
+        if (y0 < 0) y0 = 0;
+        if (y1 < 0) y1 = 0;
+        if (y0 >= sh) y0 = sh - 1;
+        if (y1 >= sh) y1 = sh - 1;
+        uint32_t* r0 = src + (size_t)y0 * (size_t)sw;
+        uint32_t* r1 = src + (size_t)y1 * (size_t)sw;
+        uint32_t* drow = dst + (size_t)ty * (size_t)dw + (size_t)dx0;
+        for (int x = x_lo; x < x_hi; x++) {
+            double ax = (double)sx0 + ((double)x + 0.5) * fx - 0.5;
+            int ix = (int)floor(ax);
+            uint32_t wx = (uint32_t)((ax - (double)ix) * 256.0);
+            if (wx > 255) wx = 255;
+            int x0 = ix < sx0 ? sx0 : (ix >= sx1 ? sx1 - 1 : ix);
+            int x1 = ix + 1 < sx0 ? sx0 : (ix + 1 >= sx1 ? sx1 - 1 : ix + 1);
+            if (x0 < 0) x0 = 0;
+            if (x1 < 0) x1 = 0;
+            if (x0 >= sw) x0 = sw - 1;
+            if (x1 >= sw) x1 = sw - 1;
+            drow[x] = d9k_lerp2(r0[x0], r0[x1], r1[x0], r1[x1], wx, wy) | orr;
+        }
+    }
+}
+
 extern "C" void d9k_iota(int* d, int b, int n) {
     for (int j = 0; j < n; j++) d[j] = b + j;
 }
@@ -362,6 +713,15 @@ extern fn d9k_op(op: int, d: *float32, a: *float32, b: *float32, c: *float32, n:
 extern fn d9k_rcp(d: *float32, st: long, a: *float32, rsq: int, n: int): void;
 extern fn d9k_dot(d: *float32, st: long, reps: int, kind: int, a0: *float32, a1: *float32, a2: *float32, a3: *float32, b0: *float32, b1: *float32, b2: *float32, b3: *float32, e: *float32, n: int): void;
 extern fn d9k_texld(out: *float32, st: long, u: *float32, v: *float32, w: *float32, proj: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, lin: int, n: int): void;
+extern fn d9k_fast_point(px: *unsigned int, base: int, n: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U: long, V: long, dU: long, dV: long, CR: long, CG: long, CB: long, CA: long, dR: long, dG: long, dB: long, dA: long, col: int, alp: int, kind: int, opaque: int): void;
+extern fn d9k_fast_lin(px: *unsigned int, base: int, n: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U: long, V: long, dU: long, dV: long, CR: long, CG: long, CB: long, CA: long, dR: long, dG: long, dB: long, dA: long, col: int, alp: int, kind: int, opaque: int): void;
+extern fn d9k_fast_rect(px: *unsigned int, rtw: int, xl: int, xr: int, y0: int, y1: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U0: long, V0: long, dUx: long, dVx: long, dUy: long, dVy: long, CR0: long, CG0: long, CB0: long, CA0: long, dRx: long, dGx: long, dBx: long, dAx: long, dRy: long, dGy: long, dBy: long, dAy: long, col: int, alp: int, kind: int, opaque: int, lin: int): void;
+extern fn d9k_strip_rgb(dst: *int, src: *unsigned int, n: int): void;
+extern fn d9k_blit_row(dst: *unsigned int, src: *unsigned int, n: int, orr: unsigned int): void;
+extern fn d9k_blit_copy(dst: *unsigned int, src: *unsigned int, n: int, orr: unsigned int): void;
+extern fn d9k_blit_rect(dst: *unsigned int, dw: int, dh: int, src: *unsigned int, sw: int, sh: int, sx: int, sy: int, dx: int, dy: int, w: int, h: int, orr: unsigned int): void;
+extern fn d9k_stretch_nn(dst: *unsigned int, dw: int, dh: int, src: *unsigned int, sw: int, sh: int, sx0: int, sy0: int, sx1: int, sy1: int, dx0: int, dy0: int, dx1: int, dy1: int, orr: unsigned int): void;
+extern fn d9k_stretch_lin(dst: *unsigned int, dw: int, dh: int, src: *unsigned int, sw: int, sh: int, sx0: int, sy0: int, sx1: int, sy1: int, dx0: int, dy0: int, dx1: int, dy1: int, orr: unsigned int): void;
 
 
 let const DX_DEV9: int = 9;
@@ -1305,6 +1665,7 @@ fn d9_swap_call(): unsigned long {
 let D9_STRETCHES: int = 0;
 let D9_T_DRAW: float = 0.0;
 let D9_T_STRETCH: float = 0.0;
+let D9_T_COPY: float = 0.0;
 let D9_T_LOCK: float = 0.0;
 let D9_T_PS: float = 0.0;
 let D9_T_FAST: float = 0.0;
@@ -1331,7 +1692,7 @@ fn d9_present(dev: unsigned long) {
     if (GUI_STATS && D3D_PRES >= D9_STAT_AT) {
         D9_STAT_AT = D3D_PRES + 5;
         let now = now_ms();
-        host_print("[d3d9] pres=" + (string)D3D_PRES + " draws=" + (string)D9_DRAWS + " px=" + (string)d9_pixels() + " stretch=" + (string)D9_STRETCHES + " ms: wall=" + (string)(int)(now - D9_T_LAST) + " draw=" + (string)(int)D9_T_DRAW + " stretch=" + (string)(int)D9_T_STRETCH + " lock=" + (string)(int)D9_T_LOCK + " ps=" + (string)(int)D9_T_PS + " fast=" + (string)(int)D9_T_FAST + " slow=" + (string)(int)D9_T_SLOW + " vtx=" + (string)(int)D9_T_VTX + " skipped=" + (string)D9_SKIPPED + "\n");
+        host_print("[d3d9] pres=" + (string)D3D_PRES + " draws=" + (string)D9_DRAWS + " px=" + (string)d9_pixels() + " stretch=" + (string)D9_STRETCHES + " ms: wall=" + (string)(int)(now - D9_T_LAST) + " draw=" + (string)(int)D9_T_DRAW + " stretch=" + (string)(int)D9_T_STRETCH + " copy=" + (string)(int)D9_T_COPY + " lock=" + (string)(int)D9_T_LOCK + " ps=" + (string)(int)D9_T_PS + " fast=" + (string)(int)D9_T_FAST + " slow=" + (string)(int)D9_T_SLOW + " vtx=" + (string)(int)D9_T_VTX + " skipped=" + (string)D9_SKIPPED + "\n");
         D9_T_PS = 0.0;
         D9_T_FAST = 0.0;
         D9_T_SLOW = 0.0;
@@ -1339,6 +1700,7 @@ fn d9_present(dev: unsigned long) {
         D9_T_LAST = now;
         D9_T_DRAW = 0.0;
         D9_T_STRETCH = 0.0;
+        D9_T_COPY = 0.0;
         D9_T_LOCK = 0.0;
     }
     if (D9_TRACE_ON) {
@@ -1363,6 +1725,7 @@ fn d9_present(dev: unsigned long) {
 }
 
 fn d9_present_copy(dev: unsigned long) {
+    let t0 = now_ms();
     let d = &D9[dev];
     let img = d9_surf_img(d->bb);
     if (!d9_img_ok(img)) return;
@@ -1379,9 +1742,10 @@ fn d9_present_copy(dev: unsigned long) {
     }
     let src = &D9I[img].px;
     let dst = &WSURF[hwnd];
-    for (i, w * h) (*dst)[i] = (int)((*src)[i] & 0xffffff);
+    d9k_strip_rgb(&(*dst)[0], &(*src)[0], w * h);
     WINS[hwnd].dirty = true;
     DISPLAY_DIRTY = true;
+    D9_T_COPY += now_ms() - t0;
 }
 
 // ---------------------------------------------------------------- resources
@@ -2653,84 +3017,21 @@ fn d9_stretch(si: int, sx0: int, sy0: int, sx1: int, sy1: int, di: int, dx0: int
     if (rw <= 0 || rh <= 0 || ow <= 0 || oh <= 0) return;
     let orr: unsigned int = d9_opaque_fmt(D9I[di].fmt) ? 0xff000000 : 0;
     let same = rw == ow && rh == oh;
-    let fx = (float)rw / (float)ow;
-    let fy = (float)rh / (float)oh;
     let lin = filter == 2 && !same;
     let src = &D9I[si].px;
     let dst = &D9I[di].px;
-    // 1:1 copy: clip the span once per row (StretchRect is hot during FNAF load).
-    if (same) {
-        for (y, oh) {
-            let ty = dy0 + y;
-            let syy = sy0 + y;
-            if (ty < 0 || ty >= dh || syy < 0 || syy >= sh) continue;
-            let xa = 0;
-            let xb = ow;
-            if (dx0 + xa < 0) xa = -dx0;
-            if (sx0 + xa < 0) xa = -sx0;
-            if (dx0 + xb > dw) xb = dw - dx0;
-            if (sx0 + xb > sw) xb = sw - sx0;
-            if (xa >= xb) continue;
-            let di = ty * dw + dx0 + xa;
-            let si = syy * sw + sx0 + xa;
-            let n = xb - xa;
-            if (orr == 0) {
-                for (x, n) (*dst)[di + x] = (*src)[si + x];
-            } else {
-                for (x, n) (*dst)[di + x] = (*src)[si + x] | orr;
-            }
-        }
+    // Full-surface 1:1: one contiguous C copy.
+    if (same && sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 && rw == sw && rh == sh && ow == dw && oh == dh && sw == dw && sh == dh) {
+        d9k_blit_copy(&(*dst)[0], &(*src)[0], sw * sh, orr);
         return;
     }
-    for (y, oh) {
-        let ty = dy0 + y;
-        if (ty < 0 || ty >= dh) continue;
-        let drow = ty * dw;
-        let vy = (float)sy0 + ((float)y + 0.5) * fy;
-        for (x, ow) {
-            let tx = dx0 + x;
-            if (tx < 0 || tx >= dw) continue;
-            let vx = (float)sx0 + ((float)x + 0.5) * fx;
-            let c: unsigned int = 0;
-            if (lin) {
-                let ax = vx - 0.5;
-                let ay = vy - 0.5;
-                let ix = (int)floor(ax);
-                let iy = (int)floor(ay);
-                let ux = ax - (float)ix;
-                let uy = ay - (float)iy;
-                let x0 = ix < sx0 ? sx0 : (ix >= sx1 ? sx1 - 1 : ix);
-                let x1 = ix + 1 < sx0 ? sx0 : (ix + 1 >= sx1 ? sx1 - 1 : ix + 1);
-                let y0 = iy < sy0 ? sy0 : (iy >= sy1 ? sy1 - 1 : iy);
-                let y1 = iy + 1 < sy0 ? sy0 : (iy + 1 >= sy1 ? sy1 - 1 : iy + 1);
-                if (x0 < 0) x0 = 0;
-                if (x1 >= sw) x1 = sw - 1;
-                if (y0 < 0) y0 = 0;
-                if (y1 >= sh) y1 = sh - 1;
-                let c00 = (*src)[y0 * sw + x0];
-                let c10 = (*src)[y0 * sw + x1];
-                let c01 = (*src)[y1 * sw + x0];
-                let c11 = (*src)[y1 * sw + x1];
-                for (k, 4) {
-                    let s = (unsigned int)(k * 8);
-                    let a = (float)((c00 >> s) & 255) * (1.0 - ux) + (float)((c10 >> s) & 255) * ux;
-                    let b = (float)((c01 >> s) & 255) * (1.0 - ux) + (float)((c11 >> s) & 255) * ux;
-                    let v = (unsigned int)(a * (1.0 - uy) + b * uy + 0.5);
-                    if (v > 255) v = 255;
-                    c = c | (v << s);
-                }
-            } else {
-                let ix = (int)floor(vx);
-                let iy = (int)floor(vy);
-                if (ix < 0) ix = 0;
-                if (iy < 0) iy = 0;
-                if (ix >= sw) ix = sw - 1;
-                if (iy >= sh) iy = sh - 1;
-                c = (*src)[iy * sw + ix];
-            }
-            (*dst)[drow + tx] = c | orr;
-        }
+    // 1:1 rectangle: one C entry (clip + row copies).
+    if (same) {
+        d9k_blit_rect(&(*dst)[0], dw, dh, &(*src)[0], sw, sh, sx0, sy0, dx0, dy0, ow, oh, orr);
+        return;
     }
+    if (lin) d9k_stretch_lin(&(*dst)[0], dw, dh, &(*src)[0], sw, sh, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, orr);
+    else d9k_stretch_nn(&(*dst)[0], dw, dh, &(*src)[0], sw, sh, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, orr);
 }
 
 fn d9_clear(dev: unsigned long) {
@@ -4363,21 +4664,36 @@ fn d9_fast_span(ctx: *D9Ctx, px: *unsigned int, row: int, xl: int, xr: int, fy: 
     let dG: long = (long)(DA_X[kd + 1] * 16777216.0);
     let dB: long = (long)(DA_X[kd + 2] * 16777216.0);
     let dA: long = (long)(DA_X[kd + 3] * 16777216.0);
-    let white = dR == 0 && dG == 0 && dB == 0 && dA == 0 && CR >= 16777216 && CG >= 16777216 && CB >= 16777216 && CA >= 16777216;
+    let const_diff = dR == 0 && dG == 0 && dB == 0 && dA == 0;
+    let white = const_diff && CR >= 16777216 && CG >= 16777216 && CB >= 16777216 && CA >= 16777216;
     let au = DS_AU[0];
     let av = DS_AV[0];
     let border = DS_BORDER[0];
     let tex = &D9I[img].px[0];
     let col = DR_FCOL;
     let alp = DR_FALP;
-    if (white) {
+    // Constant diffuse near white: treat modulate as a plain texture copy.
+    if (const_diff && CR >= 16000000 && CG >= 16000000 && CB >= 16000000 && CA >= 16000000) {
+        if (col == 3) col = 1;
+        if (alp == 3) alp = 1;
+        white = true;
+    } else if (white) {
         if (col == 3) col = 1;
         if (alp == 3) alp = 1;
     }
     let kind = DR_FAST;
     let opaque = DR_OPAQUE;
     let at = DR_AT;
-    for (xx, xr - xl + 1) {
+    let n = xr - xl + 1;
+    // Tight C loops for replace/alpha blends (covers tex and tex×diffuse).
+    if (!at && n > 0 && (kind == 1 || kind == 2) && col >= 1 && col <= 3 && alp >= 1 && alp <= 3) {
+        let op = opaque ? 1 : 0;
+        if (!lin) d9k_fast_point(px, row + xl, n, tex, tw, th, au, av, border, U, V, dU, dV, CR, CG, CB, CA, dR, dG, dB, dA, col, alp, kind, op);
+        else d9k_fast_lin(px, row + xl, n, tex, tw, th, au, av, border, U, V, dU, dV, CR, CG, CB, CA, dR, dG, dB, dA, col, alp, kind, op);
+        ctx->pixels += (long)n;
+        return;
+    }
+    for (xx, n) {
         let t: unsigned int = 0;
         if (!lin) {
             let ix = (int)(U >> 16);
@@ -5598,6 +5914,156 @@ fn d9_tri_slots(sa: int, sb: int, sc: int) {
     else d9_clip_tri(a, b, c);
 }
 
+// Axis-aligned screen quad: fill the AABB with fast spans (no edge walk).
+fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int): bool {
+    if (DR_FAST == 0) return false;
+    let vo = &D9_VO;
+    let a = sa * D9_VN;
+    let b = sb * D9_VN;
+    let c = sc * D9_VN;
+    let d = sd * D9_VN;
+    if (!DR_PT) {
+        if ((*vo)[a + 46] != 0.0 || (*vo)[b + 46] != 0.0 || (*vo)[c + 46] != 0.0 || (*vo)[d + 46] != 0.0) return false;
+    }
+    let x0 = (*vo)[a + 48];
+    let y0 = (*vo)[a + 49];
+    let x1 = (*vo)[b + 48];
+    let y1 = (*vo)[b + 49];
+    let x2 = (*vo)[c + 48];
+    let y2 = (*vo)[c + 49];
+    let x3 = (*vo)[d + 48];
+    let y3 = (*vo)[d + 49];
+    let minx = x0;
+    let maxx = x0;
+    let miny = y0;
+    let maxy = y0;
+    if (x1 < minx) minx = x1;
+    if (x1 > maxx) maxx = x1;
+    if (x2 < minx) minx = x2;
+    if (x2 > maxx) maxx = x2;
+    if (x3 < minx) minx = x3;
+    if (x3 > maxx) maxx = x3;
+    if (y1 < miny) miny = y1;
+    if (y1 > maxy) maxy = y1;
+    if (y2 < miny) miny = y2;
+    if (y2 > maxy) maxy = y2;
+    if (y3 < miny) miny = y3;
+    if (y3 > maxy) maxy = y3;
+    // corners must sit on the AABB (axis-aligned)
+    let eps = 0.75;
+    let on = true;
+    if (!((fabs(x0 - minx) < eps || fabs(x0 - maxx) < eps) && (fabs(y0 - miny) < eps || fabs(y0 - maxy) < eps))) on = false;
+    if (!((fabs(x1 - minx) < eps || fabs(x1 - maxx) < eps) && (fabs(y1 - miny) < eps || fabs(y1 - maxy) < eps))) on = false;
+    if (!((fabs(x2 - minx) < eps || fabs(x2 - maxx) < eps) && (fabs(y2 - miny) < eps || fabs(y2 - maxy) < eps))) on = false;
+    if (!((fabs(x3 - minx) < eps || fabs(x3 - maxx) < eps) && (fabs(y3 - miny) < eps || fabs(y3 - maxy) < eps))) on = false;
+    if (!on) return false;
+    let w0 = (*vo)[a + 51];
+    let w1 = (*vo)[b + 51];
+    let w2 = (*vo)[c + 51];
+    if (!(w0 == w1 && w1 == w2)) return false;
+    let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (!(area > 0.0) && !(area < 0.0)) return false;
+    let aa = a;
+    let bb = b;
+    let cc = c;
+    let xx0 = x0;
+    let yy0 = y0;
+    let xx1 = x1;
+    let yy1 = y1;
+    let xx2 = x2;
+    let yy2 = y2;
+    if (area < 0.0) {
+        bb = c;
+        cc = b;
+        xx1 = x2;
+        yy1 = y2;
+        xx2 = x1;
+        yy2 = y1;
+        area = -area;
+    }
+    let inv = 1.0 / area;
+    let na = len(DR_ATTR);
+    for (k, na) {
+        let s = DR_ATTR[k];
+        let f0 = (*vo)[aa + s];
+        let f1 = (*vo)[bb + s];
+        let f2 = (*vo)[cc + s];
+        let dx = ((f1 - f0) * (yy2 - yy0) - (f2 - f0) * (yy1 - yy0)) * inv;
+        let dy = ((f2 - f0) * (xx1 - xx0) - (f1 - f0) * (xx2 - xx0)) * inv;
+        DA_X[k] = dx;
+        DA_Y[k] = dy;
+        DA_0[k] = f0 - dx * xx0 - dy * yy0;
+    }
+    let bx0 = (int)floor(minx + 0.999);
+    let by0 = (int)floor(miny + 0.999);
+    let bx1 = (int)floor(maxx - 0.001);
+    let by1 = (int)floor(maxy - 0.001);
+    if (bx0 < DR_CX0) bx0 = DR_CX0;
+    if (by0 < DR_CY0) by0 = DR_CY0;
+    if (bx1 > DR_CX1 - 1) bx1 = DR_CX1 - 1;
+    if (by1 > DR_CY1 - 1) by1 = DR_CY1 - 1;
+    if (bx0 > bx1 || by0 > by1) return true;
+    let ctx = &D9CTX[0];
+    let px = &D9I[DR_RT].px[0];
+    let rtw = DR_RTW;
+    // Prefer one C rect fill when the span kernel would take the tight path.
+    let kd = DR_KD;
+    let img = DS_IMG[0];
+    let tw = DS_W[0];
+    let th = DS_H[0];
+    let lin = DS_LIN[0];
+    let col = DR_FCOL;
+    let alp = DR_FALP;
+    let kind = DR_FAST;
+    let at = DR_AT;
+    let fx = (float)bx0;
+    let fy = (float)by0;
+    let ftw = (float)tw;
+    let fth = (float)th;
+    let fu = (DA_0[DR_KU] + DA_X[DR_KU] * fx + DA_Y[DR_KU] * fy) * ftw;
+    let fv = (DA_0[DR_KV] + DA_X[DR_KV] * fx + DA_Y[DR_KV] * fy) * fth;
+    if (lin) {
+        fu -= 0.5;
+        fv -= 0.5;
+    }
+    let ok_uv = fu > -30000.0 && fu < 30000.0 && fv > -30000.0 && fv < 30000.0;
+    if (ok_uv && !at && (kind == 1 || kind == 2) && col >= 1 && col <= 3 && alp >= 1 && alp <= 3) {
+        // near-white constant diffuse -> plain copy
+        let CR0: long = (long)((DA_0[kd] + DA_X[kd] * fx + DA_Y[kd] * fy) * 16777216.0);
+        let CG0: long = (long)((DA_0[kd + 1] + DA_X[kd + 1] * fx + DA_Y[kd + 1] * fy) * 16777216.0);
+        let CB0: long = (long)((DA_0[kd + 2] + DA_X[kd + 2] * fx + DA_Y[kd + 2] * fy) * 16777216.0);
+        let CA0: long = (long)((DA_0[kd + 3] + DA_X[kd + 3] * fx + DA_Y[kd + 3] * fy) * 16777216.0);
+        let dRx: long = (long)(DA_X[kd] * 16777216.0);
+        let dGx: long = (long)(DA_X[kd + 1] * 16777216.0);
+        let dBx: long = (long)(DA_X[kd + 2] * 16777216.0);
+        let dAx: long = (long)(DA_X[kd + 3] * 16777216.0);
+        let dRy: long = (long)(DA_Y[kd] * 16777216.0);
+        let dGy: long = (long)(DA_Y[kd + 1] * 16777216.0);
+        let dBy: long = (long)(DA_Y[kd + 2] * 16777216.0);
+        let dAy: long = (long)(DA_Y[kd + 3] * 16777216.0);
+        if (dRx == 0 && dGx == 0 && dBx == 0 && dAx == 0 && dRy == 0 && dGy == 0 && dBy == 0 && dAy == 0 && CR0 >= 16000000 && CG0 >= 16000000 && CB0 >= 16000000 && CA0 >= 16000000) {
+            if (col == 3) col = 1;
+            if (alp == 3) alp = 1;
+        }
+        let U0: long = (long)floor(fu * 65536.0);
+        let V0: long = (long)floor(fv * 65536.0);
+        let dUx: long = (long)(DA_X[DR_KU] * ftw * 65536.0);
+        let dVx: long = (long)(DA_X[DR_KV] * fth * 65536.0);
+        let dUy: long = (long)(DA_Y[DR_KU] * ftw * 65536.0);
+        let dVy: long = (long)(DA_Y[DR_KV] * fth * 65536.0);
+        let op = DR_OPAQUE ? 1 : 0;
+        let tex = &D9I[img].px[0];
+        d9k_fast_rect(px, rtw, bx0, bx1, by0, by1, tex, tw, th, DS_AU[0], DS_AV[0], DS_BORDER[0], U0, V0, dUx, dVx, dUy, dVy, CR0, CG0, CB0, CA0, dRx, dGx, dBx, dAx, dRy, dGy, dBy, dAy, col, alp, kind, op, lin ? 1 : 0);
+        ctx->pixels += (long)(bx1 - bx0 + 1) * (long)(by1 - by0 + 1);
+        return true;
+    }
+    for (y, by1 - by0 + 1) {
+        let yy = by0 + y;
+        d9_fast_span(ctx, px, yy * rtw, bx0, bx1, (float)yy);
+    }
+    return true;
+}
+
 // a screen-space quad from two copies of a vertex pair, for points and lines
 fn d9_quad(sa: int, sb: int, x0: float, y0: float, x1: float, y1: float, x2: float, y2: float, x3: float, y3: float) {
     let cv = &D9_CV;
@@ -5809,6 +6275,7 @@ fn d9_draw(dev: unsigned long, prim: int, start: int, count: int, indexed: bool,
             for (i, count) d9_line(D9_IDX[i], D9_IDX[i + 1]);
             break;
         case 4:
+            if (DR_FAST != 0 && count == 2 && len(D9_IDX) >= 6 && d9_fast_quad_fill(D9_IDX[0], D9_IDX[1], D9_IDX[2], D9_IDX[5])) break;
             for (i, count) d9_tri_slots(D9_IDX[i * 3], D9_IDX[i * 3 + 1], D9_IDX[i * 3 + 2]);
             break;
         case 5:
@@ -5818,6 +6285,7 @@ fn d9_draw(dev: unsigned long, prim: int, start: int, count: int, indexed: bool,
             }
             break;
         case 6:
+            if (DR_FAST != 0 && count == 2 && len(D9_IDX) >= 4 && d9_fast_quad_fill(D9_IDX[0], D9_IDX[1], D9_IDX[2], D9_IDX[3])) break;
             for (i, count) d9_tri_slots(D9_IDX[0], D9_IDX[i + 1], D9_IDX[i + 2]);
             break;
     }

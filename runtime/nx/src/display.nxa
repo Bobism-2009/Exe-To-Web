@@ -4,6 +4,8 @@
 // and calls disp_feed_input itself.
 #include <std/gfx>
 
+extern fn d9k_scale_nn(dst: *int, dw: int, dh: int, src: *int, sw: int, sh: int, xmap: *int): void;
+
 let DISP_OPEN: bool = false;
 let DISP_W: int = 0;
 let DISP_H: int = 0;
@@ -134,14 +136,7 @@ fn disp_image_fit(gw: int, gh: int): int {
         DISP_XMAP.clear();
         for (x, gw) DISP_XMAP.push((int)((long)x * (long)w / (long)gw));
     }
-    let src = &WSURF[MAIN_HWND][0];
-    let dst = &DISP_SPX[0];
-    let xm = &DISP_XMAP[0];
-    for (y, gh) {
-        let row = (int)((long)y * (long)h / (long)gh) * w;
-        let o = y * gw;
-        for (x, gw) dst[o + x] = src[row + xm[x]];
-    }
+    d9k_scale_nn(&DISP_SPX[0], gw, gh, &WSURF[MAIN_HWND][0], w, h, &DISP_XMAP[0]);
     let fresh = DISP_SIMG == 0 || gw != DISP_SW || gh != DISP_SH;
     DISP_SW = gw;
     DISP_SH = gh;
