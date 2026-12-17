@@ -4,10 +4,10 @@
 //   .\install.exe          (Windows)
 //   ./install              (Linux)
 //
-// Flags:
-//   --web    also build the browser runtime (needs the Emscripten SDK)
-//   --path   add bin/ to the user PATH (Windows) or print export PATH=... (Linux)
-//   --yes    skip the menu and do the default install
+//   ./install              build converter + desktop runtime
+//   ./install --web        also build the browser page (needs emsdk)
+//   ./install --path       also put bin/ on PATH (Windows) or print export (Linux)
+//   ./install --help
 #include <std/io>
 #include <std/os>
 #include <std/file>
@@ -48,11 +48,15 @@ fn nexac_cmd(): string {
     return "";
 }
 
-fn run(cmd: string): int {
-    io.println("  > " + cmd);
+fn tool_path(bin: string, name: string): string {
+    if (os.platform() == "windows") return join(bin, name + ".exe");
+    return join(bin, name);
+}
+
+fn run(cmd: string): void {
+    io.println("  $ " + cmd);
     let out: string = os.system(cmd);
     if (len(out) > 0) io.print(out);
-    return 0;
 }
 
 // Native NexaC builds must not inherit Emscripten flags left in the environment.
@@ -74,38 +78,45 @@ fn ensure_dir(path: string) {
 }
 
 fn add_path_windows(dir: string) {
-    let ps = "$d='" + dir + "'; $p=[Environment]::GetEnvironmentVariable('Path','User'); if(-not $p){$p=''}; $hit=$false; foreach($x in ($p -split ';')){ if($x -and ($x.TrimEnd('\\') -ieq $d.TrimEnd('\\'))){ $hit=$true } }; if(-not $hit){ if($p.TrimEnd(';')){ $p=$p.TrimEnd(';')+';'+$d } else { $p=$d }; [Environment]::SetEnvironmentVariable('Path',$p,'User'); Write-Output 'PATH updated' } else { Write-Output 'PATH already contains bin' }";
+    let ps = "$d='" + dir + "'; $p=[Environment]::GetEnvironmentVariable('Path','User'); if(-not $p){$p=''}; $hit=$false; foreach($x in ($p -split ';')){ if($x -and ($x.TrimEnd('\\') -ieq $d.TrimEnd('\\'))){ $hit=$true } }; if(-not $hit){ if($p.TrimEnd(';')){ $p=$p.TrimEnd(';')+';'+$d } else { $p=$d }; [Environment]::SetEnvironmentVariable('Path',$p,'User'); Write-Output 'Added to user PATH' } else { Write-Output 'Already on user PATH' }";
     os.system("powershell -NoProfile -Command \"" + ps + "\"");
 }
 
 fn build_tools(root: string, nc: string): bool {
     let bin = join(root, "bin");
     ensure_dir(bin);
-    io.println("\nBuilding converter...");
+
+    io.println("");
+    io.println("1/2  Converter (exe2nxw)");
     nexac_native(nc, join(root, "src" + sep() + "exe2nxw.nxa"), join(bin, "exe2nxw"));
-    let conv = join(bin, "exe2nxw.exe");
-    if (os.platform() != "windows") conv = join(bin, "exe2nxw");
+    let conv = tool_path(bin, "exe2nxw");
     if (!file.exists(conv)) {
-        io.println("error: converter did not build");
+        io.println("error: exe2nxw did not build");
         return false;
     }
-    io.println("Building desktop runtime...");
+    io.println("     -> " + conv);
+
+    io.println("");
+    io.println("2/2  Desktop runtime (nxrun)");
     let nx = join(root, "runtime" + sep() + "nx");
     nexac_native(nc, join(nx, "nxrun.nxa"), join(bin, "nxrun"));
-    let runp = join(bin, "nxrun.exe");
-    if (os.platform() != "windows") runp = join(bin, "nxrun");
+    let runp = tool_path(bin, "nxrun");
     if (!file.exists(runp)) {
         io.println("error: nxrun did not build");
         return false;
     }
-    io.println("Tools are in " + bin);
+    io.println("     -> " + runp);
     return true;
 }
 
 fn build_web(root: string, nc: string): bool {
-    io.println("\nBuilding browser runtime...");
+    io.println("");
+    io.println("Browser runtime (nxrun.html)");
     if (!have("em++") && len(os.getenv("EMSDK")) == 0) {
-        io.println("warning: Emscripten (em++) was not found. Install the emsdk, run emsdk_env, and try again with --web.");
+        io.println("error: Emscripten not found.");
+        io.println("  Install emsdk, run emsdk_env (or put em++ on PATH), then:");
+        if (os.platform() == "windows") io.println("  .\\install.exe --web");
+        else io.println("  ./install --web");
         return false;
     }
     let nx = join(root, "runtime" + sep() + "nx");
@@ -121,14 +132,39 @@ fn build_web(root: string, nc: string): bool {
         io.println("error: browser page did not build");
         return false;
     }
-    io.println("Browser page: " + page);
+    io.println("     -> " + page);
     return true;
+}
+
+fn print_usage() {
+    io.println("Usage: install [options]");
+    io.println("");
+    io.println("With no options, builds the converter and desktop runtime into bin/.");
+    io.println("");
+    io.println("Options:");
+    io.println("  --web     also build the browser page (needs the Emscripten SDK)");
+    io.println("  --path    Windows: add bin/ to your user PATH");
+    io.println("            Linux:   print an export line to add to your shell profile");
+    io.println("  --help    show this help");
+    io.println("");
+    io.println("Examples:");
+    if (os.platform() == "windows") {
+        io.println("  .\\install.exe");
+        io.println("  .\\install.exe --web");
+        io.println("  .\\install.exe --web --path");
+    } else {
+        io.println("  ./install");
+        io.println("  ./install --web");
+        io.println("  ./install --web --path");
+    }
 }
 
 fn print_next(root: string, did_web: bool, did_path: bool) {
     let bin = join(root, "bin");
-    io.println("\nDone.");
-    io.println("Convert a program:");
+    io.println("");
+    io.println("Done. Tools are in " + bin);
+    io.println("");
+    io.println("Try:");
     if (os.platform() == "windows") {
         io.println("  .\\bin\\exe2nxw.exe path\\to\\app.exe");
         io.println("  .\\bin\\nxrun.exe path\\to\\app.nxw");
@@ -137,16 +173,26 @@ fn print_next(root: string, did_web: bool, did_path: bool) {
         io.println("  ./bin/nxrun path/to/app.nxw");
     }
     if (did_web) {
-        io.println("Serve the browser build:");
+        io.println("");
+        io.println("Browser:");
         io.println("  npm start");
-        io.println("  then open bin/web/nxrun.html?pkg=/path/to/app.nxw");
+        io.println("  open http://localhost:8080/bin/web/nxrun.html?pkg=/path/to/app.nxw");
+    } else {
+        io.println("");
+        if (os.platform() == "windows") io.println("Browser page later:  .\\install.exe --web");
+        else io.println("Browser page later:  ./install --web");
     }
     if (did_path) {
-        io.println("bin/ was added to your user PATH. Open a new terminal to use exe2nxw and nxrun by name.");
-    } else {
-        io.println("Optional: run again with --path to add " + bin + " to your user PATH.");
+        if (os.platform() == "windows") {
+            io.println("");
+            io.println("PATH updated. Open a new terminal to run exe2nxw and nxrun by name.");
+        }
+    } else if (os.platform() == "windows") {
+        io.println("");
+        io.println("Optional:  .\\install.exe --path   (add bin/ to your user PATH)");
     }
     if (!have("node")) {
+        io.println("");
         io.println("Note: Node.js is needed for packing (.nxp) and for npm start.");
     }
 }
@@ -158,53 +204,66 @@ fn want_flag(args: []string, name: string): bool {
     return false;
 }
 
+fn unknown_flags(args: []string): string {
+    for (a in args) {
+        if (len(a) == 0) continue;
+        // argv[0] is the program path
+        if (a == args[0]) continue;
+        if (a == "--web" || a == "--path" || a == "--help" || a == "-h" || a == "--yes") continue;
+        return a;
+    }
+    return "";
+}
+
 fn main(args: []string) {
     let root = find_root();
     os.chdir(root);
-    io.println("Exe-To-Web installer");
-    io.println("Root: " + root);
+
+    if (want_flag(args, "--help") || want_flag(args, "-h")) {
+        print_usage();
+        return;
+    }
+
+    let bad = unknown_flags(args);
+    if (len(bad) > 0) {
+        io.println("error: unknown option " + bad);
+        io.println("Run with --help for usage.");
+        return;
+    }
+
+    io.println("Exe-To-Web setup");
+    io.println("Project: " + root);
 
     let nc = nexac_cmd();
     if (len(nc) == 0) {
+        io.println("");
         io.println("error: NexaC was not found on PATH.");
         io.println("Install Nexa from https://github.com/Bobism-2009/Nexa-Lang and try again.");
         return;
     }
-    io.println("Using " + nc + " (" + os.which(nc) + ")");
+    io.println("NexaC:   " + os.which(nc));
 
     let do_web = want_flag(args, "--web");
     let do_path = want_flag(args, "--path");
-    let yes = want_flag(args, "--yes");
-
-    if (!yes && len(args) <= 1) {
-        io.println("");
-        io.println("1. Build converter and desktop runtime into bin/");
-        io.println("2. Build tools and the browser page");
-        io.println("3. Build tools and add bin/ to your user PATH");
-        io.println("4. Build tools, browser page, and add bin/ to PATH");
-        io.println("");
-        io.print("> ");
-        let choice = io.readln();
-        if (choice == "2") do_web = true;
-        else if (choice == "3") do_path = true;
-        else if (choice == "4") { do_web = true; do_path = true; }
-        else if (choice != "1" && choice != "") {
-            io.println("No change.");
-            return;
-        }
-    }
 
     if (!build_tools(root, nc)) return;
+
     let web_ok = false;
-    if (do_web) web_ok = build_web(root, nc);
+    if (do_web) {
+        web_ok = build_web(root, nc);
+        if (!web_ok) return;
+    }
+
     if (do_path) {
+        io.println("");
         if (os.platform() == "windows") {
-            io.println("\nAdding bin/ to user PATH...");
+            io.println("PATH");
             add_path_windows(join(root, "bin"));
         } else {
-            io.println("\nAdd this to your shell profile:");
+            io.println("PATH (add this to your shell profile):");
             io.println("  export PATH=\"" + join(root, "bin") + ":$PATH\"");
         }
     }
+
     print_next(root, web_ok, do_path);
 }

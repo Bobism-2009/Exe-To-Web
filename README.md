@@ -8,7 +8,7 @@ The runtime is written in [Nexa](https://github.com/Bobism-2009/Nexa-Lang). It i
 
 You need [NexaC](https://github.com/Bobism-2009/Nexa-Lang) on your `PATH`. Node.js is used for packing and for the local web server. The host can be Windows or Linux; the guest program is still a Windows PE that the runtime emulates.
 
-From the repository root:
+From the repository root, compile the setup program once, then run it:
 
 ```powershell
 NexaC install.nxa -o install
@@ -20,15 +20,15 @@ NexaC install.nxa -o install
 ./install
 ```
 
-That builds the converter and the desktop runtime into `bin/`. Options:
+That builds the converter and desktop runtime into `bin/`. Extra options:
 
 | Flag | Effect |
 |------|--------|
-| `--web` | Also build the browser page (needs the Emscripten SDK on `PATH`) |
-| `--path` | Add `bin/` to your user `PATH` (Windows) or print an `export PATH=...` line (Linux) |
-| `--yes` | Skip the menu and do the default install |
+| `--web` | Also build the browser page (needs the Emscripten SDK) |
+| `--path` | Windows: add `bin/` to your user `PATH`. Linux: print an `export PATH=...` line |
+| `--help` | Show usage |
 
-Without flags, the installer asks which of those to do.
+Examples: `.\install.exe --web` or `./install --web --path`.
 
 After a successful install:
 
