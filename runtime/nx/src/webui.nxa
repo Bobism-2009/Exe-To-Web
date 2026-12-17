@@ -783,6 +783,21 @@ static bool w_ins(W& w, const Ins& ins) {
         w.set(vd);
         return true;
     }
+    if (ins.kind == K_ALU && ins.alu == 9) {
+        // CDQ/CQO: edx:eax = sign_extend(eax) / rdx:rax = sign_extend(rax)
+        int va = vreg(0), vd = vreg(2);
+        if (va < 0 || vd < 0) return false;
+        w.get(va);
+        if (sz == 4) {
+            w.u8(0xa7); // i32
+            w.i32c(31); w.u8(0x75); // shr_s 31 -> 0 or -1
+            w.u8(0xad);
+        } else {
+            w.i64c(63); w.u8(0x87); // shr_s 63
+        }
+        w.set(vd);
+        return true;
+    }
     if (ins.kind == K_TEST || ins.kind == K_ALU) {
         if (ins.kind == K_ALU && ins.alu != 0 && ins.alu != 1 && ins.alu != 4 && ins.alu != 5 && ins.alu != 6 && ins.alu != 7 && ins.alu != 8) return false;
         int logic = ins.kind == K_TEST || (ins.kind == K_ALU && (ins.alu == 1 || ins.alu == 4 || ins.alu == 6));

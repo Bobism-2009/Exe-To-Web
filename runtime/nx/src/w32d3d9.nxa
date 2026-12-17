@@ -542,6 +542,25 @@ extern "C" void d9k_scale_nn(int* dst, int dw, int dh, int* src, int sw, int sh,
     }
 }
 
+// Solid ColorFill / clear into a clipped rectangle.
+extern "C" void d9k_fill_rect(uint32_t* dst, int dw, int dh, int x0, int y0, int x1, int y1, uint32_t c) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > dw) x1 = dw;
+    if (y1 > dh) y1 = dh;
+    int w = x1 - x0;
+    int h = y1 - y0;
+    if (w <= 0 || h <= 0) return;
+    for (int y = 0; y < h; y++) {
+        uint32_t* row = dst + (size_t)(y0 + y) * (size_t)dw + (size_t)x0;
+        int i = 0;
+        for (; i + 3 < w; i += 4) {
+            row[i] = c; row[i + 1] = c; row[i + 2] = c; row[i + 3] = c;
+        }
+        for (; i < w; i++) row[i] = c;
+    }
+}
+
 // 1:1 StretchRect row copy (optional force-opaque OR mask).
 extern "C" void d9k_blit_row(uint32_t* dst, uint32_t* src, int n, uint32_t orr) {
     if (n <= 0) return;
@@ -717,6 +736,7 @@ extern fn d9k_fast_point(px: *unsigned int, base: int, n: int, tex: *unsigned in
 extern fn d9k_fast_lin(px: *unsigned int, base: int, n: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U: long, V: long, dU: long, dV: long, CR: long, CG: long, CB: long, CA: long, dR: long, dG: long, dB: long, dA: long, col: int, alp: int, kind: int, opaque: int): void;
 extern fn d9k_fast_rect(px: *unsigned int, rtw: int, xl: int, xr: int, y0: int, y1: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U0: long, V0: long, dUx: long, dVx: long, dUy: long, dVy: long, CR0: long, CG0: long, CB0: long, CA0: long, dRx: long, dGx: long, dBx: long, dAx: long, dRy: long, dGy: long, dBy: long, dAy: long, col: int, alp: int, kind: int, opaque: int, lin: int): void;
 extern fn d9k_strip_rgb(dst: *int, src: *unsigned int, n: int): void;
+extern fn d9k_fill_rect(dst: *unsigned int, dw: int, dh: int, x0: int, y0: int, x1: int, y1: int, c: unsigned int): void;
 extern fn d9k_blit_row(dst: *unsigned int, src: *unsigned int, n: int, orr: unsigned int): void;
 extern fn d9k_blit_copy(dst: *unsigned int, src: *unsigned int, n: int, orr: unsigned int): void;
 extern fn d9k_blit_rect(dst: *unsigned int, dw: int, dh: int, src: *unsigned int, sw: int, sh: int, sx: int, sy: int, dx: int, dy: int, w: int, h: int, orr: unsigned int): void;
@@ -2992,18 +3012,8 @@ fn d9_opaque_fmt(fmt: int): bool {
 
 fn d9_fill(img: int, x0: int, y0: int, x1: int, y1: int, c: unsigned int) {
     if (!d9_img_ok(img)) return;
-    let w = D9I[img].w;
-    let h = D9I[img].h;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > w) x1 = w;
-    if (y1 > h) y1 = h;
     if (d9_opaque_fmt(D9I[img].fmt)) c = c | 0xff000000;
-    let px = &D9I[img].px;
-    for (y, y1 - y0) {
-        let row = (y0 + y) * w;
-        for (x, x1 - x0) (*px)[row + x0 + x] = c;
-    }
+    d9k_fill_rect(&D9I[img].px[0], D9I[img].w, D9I[img].h, x0, y0, x1, y1, c);
 }
 
 // scaled copy between images; linear when filter is 2
@@ -3033,8 +3043,11 @@ fn d9_stretch(si: int, sx0: int, sy0: int, sx1: int, sy1: int, di: int, dx0: int
     let lin = filter == 2 && !same;
     let src = &D9I[si].px;
     let dst = &D9I[di].px;
+    // Same surface, same rect: nothing to do (common Clickteam no-op).
+    if (si == di && sx0 == dx0 && sy0 == dy0 && same) return;
     // Full-surface 1:1: one contiguous C copy.
     if (same && sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 && rw == sw && rh == sh && ow == dw && oh == dh && sw == dw && sh == dh) {
+        if (si == di && orr == 0) return;
         d9k_blit_copy(&(*dst)[0], &(*src)[0], sw * sh, orr);
         return;
     }
@@ -4426,6 +4439,42 @@ fn d9_add_attr(slot: int, n: int) {
 
 fn d9_stage_uses(sel: int, src: int): bool {
     return (sel & 7) == src;
+}
+
+// Skip full raster setup when the hot 2D state is unchanged.
+let D9_RS_KEY: unsigned long = 0;
+let D9_RS_OK: bool = false;
+
+fn d9_state_key(d: *D9Dev): unsigned long {
+    let k: unsigned long = (unsigned long)d->rt ^ ((unsigned long)d->tex[0] << 3) ^ ((unsigned long)d->fvf << 1) ^ (unsigned long)d->ps;
+    k = k * 1315423911 + (unsigned long)d->rs[27];
+    k = k * 1315423911 + (unsigned long)d->rs[19];
+    k = k * 1315423911 + (unsigned long)d->rs[20];
+    k = k * 1315423911 + (unsigned long)d->rs[15];
+    k = k * 1315423911 + (unsigned long)d->rs[24];
+    k = k * 1315423911 + (unsigned long)d->rs[25];
+    k = k * 1315423911 + (unsigned long)d->rs[26];
+    k = k * 1315423911 + (unsigned long)d->rs[168];
+    k = k * 1315423911 + (unsigned long)d->rs[174];
+    k = k * 1315423911 + (unsigned long)d->scx + ((unsigned long)d->scy << 10) + ((unsigned long)d->scr << 20);
+    k = k * 1315423911 + (unsigned long)d->scb;
+    k = k * 1315423911 + (unsigned long)d->vpx + ((unsigned long)d->vpy << 12) + ((unsigned long)d->vpw << 20);
+    k = k * 1315423911 + (unsigned long)d->vph;
+    k = k * 1315423911 + (unsigned long)d->tss[1] + ((unsigned long)d->tss[2] << 4) + ((unsigned long)d->tss[4] << 8);
+    k = k * 1315423911 + (unsigned long)d->ss[5] + ((unsigned long)d->ss[1] << 3);
+    return k;
+}
+
+fn d9_raster_setup_cached(d: *D9Dev): bool {
+    let key = d9_state_key(d);
+    if (D9_RS_OK && key == D9_RS_KEY && DR_FAST != 0) return true;
+    if (!d9_raster_setup(d)) {
+        D9_RS_OK = false;
+        return false;
+    }
+    D9_RS_KEY = key;
+    D9_RS_OK = DR_FAST != 0;
+    return true;
 }
 
 // copy device state into the draw globals; false when nothing can be drawn
@@ -6277,7 +6326,7 @@ fn d9_draw(dev: unsigned long, prim: int, start: int, count: int, indexed: bool,
     }
     let tr0 = now_ms();
     D9_T_VTX += tr0 - D9_T_DRAW0;
-    if (!d9_raster_setup(d)) return;
+    if (!d9_raster_setup_cached(d)) return;
     let px_before = d9_pixels();
     // assemble
     switch (prim) {

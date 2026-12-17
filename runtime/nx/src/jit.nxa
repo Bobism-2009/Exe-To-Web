@@ -142,7 +142,17 @@ static bool decode_one(Dec d0, Ins& ins) {
         }
         return finish();
     }
-    // leave (C9) — emit exists; enable after more epilogue testing.
+    if (op == 0xc9) { // leave
+        ins.kind = K_LEAVE;
+        ins.sz = d.is64 ? 8 : 4;
+        return finish();
+    }
+    if (op == 0x99) { // cdq / cqo
+        ins.kind = K_ALU;
+        ins.alu = 9; // special: sign-extend eax into edx
+        ins.sz = (d.rex & 8) ? 8 : 4;
+        return finish();
+    }
     if (op >= 0xb8 && op <= 0xbf) {
         ins.kind = K_MOVI; ins.rd = (op & 7) | ((d.rex & 1) ? 8 : 0);
         if (sz == 8) {
@@ -176,12 +186,17 @@ static bool decode_one(Dec d0, Ins& ins) {
         ins.sz = d.is64 ? 8 : 4;
         return finish();
     }
-    if (op == 0xc3) {
+    if (op == 0xc3 || op == 0xc2) {
         ins.kind = K_RET;
         ins.sz = d.is64 ? 8 : 4;
+        if (op == 0xc2) {
+            uint8_t lo = d.fetch(), hi = d.fetch();
+            if (!d.ok) return false;
+            ins.imm = 1;
+            ins.val = (uint16_t)(lo | (hi << 8));
+        }
         return finish();
     }
-    // retn (C2) stays interpreted until stdcall epilogues are validated.
     if (!d.is64 && (op == 0xa1 || op == 0xa3)) {
         int32_t abs;
         if (!d.imm32(abs)) return false;
