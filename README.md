@@ -128,7 +128,7 @@ A console program that calls common kernel32 and C runtime functions can run as 
 
 A window created with user32 and drawn with GDI is presented on the runtime's screen. Direct3D 9 is drawn in software: clears, render targets, textured triangles, and the fixed-function stages used by the samples. Direct3D 11 and Vulkan are not implemented. A program that requires them does not get a device.
 
-Hot loops compile to WebAssembly in the browser. That includes 32-bit loops whose instructions stay in the compiler's set: arithmetic, moves, shifts, `lea`, and memory operands with a base, a scaled index, or a 32-bit absolute address. On Windows, 64-bit hot blocks compile to native code. Calls and most SSE stay in the interpreter, so a large program still spends part of its time there.
+Hot code compiles to WebAssembly in the browser. A loop runs as one compiled block while its branch returns to the start. A straight-line stretch of at least four instructions compiles too, and the interpreter continues at the first instruction the compiler does not take, such as a call or `ret`. The instruction set is arithmetic, moves, shifts, `lea`, and memory operands with a base, a scaled index, or a 32-bit absolute address. On Windows, 64-bit hot blocks compile to native code. Calls and most SSE stay in the interpreter.
 
 `runtime/index.html` and `runtime/js/` are an earlier browser page with its own x86 emulator and an OpenGL-to-WebGL path (`samples/glclear64`). New work goes through `runtime/nx`.
 

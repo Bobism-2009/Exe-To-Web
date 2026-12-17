@@ -644,13 +644,16 @@ fn api_wait_expired(timeout_ms: unsigned long): bool {
     return now_ms() >= THREADS[CUR_THREAD].wait_deadline;
 }
 
+// Set from the page with ?nojit=1 so a run can be timed against the interpreter.
+let JIT_OFF: bool = false;
+
 // Execute up to `budget` instructions on the current thread.
 fn run_slice(budget: long) {
     let end = STEPS + budget;
     // Windows compiles 64-bit blocks to native code. The browser also compiles
     // 32-bit hot loops to WebAssembly.
 #if defined(__wasm__)
-    let jit = true;
+    let jit = !JIT_OFF;
 #else
     let jit = X64;
 #endif

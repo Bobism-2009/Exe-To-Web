@@ -299,9 +299,13 @@ static int w_uses(const Ins& ins, int r) {
 // 1 while compiling a 64-bit guest. 32-bit guests wrap every address to 32 bits.
 static int W64 = 1;
 
+// 1: a loop whose last branch returns to the entry.
+// 2: a straight-line block, run once, that stops before a call or another instruction the decoder does not take.
 static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
-    if (ins.empty() || (ins.back().kind != K_JCC && ins.back().kind != K_JMP) || ins.back().target != entry) return 0;
+    if (ins.empty()) return 0;
     for (size_t i = 0; i + 1 < ins.size(); i++) if (ins[i].kind == K_JCC || ins[i].kind == K_JMP) return 0;
+    int loop = (ins.back().kind == K_JCC || ins.back().kind == K_JMP) && ins.back().target == entry;
+    if (!loop && (int)ins.size() < 4) return 0;
     for (auto& it : ins) {
         if (w_uses(it, 10) || w_uses(it, 11)) return 0;
         if (it.kind == K_PUSH || it.kind == K_POP) return 0;
@@ -316,7 +320,7 @@ static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
             if (it.ea.index >= 0 && vreg(it.ea.index) < 0) return 0;
         }
     }
-    return 1;
+    return loop ? 1 : 2;
 }
 
 static void w_fault_if(W& w, uint64_t ip) {
@@ -687,7 +691,8 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
         ip = one.next;
         if (one.kind == K_JMP || one.kind == K_JCC) break;
     }
-    if (!w_fast_ok(ins, entry)) return -1;
+    int kind = w_fast_ok(ins, entry);
+    if (!kind) return -1;
     W w;
     w.u8(0x02); w.u8(0x40);
     auto pair = [&](int lo, int hi, int dst) {
@@ -704,21 +709,49 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
         w.get(P_R); w.i32c(guests[i] * 8); w.u8(0x6a); w.memop(0x29); w.set(locs[i]);
     }
     w.u8(0x03); w.u8(0x40);
-    for (size_t i = 0; i + 1 < ins.size(); i++) if (!w_ins(w, ins[i])) return -1;
-    int nins = (int)ins.size();
-    w.get(V_STEPS); w.i64c(nins); w.u8(0x7c); w.set(V_STEPS);
-    int cc = ins.back().kind == K_JMP ? -1 : ins.back().cc;
-    if (cc >= 0) {
-        w_cc(w, cc); w.u8(0x45);
+    if (kind == 1) {
+        for (size_t i = 0; i + 1 < ins.size(); i++) if (!w_ins(w, ins[i])) return -1;
+        int nins = (int)ins.size();
+        w.get(V_STEPS); w.i64c(nins); w.u8(0x7c); w.set(V_STEPS);
+        int cc = ins.back().kind == K_JMP ? -1 : ins.back().cc;
+        if (cc >= 0) {
+            w_cc(w, cc); w.u8(0x45);
+            w.u8(0x04); w.u8(0x40);
+            w_exit(w, ins.back().next);
+            w.u8(0x0b);
+        }
+        w.get(V_STEPS); w.get(V_LIMIT); w.u8(0x5a);
         w.u8(0x04); w.u8(0x40);
-        w_exit(w, ins.back().next);
+        w_exit(w, entry);
         w.u8(0x0b);
+        w.u8(0x0c); w.leb(0);
+    } else {
+        int branched = ins.back().kind == K_JMP || ins.back().kind == K_JCC;
+        size_t body = branched ? ins.size() - 1 : ins.size();
+        for (size_t i = 0; i < body; i++) if (!w_ins(w, ins[i])) return -1;
+        w.get(V_STEPS); w.i64c((int64_t)ins.size()); w.u8(0x7c); w.set(V_STEPS);
+        // w_exit branches out of the block that wraps the loop. A branch issued
+        // directly in the loop is one level short and would leave the function,
+        // which does not validate. The extra if puts the branch at the same depth
+        // the loop compiler already uses.
+        auto leave = [&](uint64_t rip) {
+            w.i32c(1);
+            w.u8(0x04); w.u8(0x40);
+            w_exit(w, rip);
+            w.u8(0x0b);
+        };
+        if (ins.back().kind == K_JMP) {
+            leave(ins.back().target);
+        } else if (ins.back().kind == K_JCC) {
+            w_cc(w, ins.back().cc); w.u8(0x45);
+            w.u8(0x04); w.u8(0x40);
+            w_exit(w, ins.back().next);
+            w.u8(0x0b);
+            leave(ins.back().target);
+        } else {
+            leave(ins.back().next);
+        }
     }
-    w.get(V_STEPS); w.get(V_LIMIT); w.u8(0x5a);
-    w.u8(0x04); w.u8(0x40);
-    w_exit(w, entry);
-    w.u8(0x0b);
-    w.u8(0x0c); w.leb(0);
     w.u8(0x0b);
     w.u8(0x0b);
     auto store_reg = [&](int guest, int loc) {
@@ -1235,6 +1268,7 @@ fn ui_main(): int {
         if (ok && len(data) > 0) ui_load_file(len(name) > 0 ? name : "program.nxw", data);
         else ui_console_append("Could not load the program\n");
     }
+    if (nx_query("nojit") == "1") JIT_OFF = true;
     let q_args: string = nx_query("args");
     if (len(q_args) > 0) UI_ARGS = q_args;
     let pkg: string = nx_query("pkg");
