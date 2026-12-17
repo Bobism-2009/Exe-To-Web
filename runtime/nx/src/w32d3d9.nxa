@@ -692,7 +692,14 @@ extern "C" void d9k_stretch_nn(uint32_t* dst, int dw, int dh,
         uint32_t* drow = dst + (size_t)ty * (size_t)dw + (size_t)dx0;
         long long vx = u0;
         if (safe) {
-            for (int x = x_lo; x < x_hi; x++) {
+            int x = x_lo;
+            for (; x + 1 < x_hi; x += 2) {
+                drow[x] = srow[(int)(vx >> 16)] | orr;
+                vx += stepx;
+                drow[x + 1] = srow[(int)(vx >> 16)] | orr;
+                vx += stepx;
+            }
+            for (; x < x_hi; x++) {
                 drow[x] = srow[(int)(vx >> 16)] | orr;
                 vx += stepx;
             }
@@ -3735,6 +3742,7 @@ fn d9_dev_res(dev: unsigned long, idx: int): unsigned long {
         case 34:
             return d9_stretch_rect(dev);
         case 35:
+            if (D9_SKIP) return 0;
             let img = d9_surf_img(arg(1));
             if (!d9_img_ok(img)) return D3DERR_INVALIDCALL;
             let x0 = 0;
@@ -3742,7 +3750,6 @@ fn d9_dev_res(dev: unsigned long, idx: int): unsigned long {
             let x1 = 0;
             let y1 = 0;
             d9_rect_arg(arg(2), D9I[img].w, D9I[img].h, &x0, &y0, &x1, &y1);
-            if (D9_SKIP) return 0;
             d9_fill(img, x0, y0, x1, y1, (unsigned int)arg32(3));
             return 0;
         case 36:

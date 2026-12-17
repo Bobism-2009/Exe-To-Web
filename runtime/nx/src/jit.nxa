@@ -53,7 +53,7 @@ struct Ins {
     uint64_t target;
 };
 
-enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX, K_MOV8, K_SETCC, K_LEAVE };
+enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX, K_MOV8, K_SETCC, K_LEAVE, K_CMOV };
 
 static bool read_ea(Dec& d, EA& ea, int& regf, int& rmreg, int& ismem) {
     uint8_t modrm = d.fetch();
@@ -147,10 +147,29 @@ static bool decode_one(Dec d0, Ins& ins) {
         ins.sz = d.is64 ? 8 : 4;
         return finish();
     }
+    if (!d.is64 && op == 0x98) { // cwde: sign-extend ax -> eax
+        ins.kind = K_MOVSX;
+        ins.sz = 2;
+        ins.rd = 0;
+        ins.rs = 0;
+        ins.val = 4;
+        return finish();
+    }
     if (op == 0x99) { // cdq / cqo
         ins.kind = K_ALU;
         ins.alu = 9; // special: sign-extend eax into edx
         ins.sz = (d.rex & 8) ? 8 : 4;
+        return finish();
+    }
+    // test al, imm8 / test eax, imm32
+    if (op == 0xa9) {
+        int32_t v;
+        if (!d.imm32(v)) return false;
+        ins.kind = K_TEST;
+        ins.imm = 1;
+        ins.rd = 0;
+        ins.val = (uint32_t)v;
+        ins.sz = 4;
         return finish();
     }
     if (op >= 0xb8 && op <= 0xbf) {
@@ -247,6 +266,18 @@ static bool decode_one(Dec d0, Ins& ins) {
             else ins.rs = rmreg;
             return finish();
         }
+        // CMOVcc r32, r/m32 — MSVC /O2; undecoded CMOV kills the whole block.
+        if (!d.is64 && s >= 0x40 && s <= 0x4f) {
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            ins.kind = K_CMOV;
+            ins.cc = s & 0xf;
+            ins.sz = 4;
+            ins.rd = regf;
+            if (ismem) { ins.memsrc = 1; ins.ea = ea; }
+            else ins.rs = rmreg;
+            return finish();
+        }
         // SETCC r/m8 — low regs only (AL..BL); high-byte needs more care.
         if (!d.is64 && s >= 0x90 && s <= 0x9f) {
             EA ea; int regf = 0, rmreg = 0, ismem = 0;
@@ -333,18 +364,43 @@ static bool decode_one(Dec d0, Ins& ins) {
         }
         return finish();
     }
-    // test r/m32, imm32
+    // test r/m32, imm32 (/0); NOT (/2); NEG (/3)
     if (op == 0xf7) {
         EA ea; int regf = 0, rmreg = 0, ismem = 0;
         if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        if (regf == 0) {
+            int32_t imm;
+            if (!d.imm32(imm)) return false;
+            ins.kind = K_TEST;
+            ins.imm = 1;
+            ins.val = (uint64_t)(int64_t)imm;
+            ins.ea = ea;
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            return finish();
+        }
+        if (regf == 2 || regf == 3) {
+            ins.kind = K_ALU;
+            ins.alu = regf == 2 ? 10 : 11; // NOT / NEG
+            ins.ea = ea;
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            return finish();
+        }
+        return false;
+    }
+    // mov r/m8, imm8 — AL..BL / mem only (/0)
+    if (!d.is64 && op == 0xc6) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
         if (regf != 0) return false;
-        int32_t imm;
-        if (!d.imm32(imm)) return false;
-        ins.kind = K_TEST;
+        if (!ismem && rmreg >= 4) return false;
+        uint8_t b = d.fetch();
+        if (!d.ok) return false;
+        ins.kind = K_MOV8;
         ins.imm = 1;
-        ins.val = (uint64_t)(int64_t)imm;
-        ins.ea = ea;
-        if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+        ins.val = b;
+        ins.sz = 1;
+        if (ismem) { ins.memdst = 1; ins.ea = ea; }
+        else ins.rd = rmreg;
         return finish();
     }
     if (op == 0x81 || op == 0x83 || op == 0xc7) {

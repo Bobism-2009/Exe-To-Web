@@ -615,6 +615,12 @@ static bool w_ins(W& w, const Ins& ins) {
         if (ins.imm) {
             w.i64c((int64_t)(ins.val & 0xff));
             w.set(V_RES);
+            if (ins.memdst) {
+                if (!w_addr(w, ins.ea, 1, ins.ip)) return false;
+                w.get(V_ACC); w.get(V_RES); w.u8(0xa7);
+                w.memop(0x3a);
+                return true;
+            }
             return w_set8(w, ins.rd);
         }
         if (ins.memdst) {
@@ -796,6 +802,45 @@ static bool w_ins(W& w, const Ins& ins) {
             w.i64c(63); w.u8(0x87); // shr_s 63
         }
         w.set(vd);
+        return true;
+    }
+    // NOT (alu 10) / NEG (alu 11)
+    if (ins.kind == K_ALU && (ins.alu == 10 || ins.alu == 11)) {
+        if (!w_read(w, V_TMP, ins.rd, ins.memdst, ins.ea, sz, ins.ip, true)) return false;
+        if (ins.alu == 10) {
+            w.get(V_TMP);
+            w.i64c(-1);
+            w.u8(0x85); // i64.xor
+            w.set(V_RES);
+            if (ins.memdst) w_store_addr(w, sz);
+            else w_write_reg(w, ins.rd, sz);
+            return true;
+        }
+        w.get(V_TMP); w.set(V_TMP2); // src
+        w.i64c(0); w.set(V_TMP);     // 0 - src
+        w_compute(w, 5, sz);
+        if (ins.memdst) w_store_addr(w, sz);
+        else w_write_reg(w, ins.rd, sz);
+        w_arith_flags(w, sz, 1, 0);
+        return true;
+    }
+    if (ins.kind == K_CMOV) {
+        int vd = vreg(ins.rd);
+        if (vd < 0) return false;
+        // w_cc leaves i32 1 when the condition holds (unlike JCC, which eqz's it).
+        w_cc(w, ins.cc);
+        w.u8(0x04); w.u8(0x40);
+        if (ins.memsrc) {
+            if (!w_read(w, V_RES, 0, 1, ins.ea, sz, ins.ip, false)) return false;
+        } else {
+            int vs = vreg(ins.rs);
+            if (vs < 0) return false;
+            w.get(vs);
+            if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
+            w.set(V_RES);
+        }
+        w.get(V_RES); w.set(vd);
+        w.u8(0x0b);
         return true;
     }
     if (ins.kind == K_TEST || ins.kind == K_ALU) {
