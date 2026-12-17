@@ -2,10 +2,6 @@ node_modules/
 .nxwpack-tmp/
 Logs/
 
-# Exceeds GitHub's 100MB file limit — host separately for Terrarium content pack
-games/terrarium/terraria-wasm.tar.gz
-games/terrarium/terraria-wasm.tar
-
 # Local/dev clutter
 _probe_*.mjs
 tmp-*.mjs
