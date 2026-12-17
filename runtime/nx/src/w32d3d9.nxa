@@ -33,7 +33,19 @@ extern "C" void nx_vfree_u8(std::vector<unsigned char>* v) { std::vector<unsigne
 extern "C" int emscripten_num_logical_cores(void);
 extern "C" int nx_cpu_count() { int n = emscripten_num_logical_cores(); return n < 1 ? 1 : (n > 5 ? 5 : n); }
 #else
+# if defined(_WIN32)
+#  ifndef NOMINMAX
+#   define NOMINMAX
+#  endif
+#  include <windows.h>
 extern "C" int nx_cpu_count() { SYSTEM_INFO si; GetSystemInfo(&si); return (int)si.dwNumberOfProcessors; }
+# else
+#include <thread>
+extern "C" int nx_cpu_count() {
+    unsigned n = std::thread::hardware_concurrency();
+    return n < 1 ? 1 : (int)n;
+}
+# endif
 #endif
 }
 extern fn nx_cpu_count(): int;

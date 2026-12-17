@@ -283,7 +283,7 @@ static bool decode_one(Dec d0, Ins& ins) {
     return false;
 }
 
-extern "C" int nx_jit_exec(uint64_t* R, uint64_t* io, uint8_t* mem, uint64_t mem_base, uint64_t mem_size, int is64);
+extern "C" int nx_jit_exec(unsigned long long* R, unsigned long long* io, uint8_t* mem, unsigned long long mem_base, unsigned long long mem_size, int is64);
 extern "C" void nx_jit_reset();
 }
 

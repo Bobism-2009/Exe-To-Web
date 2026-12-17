@@ -14,22 +14,24 @@ static unsigned char* nx_realloc(unsigned char* p, size_t n) { return (unsigned 
 static void nx_free(unsigned char* p) { free(p); }
 static inline uint64_t nx_mulhu(uint64_t a, uint64_t b) { return (uint64_t)(((unsigned __int128)a * b) >> 64); }
 static inline int64_t nx_mulhs(int64_t a, int64_t b) { return (int64_t)(((__int128)a * b) >> 64); }
-static inline int nx_divu128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t* q, uint64_t* r) {
+// Out pointers are unsigned long long so they match Nexa on both LLP64 and
+// LP64 (where uint64_t is often unsigned long and would not bind).
+static inline int nx_divu128(uint64_t hi, uint64_t lo, uint64_t d, unsigned long long* q, unsigned long long* r) {
     if (d == 0 || hi >= d) return 0;
     unsigned __int128 n = ((unsigned __int128)hi << 64) | lo;
-    *q = (uint64_t)(n / d);
-    *r = (uint64_t)(n % d);
+    *q = (unsigned long long)(n / d);
+    *r = (unsigned long long)(n % d);
     return 1;
 }
-static inline int nx_divs128(uint64_t hi, uint64_t lo, uint64_t d, uint64_t* q, uint64_t* r) {
+static inline int nx_divs128(uint64_t hi, uint64_t lo, uint64_t d, unsigned long long* q, unsigned long long* r) {
     if (d == 0) return 0;
     __int128 n = (__int128)(((unsigned __int128)hi << 64) | lo);
     int64_t sd = (int64_t)d;
     if (sd == -1 && n == (__int128)(((unsigned __int128)1) << 127)) return 0;
     __int128 qq = n / sd;
     if (qq > (__int128)INT64_MAX || qq < (__int128)INT64_MIN) return 0;
-    *q = (uint64_t)(int64_t)qq;
-    *r = (uint64_t)(int64_t)(n % sd);
+    *q = (unsigned long long)(int64_t)qq;
+    *r = (unsigned long long)(int64_t)(n % sd);
     return 1;
 }
 }

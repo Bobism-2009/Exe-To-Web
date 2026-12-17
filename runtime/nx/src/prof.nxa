@@ -1,29 +1,31 @@
-// Native sampling profiler for the CLI (--prof out.txt). A host thread stops
-// the runner every millisecond and records the host pc and the guest RIP.
+// Native sampling profiler for the CLI (--prof out.txt). On Windows a host
+// thread stops the runner every millisecond and records the host pc and the
+// guest RIP. On Linux the hooks are present but empty for now.
 #include <std/inline>
 
 inline_cpp! {
 #if !defined(__wasm__)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-# include <windows.h>  // spaced so Nexa keeps it inside the guard
-#include <map>
 #include <string>
+# if defined(_WIN32)
+#  ifndef NOMINMAX
+#   define NOMINMAX
+#  endif
+#  include <windows.h>
+#include <map>
 #include <thread>
 #include <atomic>
-# pragma comment(lib, "winmm.lib")
+#  pragma comment(lib, "winmm.lib")
 #include <cstdio>
 
 static HANDLE prof_main = nullptr;
 static std::atomic<int> prof_on{0};
-static uint64_t* prof_rip = nullptr;
+static unsigned long long* prof_rip = nullptr;
 static const int PROF_MAX = 1 << 21;
 static uint64_t* prof_h = nullptr;
 static uint64_t* prof_g = nullptr;
 static std::atomic<int> prof_n{0};
 
-static void nx_prof_start(uint64_t* rip) {
+static void nx_prof_start(unsigned long long* rip) {
     prof_rip = rip;
     prof_h = new uint64_t[PROF_MAX];
     prof_g = new uint64_t[PROF_MAX];
@@ -77,6 +79,10 @@ static void nx_prof_dump(const std::string& path) {
     }
     fclose(g);
 }
+# else
+static void nx_prof_start(unsigned long long* rip) { (void)rip; }
+static void nx_prof_dump(const std::string& path) { (void)path; }
+# endif
 #endif
 }
 

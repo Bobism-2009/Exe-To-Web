@@ -1,11 +1,12 @@
 // Build the Exe-To-Web tools into bin/.
 //
 //   NexaC install.nxa -o install
-//   .\install.exe
+//   .\install.exe          (Windows)
+//   ./install              (Linux)
 //
 // Flags:
 //   --web    also build the browser runtime (needs the Emscripten SDK)
-//   --path   add bin/ to the user PATH on Windows
+//   --path   add bin/ to the user PATH (Windows) or print export PATH=... (Linux)
 //   --yes    skip the menu and do the default install
 #include <std/io>
 #include <std/os>

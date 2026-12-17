@@ -854,9 +854,9 @@ static WEnt* wslot(uint64_t rip) {
     return nullptr;
 }
 
-extern "C" int nx_jit_exec(uint64_t* R, uint64_t* io, uint8_t* mem, uint64_t mem_base, uint64_t mem_size, int is64) {
+extern "C" int nx_jit_exec(unsigned long long* R, unsigned long long* io, uint8_t* mem, unsigned long long mem_base, unsigned long long mem_size, int is64) {
     if (!R || !io || !mem || mem_size < 16) return 0;
-    uint64_t rip = io[0];
+    unsigned long long rip = io[0];
     if (rip < mem_base || rip - mem_base >= mem_size) return 0;
     if (io[2] >= io[3]) return 0;
     WEnt* e = wslot(rip);
@@ -869,7 +869,7 @@ extern "C" int nx_jit_exec(uint64_t* R, uint64_t* io, uint8_t* mem, uint64_t mem
         if (id < 0) { e->never = 1; return 0; }
         e->fn = id;
     }
-    uint64_t before = io[2];
+    unsigned long long before = io[2];
     nx_wasm_run(e->fn, (int)(uintptr_t)R, (int)(uintptr_t)io, (int)(uintptr_t)mem,
         (int)(uint32_t)mem_base, (int)(uint32_t)(mem_base >> 32),
         (int)(uint32_t)mem_size, (int)(uint32_t)(mem_size >> 32));

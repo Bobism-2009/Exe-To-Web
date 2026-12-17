@@ -6,7 +6,7 @@ The runtime is written in [Nexa](https://github.com/Bobism-2009/Nexa-Lang). It i
 
 ## Install
 
-You need [NexaC](https://github.com/Bobism-2009/Nexa-Lang) on your `PATH`. Node.js is used for packing and for the local web server.
+You need [NexaC](https://github.com/Bobism-2009/Nexa-Lang) on your `PATH`. Node.js is used for packing and for the local web server. The host can be Windows or Linux; the guest program is still a Windows PE that the runtime emulates.
 
 From the repository root:
 
@@ -15,12 +15,17 @@ NexaC install.nxa -o install
 .\install.exe
 ```
 
+```bash
+NexaC install.nxa -o install
+./install
+```
+
 That builds the converter and the desktop runtime into `bin/`. Options:
 
 | Flag | Effect |
 |------|--------|
 | `--web` | Also build the browser page (needs the Emscripten SDK on `PATH`) |
-| `--path` | Add `bin/` to your user `PATH` on Windows |
+| `--path` | Add `bin/` to your user `PATH` (Windows) or print an `export PATH=...` line (Linux) |
 | `--yes` | Skip the menu and do the default install |
 
 Without flags, the installer asks which of those to do.
@@ -30,6 +35,11 @@ After a successful install:
 ```powershell
 .\bin\exe2nxw.exe path\to\app.exe
 .\bin\nxrun.exe path\to\app.nxw
+```
+
+```bash
+./bin/exe2nxw path/to/app.exe
+./bin/nxrun path/to/app.nxw
 ```
 
 ## What is in the repository
@@ -70,6 +80,10 @@ node tools\nxwpack.mjs -o app.nxp --dir path\to\folder
 .\bin\nxrun.exe path\to\app.nxp
 ```
 
+```bash
+./bin/nxrun path/to/app.nxp
+```
+
 Arguments after the package are passed to the guest program. Runtime flags:
 
 | Flag | Effect |
@@ -92,6 +106,12 @@ Build the page with the installer (`--web`) or by hand:
 cd runtime\nx
 $env:NEXA_CXXFLAGS = "-msimd128"
 NexaC web.nxa --wasm -o ..\..\bin\web\nxrun
+```
+
+```bash
+cd runtime/nx
+NEXA_CXXFLAGS=-msimd128 NEXA_LDFLAGS='-sASYNCIFY_STACK_SIZE=1048576 -sMAXIMUM_MEMORY=4294901760' \
+  NexaC web.nxa --wasm -o ../../bin/web/nxrun
 ```
 
 `-msimd128` lets the Direct3D pixel shader use WebAssembly SIMD. From the repository root:
