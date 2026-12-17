@@ -631,29 +631,63 @@ extern "C" void d9k_stretch_nn(uint32_t* dst, int dw, int dh,
     int x_hi = (dx0 + ow > dw) ? (dw - dx0) : ow;
     int y_hi = (dy0 + oh > dh) ? (dh - dy0) : oh;
     if (x_lo >= x_hi || y_lo >= y_hi) return;
+    // Exact 2× upscale (common atlas / UI path): no fixed-point.
+    if (ow == rw * 2 && oh == rh * 2 && x_lo == 0 && y_lo == 0 && x_hi == ow && y_hi == oh
+            && sx0 >= 0 && sy0 >= 0 && sx1 <= sw && sy1 <= sh) {
+        for (int y = 0; y < rh; y++) {
+            uint32_t* srow = src + (size_t)(sy0 + y) * (size_t)sw + (size_t)sx0;
+            uint32_t* d0 = dst + (size_t)(dy0 + y * 2) * (size_t)dw + (size_t)dx0;
+            uint32_t* d1 = dst + (size_t)(dy0 + y * 2 + 1) * (size_t)dw + (size_t)dx0;
+            for (int x = 0; x < rw; x++) {
+                uint32_t c = srow[x] | orr;
+                d0[x * 2] = c;
+                d0[x * 2 + 1] = c;
+                d1[x * 2] = c;
+                d1[x * 2 + 1] = c;
+            }
+        }
+        return;
+    }
+    // Exact ½ downscale.
+    if (rw == ow * 2 && rh == oh * 2 && x_lo == 0 && y_lo == 0 && x_hi == ow && y_hi == oh
+            && sx0 >= 0 && sy0 >= 0 && sx1 <= sw && sy1 <= sh) {
+        for (int y = 0; y < oh; y++) {
+            uint32_t* srow = src + (size_t)(sy0 + y * 2) * (size_t)sw + (size_t)sx0;
+            uint32_t* drow = dst + (size_t)(dy0 + y) * (size_t)dw + (size_t)dx0;
+            for (int x = 0; x < ow; x++) drow[x] = srow[x * 2] | orr;
+        }
+        return;
+    }
     long long stepx = ((long long)rw << 16) / ow;
     long long stepy = ((long long)rh << 16) / oh;
     long long v0 = ((long long)sy0 << 16) + (stepy >> 1) + (long long)y_lo * stepy;
     long long u0 = ((long long)sx0 << 16) + (stepx >> 1) + (long long)x_lo * stepx;
+    // Skip per-pixel clamps only when the source rect is fully in-bounds.
+    int safe = (sx0 >= 0 && sy0 >= 0 && sx1 <= sw && sy1 <= sh);
     for (int y = y_lo; y < y_hi; y++) {
         int ty = dy0 + y;
         long long vy = v0 + (long long)(y - y_lo) * stepy;
         int iy = (int)(vy >> 16);
-        if (iy < sy0) iy = sy0;
-        if (iy >= sy1) iy = sy1 - 1;
-        if (iy < 0) iy = 0;
-        if (iy >= sh) iy = sh - 1;
+        if (!safe) {
+            if (iy < 0) iy = 0;
+            else if (iy >= sh) iy = sh - 1;
+        }
         uint32_t* srow = src + (size_t)iy * (size_t)sw;
         uint32_t* drow = dst + (size_t)ty * (size_t)dw + (size_t)dx0;
         long long vx = u0;
-        for (int x = x_lo; x < x_hi; x++) {
-            int ix = (int)(vx >> 16);
-            if (ix < sx0) ix = sx0;
-            if (ix >= sx1) ix = sx1 - 1;
-            if (ix < 0) ix = 0;
-            if (ix >= sw) ix = sw - 1;
-            drow[x] = srow[ix] | orr;
-            vx += stepx;
+        if (safe) {
+            for (int x = x_lo; x < x_hi; x++) {
+                drow[x] = srow[(int)(vx >> 16)] | orr;
+                vx += stepx;
+            }
+        } else {
+            for (int x = x_lo; x < x_hi; x++) {
+                int ix = (int)(vx >> 16);
+                if (ix < 0) ix = 0;
+                else if (ix >= sw) ix = sw - 1;
+                drow[x] = srow[ix] | orr;
+                vx += stepx;
+            }
         }
     }
 }
@@ -3126,6 +3160,25 @@ fn d9_put_obj(outp: unsigned long, o: unsigned long, notfound: bool): unsigned l
     return 0;
 }
 
+// Thin StretchRect HLE — no nested timers; caller handles skip/stats.
+fn d9_stretch_rect(dev: unsigned long): unsigned long {
+    let si = d9_surf_img(arg(1));
+    let di = d9_surf_img(arg(3));
+    if (!d9_img_ok(si) || !d9_img_ok(di)) return D3DERR_INVALIDCALL;
+    let sx0 = 0;
+    let sy0 = 0;
+    let sx1 = 0;
+    let sy1 = 0;
+    let dx0 = 0;
+    let dy0 = 0;
+    let dx1 = 0;
+    let dy1 = 0;
+    d9_rect_arg(arg(2), D9I[si].w, D9I[si].h, &sx0, &sy0, &sx1, &sy1);
+    d9_rect_arg(arg(4), D9I[di].w, D9I[di].h, &dx0, &dy0, &dx1, &dy1);
+    d9_stretch(si, sx0, sy0, sx1, sy1, di, dx0, dy0, dx1, dy1, (int)arg32(5));
+    return 0;
+}
+
 fn d9_dev_call(): unsigned long {
     let idx = API_P;
     let r: unsigned long = 0;
@@ -3139,9 +3192,13 @@ fn d9_dev_call(): unsigned long {
         return r2;
     }
     if (idx == 34) {
+        // StretchRect: early-out before rect parse; one timer for stats + frameskip.
+        if (D9_SKIP) return 0;
         let t0 = now_ms();
-        let r2 = d9_dev_res(dev, idx);
-        D9_T_STRETCH += now_ms() - t0;
+        let r2 = d9_stretch_rect(dev);
+        let dt = now_ms() - t0;
+        D9_T_STRETCH += dt;
+        D9_FR_COST += dt;
         return r2;
     }
     if (idx >= 23 && idx <= 43) return d9_dev_res(dev, idx);
@@ -3654,25 +3711,7 @@ fn d9_dev_res(dev: unsigned long, idx: int): unsigned long {
             d9_stretch(a, 0, 0, D9I[a].w, D9I[a].h, b, 0, 0, D9I[a].w, D9I[a].h, 0);
             return 0;
         case 34:
-            // StretchRect(src, srcRect, dst, dstRect, filter)
-            let si = d9_surf_img(arg(1));
-            let di = d9_surf_img(arg(3));
-            if (!d9_img_ok(si) || !d9_img_ok(di)) return D3DERR_INVALIDCALL;
-            let sx0 = 0;
-            let sy0 = 0;
-            let sx1 = 0;
-            let sy1 = 0;
-            let dx0 = 0;
-            let dy0 = 0;
-            let dx1 = 0;
-            let dy1 = 0;
-            d9_rect_arg(arg(2), D9I[si].w, D9I[si].h, &sx0, &sy0, &sx1, &sy1);
-            d9_rect_arg(arg(4), D9I[di].w, D9I[di].h, &dx0, &dy0, &dx1, &dy1);
-            if (D9_SKIP) return 0;
-            let t0 = now_ms();
-            d9_stretch(si, sx0, sy0, sx1, sy1, di, dx0, dy0, dx1, dy1, (int)arg32(5));
-            D9_FR_COST += now_ms() - t0;
-            return 0;
+            return d9_stretch_rect(dev);
         case 35:
             let img = d9_surf_img(arg(1));
             if (!d9_img_ok(img)) return D3DERR_INVALIDCALL;
