@@ -147,7 +147,7 @@ node tools\nxwpack.mjs -o samples\game\game.nxp samples\game\game.exe samples\ga
 
 A console program that calls common kernel32 and C runtime functions can run as a 32-bit or 64-bit module. A packed DLL is mapped into the same address space, relocated, and started with `DllMain` before the EXE. `LoadLibrary` and `GetProcAddress` resolve modules that were packed.
 
-A window created with user32 and drawn with GDI is presented on the runtime's screen. Direct3D 9 is drawn in software: clears, render targets, textured triangles, and the fixed-function stages used by the samples. Direct3D 11 and Vulkan are not implemented. A program that requires them does not get a device.
+A window created with user32 and drawn with GDI is presented on the runtime's screen. Direct3D 9 is drawn in software: clears, render targets, textured triangles, and the fixed-function stages used by the samples. When texture-stage state matches a common blend (for example tex×diffuse with SRCALPHA), draws use an integer fast path even if a default pixel shader is bound. Direct3D 11 and Vulkan are not implemented. A program that requires them does not get a device.
 
 Hot code compiles to WebAssembly in the browser. A loop runs as one compiled block while its branch returns to the start. Straight-line stretches of at least four instructions compile too, including `push`/`pop` and absolute `MOV`. Calls and returns stay in the interpreter. The rest of the set is arithmetic, moves, shifts, `lea`, and memory operands with a base, a scaled index, or a 32-bit absolute address. On Windows, 64-bit hot blocks compile to native code. Most SSE stays in the interpreter.
 

@@ -1326,6 +1326,7 @@ fn ui_main(): int {
         else ui_console_append("Could not load the program\n");
     }
     if (nx_query("nojit") == "1") JIT_OFF = true;
+    if (nx_query("stats") == "1") GUI_STATS = true;
     let q_args: string = nx_query("args");
     if (len(q_args) > 0) UI_ARGS = q_args;
     let pkg: string = nx_query("pkg");

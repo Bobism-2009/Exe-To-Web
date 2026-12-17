@@ -2646,22 +2646,34 @@ fn d9_stretch(si: int, sx0: int, sy0: int, sx1: int, sy1: int, di: int, dx0: int
     let lin = filter == 2 && !same;
     let src = &D9I[si].px;
     let dst = &D9I[di].px;
+    // 1:1 copy: clip the span once per row (StretchRect is hot during FNAF load).
+    if (same) {
+        for (y, oh) {
+            let ty = dy0 + y;
+            let syy = sy0 + y;
+            if (ty < 0 || ty >= dh || syy < 0 || syy >= sh) continue;
+            let xa = 0;
+            let xb = ow;
+            if (dx0 + xa < 0) xa = -dx0;
+            if (sx0 + xa < 0) xa = -sx0;
+            if (dx0 + xb > dw) xb = dw - dx0;
+            if (sx0 + xb > sw) xb = sw - sx0;
+            if (xa >= xb) continue;
+            let di = ty * dw + dx0 + xa;
+            let si = syy * sw + sx0 + xa;
+            let n = xb - xa;
+            if (orr == 0) {
+                for (x, n) (*dst)[di + x] = (*src)[si + x];
+            } else {
+                for (x, n) (*dst)[di + x] = (*src)[si + x] | orr;
+            }
+        }
+        return;
+    }
     for (y, oh) {
         let ty = dy0 + y;
         if (ty < 0 || ty >= dh) continue;
         let drow = ty * dw;
-        if (same) {
-            let syy = sy0 + y;
-            if (syy < 0 || syy >= sh) continue;
-            let srow = syy * sw;
-            for (x, ow) {
-                let tx = dx0 + x;
-                let sxx = sx0 + x;
-                if (tx < 0 || tx >= dw || sxx < 0 || sxx >= sw) continue;
-                (*dst)[drow + tx] = (*src)[srow + sxx] | orr;
-            }
-            continue;
-        }
         let vy = (float)sy0 + ((float)y + 0.5) * fy;
         for (x, ow) {
             let tx = dx0 + x;
@@ -4164,50 +4176,13 @@ fn d9_raster_setup(d: *D9Dev): bool {
     }
     DR_ATTR.clear();
     DR_PSIN.clear();
-    DR_PS = d->ps != 0 && D9SH.has(d->ps) && D9SH[d->ps].ok && D9SH[d->ps].ps;
+    DR_PS = false;
     DR_PSOBJ = d->ps;
     DR_FAST = 0;
-    if (DR_PS) {
-        let sh = &D9SH[d->ps];
-        let major = (int)((sh->ver >> 8) & 255);
-        if (major >= 2) {
-            let n = len(sh->dcl) / 4;
-            for (i, n) {
-                let reg = sh->dcl[i * 4];
-                let t = sh->dcl[i * 4 + 3];
-                if (t == 3) {
-                    d9_add_attr(12 + reg * 4, 4);
-                    DR_PSIN.push(reg);
-                    DR_PSIN.push(12 + reg * 4);
-                } else if (t == 1) {
-                    d9_add_attr(4 + reg * 4, 4);
-                    DR_PSIN.push(-1 - reg);
-                    DR_PSIN.push(4 + reg * 4);
-                }
-            }
-        } else {
-            for (t, 4) {
-                d9_add_attr(12 + t * 4, 4);
-                DR_PSIN.push(t);
-                DR_PSIN.push(12 + t * 4);
-            }
-            for (v, 2) {
-                d9_add_attr(4 + v * 4, 4);
-                DR_PSIN.push(-1 - v);
-                DR_PSIN.push(4 + v * 4);
-            }
-        }
-        // constants: the device's, then the shader's own definitions
-        for (i, 224 * 4) D9R[D9R_CONST * 4 + i] = d->psc[i];
-        let nd = len(sh->defr);
-        for (i, nd) {
-            let b = sh->defr[i];
-            for (k, 4) D9R[b + k] = sh->defv[i * 4 + k];
-        }
-        d9_batch_consts(sh);
-        return true;
-    }
-    // fixed-function stages
+    let want_ps = d->ps != 0 && D9SH.has(d->ps) && D9SH[d->ps].ok && D9SH[d->ps].ps;
+    // Fixed-function stages first. Many 2D engines (Clickteam) leave a default
+    // ps_2_0 bound while TSS still describes tex*diffuse + alpha blend. Taking
+    // the PS interpreter there skips the integer fast span and tanks FPS.
     d9_argb_f(d->rs[60], &DF_TF, 0);
     DF_N = 0;
     d9_add_attr(4, 4);
@@ -4237,6 +4212,48 @@ fn d9_raster_setup(d: *D9Dev): bool {
         DF_N = st + 1;
     }
     d9_fast_setup();
+    if (DR_FAST != 0) return true;
+    if (!want_ps) return true;
+    // Real pixel work: rebuild attributes for the shader and run it.
+    DR_ATTR.clear();
+    DR_PSIN.clear();
+    DR_PS = true;
+    let sh = &D9SH[d->ps];
+    let major = (int)((sh->ver >> 8) & 255);
+    if (major >= 2) {
+        let n = len(sh->dcl) / 4;
+        for (i, n) {
+            let reg = sh->dcl[i * 4];
+            let t = sh->dcl[i * 4 + 3];
+            if (t == 3) {
+                d9_add_attr(12 + reg * 4, 4);
+                DR_PSIN.push(reg);
+                DR_PSIN.push(12 + reg * 4);
+            } else if (t == 1) {
+                d9_add_attr(4 + reg * 4, 4);
+                DR_PSIN.push(-1 - reg);
+                DR_PSIN.push(4 + reg * 4);
+            }
+        }
+    } else {
+        for (t, 4) {
+            d9_add_attr(12 + t * 4, 4);
+            DR_PSIN.push(t);
+            DR_PSIN.push(12 + t * 4);
+        }
+        for (v, 2) {
+            d9_add_attr(4 + v * 4, 4);
+            DR_PSIN.push(-1 - v);
+            DR_PSIN.push(4 + v * 4);
+        }
+    }
+    for (i, 224 * 4) D9R[D9R_CONST * 4 + i] = d->psc[i];
+    let nd = len(sh->defr);
+    for (i, nd) {
+        let b = sh->defr[i];
+        for (k, 4) D9R[b + k] = sh->defv[i * 4 + k];
+    }
+    d9_batch_consts(sh);
     return true;
 }
 
