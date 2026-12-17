@@ -59,6 +59,17 @@ EM_JS(void, nx_js_hb, (const char* s), {
     if (window.__nxhb.length > 250000) window.__nxhb = window.__nxhb.substring(window.__nxhb.length - 180000);
 });
 static void nx_hb(const std::string& s) { nx_js_hb(s.c_str()); }
+// Hand the thread to the page for one turn of its event loop. A sleep is a
+// setTimeout, which the browser holds back at least 4 ms once timeouts nest
+// (and every resume here runs inside the last one); a message posts at once
+// and starts the nesting count again for the setTimeout that follows.
+EM_ASYNC_JS(void, nx_js_yield, (), {
+    await new Promise(function (r) {
+        var c = Module.__nxyield || (Module.__nxyield = new MessageChannel());
+        c.port1.onmessage = function () { r(); };
+        c.port2.postMessage(0);
+    });
+});
 // Mouse buttons are polled once per frame, and a guest frame can take longer
 // than a quick click, so presses and releases are also queued as they happen
 // and replayed to the guest in order. Positions are framebuffer pixels.
@@ -239,8 +250,8 @@ EM_JS(void, nx_wasm_clear, (), {
 
 enum {
     P_R = 0, P_IO = 1, P_MEM = 2, P_BLO = 3, P_BHI = 4, P_SLO = 5, P_SHI = 6,
-    V_RAX = 7, V_RCX, V_RDX, V_RBP, V_RSI, V_RDI, V_R8, V_R9, V_R12, V_R13, V_R14, V_R15,
-    V_STEPS, V_LIMIT, V_TMP, V_TMP2, V_RES, V_BASE, V_SIZE, V_RIP,
+    V_RAX = 7, V_RCX, V_RDX, V_RBX, V_RSP, V_RBP, V_RSI, V_RDI, V_R8, V_R9, V_R12, V_R13, V_R14, V_R15,
+    V_STEPS, V_LIMIT, V_TMP, V_TMP2, V_RES, V_BASE, V_SIZE, V_RIP, V_ADDR, V_OFF,
     V_FLAGS, V_ACC
 };
 
@@ -271,7 +282,8 @@ struct W {
 
 static int vreg(int g) {
     switch (g) {
-        case 0: return V_RAX; case 1: return V_RCX; case 2: return V_RDX; case 5: return V_RBP;
+        case 0: return V_RAX; case 1: return V_RCX; case 2: return V_RDX; case 3: return V_RBX;
+        case 4: return V_RSP; case 5: return V_RBP;
         case 6: return V_RSI; case 7: return V_RDI; case 8: return V_R8; case 9: return V_R9;
         case 12: return V_R12; case 13: return V_R13; case 14: return V_R14; case 15: return V_R15;
         default: return -1;
@@ -284,14 +296,24 @@ static int w_uses(const Ins& ins, int r) {
     return 0;
 }
 
+// 1 while compiling a 64-bit guest. 32-bit guests wrap every address to 32 bits.
+static int W64 = 1;
+
 static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
     if (ins.empty() || (ins.back().kind != K_JCC && ins.back().kind != K_JMP) || ins.back().target != entry) return 0;
     for (size_t i = 0; i + 1 < ins.size(); i++) if (ins[i].kind == K_JCC || ins[i].kind == K_JMP) return 0;
     for (auto& it : ins) {
-        if (w_uses(it, 3) || w_uses(it, 4) || w_uses(it, 10) || w_uses(it, 11)) return 0;
+        if (w_uses(it, 10) || w_uses(it, 11)) return 0;
         if (it.kind == K_PUSH || it.kind == K_POP) return 0;
+        if (it.rd >= 0 && vreg(it.rd) < 0) return 0;
+        if (it.rs >= 0 && vreg(it.rs) < 0) return 0;
         if (it.memdst || it.memsrc || it.kind == K_LEA) {
-            if (it.ea.rip || it.ea.index >= 0 || it.ea.base < 0) return 0;
+            if (it.ea.rip == 1) return 0;
+            if (it.ea.rip == 2) {
+                if (W64) return 0;
+            } else if (it.ea.base < 0 && it.ea.index < 0) return 0;
+            if (it.ea.base >= 0 && vreg(it.ea.base) < 0) return 0;
+            if (it.ea.index >= 0 && vreg(it.ea.index) < 0) return 0;
         }
     }
     return 1;
@@ -304,14 +326,53 @@ static void w_fault_if(W& w, uint64_t ip) {
     w.u8(0x0b);
 }
 
-static bool w_addr(W& w, int base, int disp, int sz, uint64_t ip) {
-    int vb = vreg(base);
-    if (vb < 0) return false;
-    w.get(vb); w.i64c(disp); w.u8(0x7c); w.set(V_TMP);
-    w.get(V_TMP); w.get(V_BASE); w.u8(0x7d); w.set(V_TMP2);
-    w.get(V_TMP2); w.i64c(0); w.u8(0x53); w_fault_if(w, ip);
-    w.get(V_TMP2); w.i64c(sz); w.u8(0x7c); w.get(V_SIZE); w.u8(0x56); w_fault_if(w, ip);
-    w.get(P_MEM); w.get(V_TMP2); w.u8(0xa7); w.u8(0x6a); w.set(V_ACC);
+static void w_low32(W& w) { w.u8(0xa7); w.u8(0xad); }
+
+static void w_mask32(W& w) { w.i64c(0xffffffffLL); w.u8(0x83); }
+
+// Guest address left on the stack. 32-bit mode keeps the low 32 bits, including
+// a disp32 absolute (ea.rip == 2) and [base + index*scale + disp].
+static bool w_guest(W& w, const EA& ea) {
+    if (ea.rip == 1) return false;
+    if (ea.rip == 2) {
+        w.i64c((int64_t)ea.abs);
+        if (!W64) w_mask32(w);
+        return true;
+    }
+    if (ea.base < 0 && ea.index < 0) return false;
+    if (ea.index >= 0 && ea.scale != 1 && ea.scale != 2 && ea.scale != 4 && ea.scale != 8) return false;
+    bool stacked = false;
+    if (ea.base >= 0) {
+        int vb = vreg(ea.base);
+        if (vb < 0) return false;
+        w.get(vb);
+        if (!W64) w_low32(w);
+        stacked = true;
+    }
+    if (ea.index >= 0) {
+        int vi = vreg(ea.index);
+        if (vi < 0) return false;
+        w.get(vi);
+        if (!W64) w_low32(w);
+        if (ea.scale == 2) { w.i64c(1); w.u8(0x86); }
+        else if (ea.scale == 4) { w.i64c(2); w.u8(0x86); }
+        else if (ea.scale == 8) { w.i64c(3); w.u8(0x86); }
+        if (stacked) w.u8(0x7c);
+        stacked = true;
+    }
+    if (!stacked) return false;
+    if (ea.disp) { w.i64c((int64_t)ea.disp); w.u8(0x7c); }
+    if (!W64) w_mask32(w);
+    return true;
+}
+
+static bool w_addr(W& w, const EA& ea, int sz, uint64_t ip) {
+    if (!w_guest(w, ea)) return false;
+    w.set(V_ADDR);
+    w.get(V_ADDR); w.get(V_BASE); w.u8(0x7d); w.set(V_OFF);
+    w.get(V_OFF); w.i64c(0); w.u8(0x53); w_fault_if(w, ip);
+    w.get(V_OFF); w.i64c(sz); w.u8(0x7c); w.get(V_SIZE); w.u8(0x56); w_fault_if(w, ip);
+    w.get(P_MEM); w.get(V_OFF); w.u8(0xa7); w.u8(0x6a); w.set(V_ACC);
     return true;
 }
 
@@ -327,7 +388,7 @@ static void w_store_addr(W& w, int sz) {
 
 static bool w_read(W& w, int dst, int greg, int mem, const EA& ea, int sz, uint64_t ip, bool narrow) {
     if (mem) {
-        if (!w_addr(w, ea.base, ea.disp, sz, ip)) return false;
+        if (!w_addr(w, ea, sz, ip)) return false;
         w_load_addr(w, sz);
         w.set(dst);
         return true;
@@ -419,7 +480,7 @@ static bool w_ins(W& w, const Ins& ins) {
         return true;
     }
     if (ins.kind == K_MOVI && ins.memdst) {
-        if (!w_addr(w, ins.ea.base, ins.ea.disp, sz, ins.ip)) return false;
+        if (!w_addr(w, ins.ea, sz, ins.ip)) return false;
         w.i64c((int64_t)ins.val);
         if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
         w.set(V_RES);
@@ -427,9 +488,11 @@ static bool w_ins(W& w, const Ins& ins) {
         return true;
     }
     if (ins.kind == K_LEA) {
-        int vd = vreg(ins.rd), vb = vreg(ins.ea.base);
-        if (vd < 0 || vb < 0) return false;
-        w.get(vb); w.i64c(ins.ea.disp); w.u8(0x7c); w.set(vd);
+        int vd = vreg(ins.rd);
+        if (vd < 0) return false;
+        if (!w_guest(w, ins.ea)) return false;
+        if (sz == 4) w_mask32(w);
+        w.set(vd);
         return true;
     }
     if (ins.kind == K_INC || ins.kind == K_DEC) {
@@ -519,7 +582,7 @@ static bool w_ins(W& w, const Ins& ins) {
         if (is_mov) {
             if (ins.memdst) {
                 if (!w_read(w, V_RES, ins.rs, 0, ins.ea, sz, ins.ip, true)) return false;
-                if (!w_addr(w, ins.ea.base, ins.ea.disp, sz, ins.ip)) return false;
+                if (!w_addr(w, ins.ea, sz, ins.ip)) return false;
                 w_store_addr(w, sz);
             } else if (ins.memsrc) {
                 if (!w_read(w, V_RES, 0, 1, ins.ea, sz, ins.ip, false)) return false;
@@ -612,7 +675,7 @@ static void w_section(std::vector<uint8_t>& m, uint8_t id, const std::vector<uin
 }
 
 static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64_t entry, int is64) {
-    if (!is64) return -1;
+    W64 = is64 ? 1 : 0;
     Dec d{ mem, base, size, entry, is64, 0, true };
     std::vector<Ins> ins;
     uint64_t ip = entry;
@@ -635,9 +698,9 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
     w.get(P_IO); w.u8(0x28); w.leb(0); w.leb(8); w.set(V_FLAGS);
     w.get(P_IO); w.u8(0x29); w.leb(0); w.leb(16); w.set(V_STEPS);
     w.get(P_IO); w.u8(0x29); w.leb(0); w.leb(24); w.set(V_LIMIT);
-    int guests[] = { 0, 1, 2, 5, 6, 7, 8, 9, 12, 13, 14, 15 };
-    int locs[] = { V_RAX, V_RCX, V_RDX, V_RBP, V_RSI, V_RDI, V_R8, V_R9, V_R12, V_R13, V_R14, V_R15 };
-    for (int i = 0; i < 12; i++) {
+    int guests[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 13, 14, 15 };
+    int locs[] = { V_RAX, V_RCX, V_RDX, V_RBX, V_RSP, V_RBP, V_RSI, V_RDI, V_R8, V_R9, V_R12, V_R13, V_R14, V_R15 };
+    for (int i = 0; i < 14; i++) {
         w.get(P_R); w.i32c(guests[i] * 8); w.u8(0x6a); w.memop(0x29); w.set(locs[i]);
     }
     w.u8(0x03); w.u8(0x40);
@@ -661,7 +724,7 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
     auto store_reg = [&](int guest, int loc) {
         w.get(P_R); w.i32c(guest * 8); w.u8(0x6a); w.get(loc); w.u8(0x37); w.leb(0); w.leb(0);
     };
-    for (int i = 0; i < 12; i++) store_reg(guests[i], locs[i]);
+    for (int i = 0; i < 14; i++) store_reg(guests[i], locs[i]);
     w.get(P_IO); w.get(V_FLAGS); w.u8(0xad); w.u8(0x37); w.leb(0); w.leb(8);
     w.get(P_IO); w.get(V_STEPS); w.u8(0x37); w.leb(0); w.leb(16);
     w.get(P_IO); w.get(V_RIP); w.u8(0x37); w.leb(0); w.leb(0);
@@ -669,7 +732,7 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
     w.u8(0x0b);
     std::vector<uint8_t> body;
     body.push_back(2);
-    body.push_back(20); body.push_back(0x7e);
+    body.push_back(24); body.push_back(0x7e);
     body.push_back(2); body.push_back(0x7f);
     body.insert(body.end(), w.c.begin(), w.c.end());
     std::vector<uint8_t> code;
@@ -679,7 +742,10 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
     code.insert(code.end(), body.begin(), body.end());
     std::vector<uint8_t> mod = { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
     w_section(mod, 1, { 1, 0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f });
-    w_section(mod, 2, { 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 0, 1 });
+    // The page is threaded, so the imported memory is shared and has a maximum.
+    // 65536 pages is the largest a 32-bit memory can name; the real memory's
+    // maximum has to fit inside it.
+    w_section(mod, 2, { 1, 3, 'e', 'n', 'v', 6, 'm', 'e', 'm', 'o', 'r', 'y', 2, 3, 1, 0x80, 0x80, 0x04 });
     w_section(mod, 3, { 1, 0 });
     w_section(mod, 7, { 1, 3, 'r', 'u', 'n', 0, 0 });
     w_section(mod, 10, code);
@@ -1040,7 +1106,7 @@ fn ui_heartbeat() {
         thr = thr + (string)THREADS[ti].state + "@" + hex(THREADS[ti].rip) + " ";
         ti += 1;
     }
-    nx_hb("[hb] " + where + " api=" + API_FN + " read=" + (string)(long)READ_N + " dstp=" + (string)(long)dsteps + " stop=" + (string)CPU_STOP + " " + thr);
+    nx_hb("[hb] " + where + " api=" + API_FN + " read=" + (string)(long)READ_N + " dstp=" + (string)(long)dsteps + " pres=" + (string)D3D_PRES + " skip=" + (string)D9_SKIPPED + " stop=" + (string)CPU_STOP + " " + thr);
 }
 
 fn ui_frame() {
@@ -1052,10 +1118,10 @@ fn ui_frame() {
         UI_IN_FRAME = false;
         return;
     }
-    // While a program runs, redraw the page when its window changed, or ten
+    // While a program runs, redraw the page when its window changed, or four
     // times a second for the rest of the page; in between only take input.
     // A full frame is a canvas upload and a yield to the browser.
-    if (RUN_ACTIVE && UI_GW > 0 && !DISPLAY_DIRTY && now_ms() - UI_LAST_FRAME < 100.0) {
+    if (RUN_ACTIVE && UI_GW > 0 && !DISPLAY_DIRTY && now_ms() - UI_LAST_FRAME < 250.0) {
         gfx.poll();
         if (gfx.closed() == 1) {
             UI_CLOSED = true;
@@ -1141,13 +1207,15 @@ fn ui_frame() {
     }
     ui_stdin_keys();
     draw_console(8, con_y, UI_W - 16, UI_H - con_y - 8);
+    nx_js_yield();
     gfx.present();
     UI_IN_FRAME = false;
 }
 
 fn ui_idle(ms: int) {
     ui_frame();
-    time.sleep(ms < 1 ? 1 : (ms > 16 ? 16 : ms));
+    if (ms < 4) nx_js_yield();
+    else time.sleep(ms > 16 ? 16 : ms);
 }
 
 fn ui_main(): int {

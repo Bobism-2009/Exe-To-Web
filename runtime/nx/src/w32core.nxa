@@ -647,12 +647,19 @@ fn api_wait_expired(timeout_ms: unsigned long): bool {
 // Execute up to `budget` instructions on the current thread.
 fn run_slice(budget: long) {
     let end = STEPS + budget;
+    // Windows compiles 64-bit blocks to native code. The browser also compiles
+    // 32-bit hot loops to WebAssembly.
+#if defined(__wasm__)
+    let jit = true;
+#else
+    let jit = X64;
+#endif
     while (STEPS < end && CPU_STOP == STOP_NONE && !SWITCH_REQ) {
         if (RIP >= STUB_BASE && RIP < STUB_END) {
             if (RIP == RET_MARK) return;
             dispatch_stub();
             STEPS += 1;
-        } else if (jit_exec(end) != 0) {
+        } else if (jit && jit_exec(end) != 0) {
         } else {
             cpu_step_guarded();
         }

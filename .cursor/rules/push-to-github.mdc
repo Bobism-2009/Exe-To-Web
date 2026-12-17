@@ -1,0 +1,13 @@
+---
+description: Commit finished work and push it to GitHub
+alwaysApply: true
+---
+
+# Push updates to GitHub
+
+When a task changes tracked project files, commit those changes and push them to `origin` before you finish. Do this without waiting to be asked.
+
+- Stage the files the task changed. Leave out secrets (`.env`, credentials, keys) and gitignored build output.
+- Write a short commit message that says why the change exists.
+- Push the current branch to `origin`. Do not force-push. Do not skip hooks. Do not change git config.
+- If the push is rejected, fetch and merge, then push again. If authentication fails, say so and leave the commit local.

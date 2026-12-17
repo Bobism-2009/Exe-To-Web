@@ -29,10 +29,14 @@ static void nx_prof_start(uint64_t* rip) {
     prof_g = new uint64_t[PROF_MAX];
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &prof_main, 0, FALSE, DUPLICATE_SAME_ACCESS);
     prof_on = 1;
+    const char* sk = getenv("NX_PROF_SKIP");
+    static DWORD prof_from = 0;
+    prof_from = GetTickCount() + (DWORD)(sk ? atoi(sk) : 0);
     CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
         timeBeginPeriod(1);
         while (prof_on.load()) {
             Sleep(1);
+            if ((int)(GetTickCount() - prof_from) < 0) continue;
             if (SuspendThread(prof_main) == (DWORD)-1) continue;
             CONTEXT c;
             c.ContextFlags = CONTEXT_CONTROL;

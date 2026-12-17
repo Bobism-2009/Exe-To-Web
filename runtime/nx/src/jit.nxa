@@ -270,7 +270,9 @@ fn jit_reset() {
 
 fn jit_exec(limit: long): int {
     if (RIP == 0 || MEM == null) return 0;
+#if !defined(__wasm__)
     if (!X64) return 0;
+#endif
     JIT_IO[0] = RIP;
     JIT_IO[1] = (unsigned long)FL;
     JIT_IO[2] = (unsigned long)STEPS;

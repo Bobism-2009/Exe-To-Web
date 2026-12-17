@@ -11,19 +11,27 @@
 
 inline_cpp! {
 #include <vector>
-extern "C" void nx_vfill_u32(std::vector<unsigned int>* v, long long n, unsigned int fill) { v->assign((size_t)(n < 0 ? 0 : n), fill); }
-extern "C" void nx_vfill_i32(std::vector<int>* v, long long n, int fill) { v->assign((size_t)(n < 0 ? 0 : n), fill); }
-extern "C" void nx_vfill_f(std::vector<double>* v, long long n, double fill) { v->assign((size_t)(n < 0 ? 0 : n), fill); }
-extern "C" void nx_vfill_u8(std::vector<unsigned char>* v, long long n, int fill) { v->assign((size_t)(n < 0 ? 0 : n), (unsigned char)fill); }
+// resize then fill through a raw pointer: assign(n, v) fills element by element
+template <class T> static void nx_vfill_t(std::vector<T>* v, long long n, T fill) {
+    size_t k = (size_t)(n < 0 ? 0 : n);
+    v->clear();
+    v->resize(k);
+    if (fill != T(0)) { T* p = v->data(); for (size_t i = 0; i < k; i++) p[i] = fill; }
+}
+extern "C" void nx_vfill_u32(std::vector<unsigned int>* v, long long n, unsigned int fill) { nx_vfill_t(v, n, fill); }
+extern "C" void nx_vfill_i32(std::vector<int>* v, long long n, int fill) { nx_vfill_t(v, n, fill); }
+extern "C" void nx_vfill_f(std::vector<double>* v, long long n, double fill) { nx_vfill_t(v, n, fill); }
+extern "C" void nx_vfill_i64(std::vector<long long>* v, long long n, long long fill) { nx_vfill_t(v, n, fill); }
+extern "C" void nx_vfill_u8(std::vector<unsigned char>* v, long long n, int fill) { nx_vfill_t(v, n, (unsigned char)fill); }
 extern "C" void nx_vfree_u32(std::vector<unsigned int>* v) { std::vector<unsigned int>().swap(*v); }
 extern "C" void nx_vfree_f(std::vector<double>* v) { std::vector<double>().swap(*v); }
 extern "C" void nx_vfree_u8(std::vector<unsigned char>* v) { std::vector<unsigned char>().swap(*v); }
 #if defined(__wasm__)
-// The page starts a pool of 4 workers before main runs. A draw joins its
-// helper threads from the main thread, which only works while every helper
-// has a ready worker, so use at most the pool plus the main thread.
+// The page starts a pool of 4 workers before main runs. The shading helpers
+// keep their workers for good and a new thread cannot start while the main
+// thread waits, so use at most the pool plus the main thread.
 extern "C" int emscripten_num_logical_cores(void);
-extern "C" int nx_cpu_count() { int n = emscripten_num_logical_cores(); return n < 1 ? 1 : (n > 4 ? 4 : n); }
+extern "C" int nx_cpu_count() { int n = emscripten_num_logical_cores(); return n < 1 ? 1 : (n > 5 ? 5 : n); }
 #else
 extern "C" int nx_cpu_count() { SYSTEM_INFO si; GetSystemInfo(&si); return (int)si.dwNumberOfProcessors; }
 #endif
@@ -32,10 +40,317 @@ extern fn nx_cpu_count(): int;
 extern fn nx_vfill_u32(v: *[]unsigned int, n: long, fill: unsigned int): void;
 extern fn nx_vfill_i32(v: *[]int, n: long, fill: int): void;
 extern fn nx_vfill_f(v: *[]float, n: long, fill: float): void;
+extern fn nx_vfill_i64(v: *[]long, n: long, fill: long): void;
 extern fn nx_vfill_u8(v: *[]unsigned char, n: long, fill: int): void;
 extern fn nx_vfree_u32(v: *[]unsigned int): void;
 extern fn nx_vfree_f(v: *[]float): void;
 extern fn nx_vfree_u8(v: *[]unsigned char): void;
+
+// Lane kernels of the batched pixel shader (see "batched pixel shading").
+inline_cpp! {
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <vector>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <thread>
+
+static float d9k_u8[256];
+
+// The shading pool: helpers wait on a generation number, run their share of a
+// draw and count themselves out; rows are handed out by an atomic counter.
+static std::mutex nxp_mu;
+static std::condition_variable nxp_cv;
+static int nxp_gen = 0;
+static std::atomic<int> nxp_busy{0};
+static std::atomic<int> nxp_row{0};
+
+extern "C" int nx_pool_wait(int seen) {
+    std::unique_lock<std::mutex> l(nxp_mu);
+    nxp_cv.wait(l, [&] { return nxp_gen != seen; });
+    return nxp_gen;
+}
+
+extern "C" void nx_pool_start(int helpers) {
+    {
+        std::lock_guard<std::mutex> l(nxp_mu);
+        nxp_busy.store(helpers);
+        nxp_gen++;
+    }
+    nxp_cv.notify_all();
+}
+
+extern "C" void nx_pool_done() { nxp_busy.fetch_sub(1); }
+
+extern "C" void nx_pool_finish() {
+    while (nxp_busy.load() > 0) std::this_thread::yield();
+}
+
+extern "C" void nx_rows_reset() { nxp_row.store(0); }
+extern "C" int nx_rows_next(int step) { return nxp_row.fetch_add(step); }
+
+extern "C" void nx_vfill_f32(std::vector<float>* v, long long n, float fill) { nx_vfill_t(v, n, fill); }
+
+extern "C" void d9k_init() {
+    for (int i = 0; i < 256; i++) d9k_u8[i] = (float)((double)i / 255.0);
+}
+
+static inline float d9k_satv(float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; }
+
+extern "C" void d9k_copy(float* d, float* a, int n) {
+    if (d != a) memmove(d, a, (size_t)n * sizeof(float));
+}
+
+extern "C" void d9k_fill(float* d, float v, int n) {
+    for (int i = 0; i < n; i++) d[i] = v;
+}
+
+extern "C" void d9k_sat(float* d, int n) {
+    for (int i = 0; i < n; i++) d[i] = d9k_satv(d[i]);
+}
+
+extern "C" void d9k_copysat(float* d, float* a, int n, int sat) {
+    if (!sat) { d9k_copy(d, a, n); return; }
+    for (int i = 0; i < n; i++) d[i] = d9k_satv(a[i]);
+}
+
+// source modifier m of one component
+extern "C" void d9k_mod(float* d, float* s, int m, int n) {
+    switch (m) {
+        case 1: for (int i = 0; i < n; i++) d[i] = -s[i]; break;
+        case 2: for (int i = 0; i < n; i++) d[i] = s[i] - 0.5f; break;
+        case 3: for (int i = 0; i < n; i++) d[i] = 0.5f - s[i]; break;
+        case 4: for (int i = 0; i < n; i++) d[i] = 2.0f * s[i] - 1.0f; break;
+        case 5: for (int i = 0; i < n; i++) d[i] = 1.0f - 2.0f * s[i]; break;
+        case 6: for (int i = 0; i < n; i++) d[i] = 1.0f - s[i]; break;
+        case 7: for (int i = 0; i < n; i++) d[i] = 2.0f * s[i]; break;
+        case 8: for (int i = 0; i < n; i++) d[i] = -2.0f * s[i]; break;
+        case 11: for (int i = 0; i < n; i++) d[i] = fabsf(s[i]); break;
+        case 12: for (int i = 0; i < n; i++) d[i] = -fabsf(s[i]); break;
+        case 13: for (int i = 0; i < n; i++) d[i] = s[i] != 0.0f ? 0.0f : 1.0f; break;
+        default: d9k_copy(d, s, n); break;
+    }
+}
+
+// xy divided by z (m 9) or w (m 10) into four rows at d
+extern "C" void d9k_projdiv(float* d, long long st, float* x, float* y, float* z, float* w, int byw, int n) {
+    float* q = byw ? w : z;
+    for (int i = 0; i < n; i++) {
+        float k = q[i];
+        if (k == 0.0f) k = 1.0f;
+        d[i] = x[i] / k;
+        d[st + i] = y[i] / k;
+        d[2 * st + i] = z[i];
+        d[3 * st + i] = w[i];
+    }
+}
+
+// one component of a per-component operation
+extern "C" void d9k_op(int op, float* d, float* a, float* b, float* c, int n) {
+    switch (op) {
+        case 1: d9k_copy(d, a, n); break;
+        case 2: for (int i = 0; i < n; i++) d[i] = a[i] + b[i]; break;
+        case 3: for (int i = 0; i < n; i++) d[i] = a[i] - b[i]; break;
+        case 4: for (int i = 0; i < n; i++) d[i] = a[i] * b[i] + c[i]; break;
+        case 5: for (int i = 0; i < n; i++) d[i] = a[i] * b[i]; break;
+        case 10: for (int i = 0; i < n; i++) { float x = a[i], y = b[i]; d[i] = x < y ? x : y; } break;
+        case 11: for (int i = 0; i < n; i++) { float x = a[i], y = b[i]; d[i] = x >= y ? x : y; } break;
+        case 12: for (int i = 0; i < n; i++) d[i] = a[i] < b[i] ? 1.0f : 0.0f; break;
+        case 13: for (int i = 0; i < n; i++) d[i] = a[i] >= b[i] ? 1.0f : 0.0f; break;
+        case 18: for (int i = 0; i < n; i++) { float u = c[i]; d[i] = a[i] * (b[i] - u) + u; } break;
+        case 19:
+            for (int i = 0; i < n; i++) {
+                float x = a[i];
+                float r = 0.0f;
+                if (fabsf(x) < 8388608.0f) {
+                    float f = (float)(int)x;
+                    if (f > x) f -= 1.0f;
+                    r = x - f;
+                } else if (x != x) r = x;
+                d[i] = r;
+            }
+            break;
+        case 35: for (int i = 0; i < n; i++) d[i] = fabsf(a[i]); break;
+        case 80: for (int i = 0; i < n; i++) d[i] = a[i] > 0.5f ? b[i] : c[i]; break;
+        case 88: for (int i = 0; i < n; i++) d[i] = a[i] >= 0.0f ? b[i] : c[i]; break;
+    }
+}
+
+// rcp or rsq of a, replicated into four rows at d
+extern "C" void d9k_rcp(float* d, long long st, float* a, int rsq, int n) {
+    for (int i = 0; i < n; i++) {
+        float x = rsq ? fabsf(a[i]) : a[i];
+        float r = x == 0.0f ? 3.0e38f : (rsq ? 1.0f / sqrtf(x) : 1.0f / x);
+        d[i] = r;
+        d[st + i] = r;
+        d[2 * st + i] = r;
+        d[3 * st + i] = r;
+    }
+}
+
+// dot products: kind 3 (dp3), 4 (dp4) or 2 (dp2add, plus e), into reps rows at d
+extern "C" void d9k_dot(float* d, long long st, int reps, int kind,
+                        float* a0, float* a1, float* a2, float* a3,
+                        float* b0, float* b1, float* b2, float* b3,
+                        float* e, int n) {
+    for (int i = 0; i < n; i++) {
+        float s = a0[i] * b0[i] + a1[i] * b1[i];
+        if (kind == 2) s += e[i];
+        else {
+            s += a2[i] * b2[i];
+            if (kind == 4) s += a3[i] * b3[i];
+        }
+        for (int r = 0; r < reps; r++) d[r * st + i] = s;
+    }
+}
+
+static inline int d9k_addr(int i, int n, int mode) {
+    if (i >= 0 && i < n) return i;
+    switch (mode) {
+        case 1: { int k = i % n; return k < 0 ? k + n : k; }
+        case 2: { int p = n * 2; int k = i % p; if (k < 0) k += p; return k < n ? k : p - 1 - k; }
+        case 4: return -1;
+        case 5: { int k = i < 0 ? -i - 1 : i; return k >= n ? n - 1 : k; }
+    }
+    return i < 0 ? 0 : n - 1;
+}
+
+static inline int d9k_floor(float x) {
+    if (!(x > -1.0e9f)) x = -1.0e9f;
+    if (x > 1.0e9f) x = 1.0e9f;
+    int i = (int)x;
+    return i - ((float)i > x ? 1 : 0);
+}
+
+// texld over n lanes: texel colors into four rows (r, g, b, a) at out
+extern "C" void d9k_texld(float* out, long long st, float* U, float* V, float* W, int proj,
+                          uint32_t* tex, int tw, int th, int au, int av, uint32_t border, int lin, int n) {
+    float ftw = (float)tw, fth = (float)th;
+    for (int i = 0; i < n; i++) {
+        float u = U[i], v = V[i];
+        if (proj) {
+            float w = W[i];
+            if (w != 0.0f) { u /= w; v /= w; }
+        }
+        if (!(u > -1000000.0f && u < 1000000.0f)) u = 0.0f;
+        if (!(v > -1000000.0f && v < 1000000.0f)) v = 0.0f;
+        uint32_t t;
+        if (!lin) {
+            int ix = d9k_floor(u * ftw);
+            int iy = d9k_floor(v * fth);
+            if (ix < 0 || ix >= tw) ix = d9k_addr(ix, tw, au);
+            if (iy < 0 || iy >= th) iy = d9k_addr(iy, th, av);
+            t = (ix < 0 || iy < 0) ? border : tex[(size_t)iy * tw + ix];
+        } else {
+            float gx = u * ftw - 0.5f;
+            float gy = v * fth - 0.5f;
+            int x0 = d9k_floor(gx);
+            int y0 = d9k_floor(gy);
+            uint32_t wx = (uint32_t)((gx - (float)x0) * 256.0f);
+            uint32_t wy = (uint32_t)((gy - (float)y0) * 256.0f);
+            if (wx > 256) wx = 256;
+            if (wy > 256) wy = 256;
+            int x1 = x0 + 1, y1 = y0 + 1;
+            uint32_t c00, c10, c01, c11;
+            if (wx == 0 && wy == 0) {
+                // on a texel center: one fetch (full-screen passes land here)
+                if (x0 >= 0 && x0 < tw && y0 >= 0 && y0 < th) t = tex[(size_t)y0 * tw + x0];
+                else {
+                    x0 = d9k_addr(x0, tw, au);
+                    y0 = d9k_addr(y0, th, av);
+                    t = (x0 < 0 || y0 < 0) ? border : tex[(size_t)y0 * tw + x0];
+                }
+            } else if (x0 >= 0 && x1 < tw && y0 >= 0 && y1 < th) {
+                uint32_t* p = tex + (size_t)y0 * tw + x0;
+                c00 = p[0]; c10 = p[1]; c01 = p[tw]; c11 = p[tw + 1];
+            } else {
+                x0 = d9k_addr(x0, tw, au); x1 = d9k_addr(x1, tw, au);
+                y0 = d9k_addr(y0, th, av); y1 = d9k_addr(y1, th, av);
+                c00 = (x0 < 0 || y0 < 0) ? border : tex[(size_t)y0 * tw + x0];
+                c10 = (x1 < 0 || y0 < 0) ? border : tex[(size_t)y0 * tw + x1];
+                c01 = (x0 < 0 || y1 < 0) ? border : tex[(size_t)y1 * tw + x0];
+                c11 = (x1 < 0 || y1 < 0) ? border : tex[(size_t)y1 * tw + x1];
+            }
+            if (wx == 0 && wy == 0) {}
+            else if (c00 == c10 && c00 == c01 && c00 == c11) t = c00;
+            else {
+                uint32_t iwx = 256 - wx, iwy = 256 - wy;
+                uint32_t rb0 = ((c00 & 0xff00ff) * iwx + (c10 & 0xff00ff) * wx) >> 8;
+                uint32_t rb1 = ((c01 & 0xff00ff) * iwx + (c11 & 0xff00ff) * wx) >> 8;
+                uint32_t rbv = (((rb0 & 0xff00ff) * iwy + (rb1 & 0xff00ff) * wy) >> 8) & 0xff00ff;
+                uint32_t ag0 = (((c00 >> 8) & 0xff00ff) * iwx + ((c10 >> 8) & 0xff00ff) * wx) >> 8;
+                uint32_t ag1 = (((c01 >> 8) & 0xff00ff) * iwx + ((c11 >> 8) & 0xff00ff) * wx) >> 8;
+                uint32_t ag = (((ag0 & 0xff00ff) * iwy + (ag1 & 0xff00ff) * wy) >> 8) & 0xff00ff;
+                t = rbv | (ag << 8);
+            }
+        }
+        out[i] = d9k_u8[(t >> 16) & 255];
+        out[st + i] = d9k_u8[(t >> 8) & 255];
+        out[2 * st + i] = d9k_u8[t & 255];
+        out[3 * st + i] = d9k_u8[t >> 24];
+    }
+}
+
+static inline uint32_t d9k_to8(float v) {
+    if (!(v > 0.0f)) return 0;
+    if (v >= 1.0f) return 255;
+    return (uint32_t)(v * 255.0f + 0.5f);
+}
+
+// the usual end of a shaded pixel: no alpha test, depth or stencil writes and
+// all channels written; blend 0 is none, 1 is source alpha over the target
+extern "C" void d9k_finish(uint32_t* px, int* lidx, int* lkill, float* ol, long long st, int blend, int opaque, int n) {
+    for (int i = 0; i < n; i++) {
+        if (lkill[i]) continue;
+        float r = ol[i], g = ol[st + i], b = ol[2 * st + i], a = ol[3 * st + i];
+        uint32_t* dst = px + lidx[i];
+        if (blend) {
+            uint32_t dc = *dst;
+            float ia = 1.0f - a;
+            float d3 = opaque ? 1.0f : d9k_u8[dc >> 24];
+            r = r * a + d9k_u8[(dc >> 16) & 255] * ia;
+            g = g * a + d9k_u8[(dc >> 8) & 255] * ia;
+            b = b * a + d9k_u8[dc & 255] * ia;
+            a = a * a + d3 * ia;
+        }
+        uint32_t c = (d9k_to8(a) << 24) | (d9k_to8(r) << 16) | (d9k_to8(g) << 8) | d9k_to8(b);
+        if (opaque) c |= 0xff000000u;
+        *dst = c;
+    }
+}
+
+extern "C" void d9k_ramp(float* d, float b, float s, int n) {
+    for (int j = 0; j < n; j++) d[j] = b + s * (float)j;
+}
+
+extern "C" void d9k_iota(int* d, int b, int n) {
+    for (int j = 0; j < n; j++) d[j] = b + j;
+}
+}
+extern fn nx_vfill_f32(v: *[]float32, n: long, fill: float32): void;
+extern fn nx_pool_wait(seen: int): int;
+extern fn nx_pool_start(helpers: int): void;
+extern fn nx_pool_done(): void;
+extern fn nx_pool_finish(): void;
+extern fn nx_rows_reset(): void;
+extern fn nx_rows_next(step: int): int;
+extern fn d9k_init(): void;
+extern fn d9k_ramp(d: *float32, b: float32, s: float32, n: int): void;
+extern fn d9k_iota(d: *int, b: int, n: int): void;
+extern fn d9k_finish(px: *unsigned int, lidx: *int, lkill: *int, ol: *float32, st: long, blend: int, opaque: int, n: int): void;
+extern fn d9k_copy(d: *float32, a: *float32, n: int): void;
+extern fn d9k_fill(d: *float32, v: float32, n: int): void;
+extern fn d9k_sat(d: *float32, n: int): void;
+extern fn d9k_copysat(d: *float32, a: *float32, n: int, sat: int): void;
+extern fn d9k_mod(d: *float32, s: *float32, m: int, n: int): void;
+extern fn d9k_projdiv(d: *float32, st: long, x: *float32, y: *float32, z: *float32, w: *float32, byw: int, n: int): void;
+extern fn d9k_op(op: int, d: *float32, a: *float32, b: *float32, c: *float32, n: int): void;
+extern fn d9k_rcp(d: *float32, st: long, a: *float32, rsq: int, n: int): void;
+extern fn d9k_dot(d: *float32, st: long, reps: int, kind: int, a0: *float32, a1: *float32, a2: *float32, a3: *float32, b0: *float32, b1: *float32, b2: *float32, b3: *float32, e: *float32, n: int): void;
+extern fn d9k_texld(out: *float32, st: long, u: *float32, v: *float32, w: *float32, proj: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, lin: int, n: int): void;
+
 
 let const DX_DEV9: int = 9;
 let const DX_TEX9: int = 10;
@@ -4612,14 +4927,24 @@ fn d9_tri(buf: *[]float, a0: int, b0: int, c0: int) {
     let work = rows * (bx1 - bx0 + 1);
     let nt = D9_NT;
     if (work < 20000 || rows < nt * 2) nt = 1;
+    nx_rows_reset();
     if (nt == 1) {
         d9_rows(0, 1);
         return;
     }
-    let hs: []long;
-    for (t, nt - 1) hs.push(thread.spawn(d9_rows(t + 1, nt)));
+    nx_pool_start(nt - 1);
     d9_rows(0, nt);
-    for (h in hs) thread.join(h);
+    nx_pool_finish();
+}
+
+// a shading helper: started once, runs d9_rows for every pooled draw
+fn d9_worker(tid: int) {
+    let seen = 0;
+    while (true) {
+        seen = nx_pool_wait(seen);
+        d9_rows(tid, D9_NT);
+        nx_pool_done();
+    }
 }
 
 let TR_X0: long = 0;
@@ -4649,7 +4974,8 @@ let TR_ZB: float = 0.0;
 let TR_ZX: float = 0.0;
 let TR_ZY: float = 0.0;
 
-// rows by0 + tid, by0 + tid + nt, ... of the triangle set up in TR_*
+// rows of the triangle set up in TR_*, taken a few at a time from a counter
+// shared by the threads of the draw
 fn d9_rows(tid: int, nt: int) {
     let ctx = &D9CTX[tid];
     let X0 = TR_X0;
@@ -4685,10 +5011,17 @@ fn d9_rows(tid: int, nt: int) {
     let ps = DR_PS;
     if (ps) code = &D9SH[DR_PSOBJ].code;
     let zimg = DR_Z;
-    let yy = tid;
-    while (yy <= by1 - by0) {
+    let ylim = by1 - by0;
+    let yy = 0;
+    let yend = -1;
+    while (true) {
+        if (yy > yend) {
+            yy = nx_rows_next(D9_ROWS_STEP);
+            yend = yy + D9_ROWS_STEP - 1;
+        }
+        if (yy > ylim) break;
         let y = by0 + yy;
-        yy += nt;
+        yy += 1;
         let py: long = (long)y * 256;
         // span from the three edges
         let xl = bx0;
@@ -4722,6 +5055,31 @@ fn d9_rows(tid: int, nt: int) {
         let z = zb + zx * fx + zy * fy;
         let row = y * rtw;
         let cnt = 0;
+        if (!persp && !DR_ZEN && !DR_STEN && !DR_ZW) {
+            // no depth or stencil work: every pixel of the span is shaded, so
+            // fill the lanes a run at a time
+            let pl = &ctx->pixl[0];
+            let x = xl;
+            while (x <= xr) {
+                let m = (int)D9_L - cnt;
+                if (m > xr - x + 1) m = xr - x + 1;
+                let j0 = (float)(x - xl);
+                for (k, na) d9k_ramp(&pl[DR_ATTR[k] * D9_L + cnt], (float32)(ctx->dav[k] + DA_X[k] * j0), (float32)DA_X[k], m);
+                d9k_iota(&ctx->lidx[cnt], row + x, m);
+                cnt += m;
+                x += m;
+                if (cnt == (int)D9_L) {
+                    d9_shade_lanes(ctx, code, cnt);
+                    d9_finish_lanes(ctx, cnt);
+                    cnt = 0;
+                }
+            }
+            if (cnt > 0) {
+                d9_shade_lanes(ctx, code, cnt);
+                d9_finish_lanes(ctx, cnt);
+            }
+            continue;
+        }
         for (xx, xr - xl + 1) {
             let i = row + xl + xx;
             let ok = true;
@@ -4743,9 +5101,9 @@ fn d9_rows(tid: int, nt: int) {
                 ctx->lz[cnt] = zc;
                 if (persp) {
                     let iq = q != 0.0 ? 1.0 / q : 0.0;
-                    for (k, na) ctx->pixl[DR_ATTR[k] * D9_L + cnt] = ctx->dav[k] * iq;
+                    for (k, na) ctx->pixl[DR_ATTR[k] * D9_L + cnt] = (float32)(ctx->dav[k] * iq);
                 } else {
-                    for (k, na) ctx->pixl[DR_ATTR[k] * D9_L + cnt] = ctx->dav[k];
+                    for (k, na) ctx->pixl[DR_ATTR[k] * D9_L + cnt] = (float32)ctx->dav[k];
                 }
                 cnt += 1;
                 if (cnt == D9_L) {
@@ -4768,16 +5126,18 @@ fn d9_rows(tid: int, nt: int) {
 // ---------------------------------------------------------------- batched pixel shading
 //
 // Pixel shaders run one instruction at a time over up to D9_L pixels. Register r
-// component c of lane i lives at D9RV[(r * 4 + c) * D9_L + i]. Four scratch
-// registers follow the register file: three sources and the result.
+// component c of lane i lives at rv[(r * 4 + c) * D9_L + i], in float32 as on
+// the hardware. Four scratch registers follow the register file: three sources
+// and the result. The loops over the lanes are the d9k_* kernels.
 
-let const D9_L: int = 64;
+// a long, so lane offsets like R[d + i] stay 64-bit (Nexa builds with -fwrapv)
+let const D9_L: long = 256;
 
 struct D9Ctx {
-    rv: []float;
-    opb: []int;
-    pixl: []float;
-    outl: []float;
+    rv: []float32;
+    opb: []long;
+    pixl: []float32;
+    outl: []float32;
     lkill: []int;
     lidx: []int;
     lz: []float;
@@ -4796,21 +5156,25 @@ struct D9Ctx {
 let D9CTX: []D9Ctx;
 let D9_NT: int = 1;
 let D9_THREADS: int = 0;
+let const D9_ROWS_STEP: int = 4;
+// the shading helpers; they run until the process ends
+let D9_WORKERS: []long;
 
 fn d9_batch_init() {
     if (len(D9CTX) > 0) return;
+    d9k_init();
     D9_NT = D9_THREADS > 0 ? D9_THREADS : nx_cpu_count();
     if (D9_NT > 16) D9_NT = 16;
     if (D9_NT < 1) D9_NT = 1;
     for (t, D9_NT) {
         let c: D9Ctx;
-        nx_vfill_f(&c.rv, (long)((D9R_N + 4) * 4 * D9_L), 0.0);
-        nx_vfill_i32(&c.opb, 12, 0);
-        nx_vfill_f(&c.pixl, (long)(D9_VN * D9_L), 0.0);
-        nx_vfill_f(&c.outl, (long)(4 * D9_L), 0.0);
-        nx_vfill_i32(&c.lkill, (long)D9_L, 0);
-        nx_vfill_i32(&c.lidx, (long)D9_L, 0);
-        nx_vfill_f(&c.lz, (long)D9_L, 0.0);
+        nx_vfill_f32(&c.rv, (D9R_N + 4) * 4 * D9_L, (float32)0.0);
+        nx_vfill_i64(&c.opb, 12, 0);
+        nx_vfill_f32(&c.pixl, D9_VN * D9_L, (float32)0.0);
+        nx_vfill_f32(&c.outl, 4 * D9_L, (float32)0.0);
+        nx_vfill_i32(&c.lkill, D9_L, 0);
+        nx_vfill_i32(&c.lidx, D9_L, 0);
+        nx_vfill_f(&c.lz, D9_L, 0.0);
         nx_vfill_f(&c.dav, (long)D9_VN, 0.0);
         nx_vfill_f(&c.pix, (long)D9_VN, 0.0);
         nx_vfill_f(&c.outc, 4, 0.0);
@@ -4821,6 +5185,10 @@ fn d9_batch_init() {
         nx_vfill_f(&c.s2, 4, 0.0);
         nx_vfill_f(&c.res, 4, 0.0);
         D9CTX.push(c);
+    }
+    for (t, D9_NT - 1) {
+        let h = thread.spawn(d9_worker(t + 1));
+        D9_WORKERS.push(h);
     }
 }
 
@@ -4844,11 +5212,11 @@ fn d9_batch_consts(sh: *D9Shader) {
                 if (bb >= lo && bb < hi && !seen.has(bb)) {
                     seen[bb] = true;
                     for (c, 4) {
-                        let v = D9R[bb + c];
+                        let v = (float32)D9R[bb + c];
                         let o = (bb + c) * D9_L;
                         for (t, len(D9CTX)) {
-                            let rv = &D9CTX[t].rv;
-                            for (i, D9_L) (*rv)[o + i] = v;
+                            let rv = &D9CTX[t].rv[0];
+                            d9k_fill(&rv[o], v, (int)D9_L);
                         }
                     }
                 }
@@ -4858,7 +5226,7 @@ fn d9_batch_consts(sh: *D9Shader) {
     }
 }
 
-// source operand `slot` of the instruction at pc: lane bases for x, y, z, w in D9_OPB
+// source operand `slot` of the instruction at pc: lane bases for x, y, z, w in opb
 fn d9_srcb(ctx: *D9Ctx, code: *[]int, pc: int, slot: int, n: int, need: int) {
     let o = pc + 7 + slot * 4;
     let b = (*code)[o];
@@ -4879,370 +5247,113 @@ fn d9_srcb(ctx: *D9Ctx, code: *[]int, pc: int, slot: int, n: int, need: int) {
     let R = &ctx->rv[0];
     let t = (D9R_N + slot) * 4 * D9_L;
     if (m == 9 || m == 10) {
-        // divide xy by z or w
-        let dv = m == 9 ? c2 : c3;
-        for (i, n) {
-            let d = R[dv + i];
-            if (d == 0.0) d = 1.0;
-            R[t + i] = R[c0 + i] / d;
-            R[t + D9_L + i] = R[c1 + i] / d;
-            R[t + 2 * D9_L + i] = R[c2 + i];
-            R[t + 3 * D9_L + i] = R[c3 + i];
-        }
+        d9k_projdiv(&R[t], D9_L, &R[c0], &R[c1], &R[c2], &R[c3], m == 10 ? 1 : 0, n);
     } else {
         for (c, 4) {
             if ((need & (1 << c)) == 0) continue;
             let s = c == 0 ? c0 : (c == 1 ? c1 : (c == 2 ? c2 : c3));
-            let d = t + c * D9_L;
-            switch (m) {
-                case 1:
-                    for (i, n) R[d + i] = -R[s + i];
-                    break;
-                case 2:
-                    for (i, n) R[d + i] = R[s + i] - 0.5;
-                    break;
-                case 3:
-                    for (i, n) R[d + i] = 0.5 - R[s + i];
-                    break;
-                case 4:
-                    for (i, n) R[d + i] = 2.0 * R[s + i] - 1.0;
-                    break;
-                case 5:
-                    for (i, n) R[d + i] = 1.0 - 2.0 * R[s + i];
-                    break;
-                case 6:
-                    for (i, n) R[d + i] = 1.0 - R[s + i];
-                    break;
-                case 7:
-                    for (i, n) R[d + i] = 2.0 * R[s + i];
-                    break;
-                case 8:
-                    for (i, n) R[d + i] = -2.0 * R[s + i];
-                    break;
-                case 11:
-                    for (i, n) R[d + i] = fabs(R[s + i]);
-                    break;
-                case 12:
-                    for (i, n) R[d + i] = -fabs(R[s + i]);
-                    break;
-                case 13:
-                    for (i, n) R[d + i] = R[s + i] != 0.0 ? 0.0 : 1.0;
-                    break;
-                default:
-                    for (i, n) R[d + i] = R[s + i];
-                    break;
-            }
+            d9k_mod(&R[t + c * D9_L], &R[s], m, n);
         }
     }
     for (c, 4) ctx->opb[slot * 4 + c] = t + c * D9_L;
 }
 
+fn d9_percomp(op: int): bool {
+    return op == 1 || op == 2 || op == 3 || op == 4 || op == 5 || op == 10 || op == 11 || op == 12 || op == 13 || op == 18 || op == 19 || op == 35 || op == 80 || op == 88;
+}
+
 fn d9_runb(ctx: *D9Ctx, code: *[]int, n: int) {
     let R = &ctx->rv[0];
+    let ob4 = &ctx->opb[0];
     let ncode = len(*code);
     let rb = (D9R_N + 3) * 4 * D9_L;
     let pc = 0;
     while (pc < ncode) {
         let op = (*code)[pc];
         let ns = (*code)[pc + 6];
-        let mac = op >= 20 && op <= 24;
-        if (op == 66 || op == 95) {
-            d9_srcb(ctx, code, pc, 0, n, 15);
-            let ub = ctx->opb[0];
-            let vb = ctx->opb[1];
-            let wb = ctx->opb[3];
-            let samp = (*code)[pc + 11];
-            let proj = op == 66 && ((*code)[pc + 1] & 1) != 0;
-            d9_texld_lanes(ctx, samp, ub, vb, wb, proj, n, rb);
-        } else if (op == 65) {
-            let b = (*code)[pc + 2];
-            if (b >= 0) {
-                let x = b * D9_L;
+        let db = (*code)[pc + 2];
+        let mask = (*code)[pc + 3];
+        let sat = (*code)[pc + 4] != 0;
+        let dok = db >= 0 && db + 3 < D9R_N * 4;
+        if (op == 65) {
+            // texkill
+            if (db >= 0) {
+                let x = db * D9_L;
                 for (i, n) {
                     if (R[x + i] < 0.0 || R[x + D9_L + i] < 0.0 || R[x + 2 * D9_L + i] < 0.0) ctx->lkill[i] = 1;
                 }
             }
             pc += D9_IREC;
             continue;
-        } else {
-            let percomp = op == 1 || op == 2 || op == 3 || op == 4 || op == 5 || op == 10 || op == 11 || op == 12 || op == 13 || op == 18 || op == 19 || op == 35 || op == 80 || op == 88;
-            let need = percomp ? (*code)[pc + 3] : 15;
-            // per-component ops write the destination directly when no
-            // source reads the destination register
-            let dbr = (*code)[pc + 2];
-            let direct = percomp && dbr >= 0 && dbr + 3 < D9R_N * 4;
-            if (direct) {
-                for (sl, ns) {
-                    if ((*code)[pc + 7 + sl * 4] == dbr) direct = false;
-                }
+        }
+        let percomp = d9_percomp(op);
+        // per-component operations write the destination directly when no
+        // source reads the destination register
+        let direct = percomp && dok;
+        if (direct) {
+            for (sl, ns) {
+                if ((*code)[pc + 7 + sl * 4] == db) direct = false;
             }
-            let ob = direct ? dbr * D9_L : rb;
+        }
+        if (op == 66 || op == 95) {
+            d9_srcb(ctx, code, pc, 0, n, 15);
+            let samp = (*code)[pc + 11];
+            let proj = op == 66 && ((*code)[pc + 1] & 1) != 0;
+            d9_texld_lanes(ctx, samp, ob4[0], ob4[1], ob4[3], proj, n, rb);
+        } else {
+            let mac = op >= 20 && op <= 24;
+            let need = percomp ? mask : 15;
             if (ns > 0) d9_srcb(ctx, code, pc, 0, n, need);
             if (ns > 1 && !mac) d9_srcb(ctx, code, pc, 1, n, need);
             if (ns > 2) d9_srcb(ctx, code, pc, 2, n, need);
-            let a0 = ctx->opb[0];
-            let a1 = ctx->opb[1];
-            let a2 = ctx->opb[2];
-            let a3 = ctx->opb[3];
-            switch (op) {
-                case 1:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = R[s + i];
-                    }
-                    break;
-                case 2:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = R[s + i] + R[t + i];
-                    }
-                    break;
-                case 3:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = R[s + i] - R[t + i];
-                    }
-                    break;
-                case 4:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let u = ctx->opb[8 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = R[s + i] * R[t + i] + R[u + i];
-                    }
-                    break;
-                case 5:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = R[s + i] * R[t + i];
-                    }
-                    break;
-                case 6:
-                    for (i, n) {
-                        let x = R[a0 + i];
-                        let r = x == 0.0 ? 3.0e38 : 1.0 / x;
-                        for (c, 4) R[rb + c * D9_L + i] = r;
-                    }
-                    break;
-                case 7:
-                    for (i, n) {
-                        let x = fabs(R[a0 + i]);
-                        let r = x == 0.0 ? 3.0e38 : 1.0 / sqrt(x);
-                        for (c, 4) R[rb + c * D9_L + i] = r;
-                    }
-                    break;
-                case 8:
-                    for (i, n) {
-                        let s = R[a0 + i] * R[ctx->opb[4] + i] + R[a1 + i] * R[ctx->opb[5] + i] + R[a2 + i] * R[ctx->opb[6] + i];
-                        for (c, 4) R[rb + c * D9_L + i] = s;
-                    }
-                    break;
-                case 9:
-                    for (i, n) {
-                        let s = R[a0 + i] * R[ctx->opb[4] + i] + R[a1 + i] * R[ctx->opb[5] + i] + R[a2 + i] * R[ctx->opb[6] + i] + R[a3 + i] * R[ctx->opb[7] + i];
-                        for (c, 4) R[rb + c * D9_L + i] = s;
-                    }
-                    break;
-                case 10:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) {
-                            let x = R[s + i];
-                            let y = R[t + i];
-                            R[d + i] = x < y ? x : y;
+            if (percomp) {
+                let ob = direct ? db * D9_L : rb;
+                for (c, 4) {
+                    if ((need & (1 << c)) == 0) continue;
+                    d9k_op(op, &R[ob + c * D9_L], &R[ob4[c]], &R[ob4[4 + c]], &R[ob4[8 + c]], n);
+                    if (direct && sat) d9k_sat(&R[ob + c * D9_L], n);
+                }
+            } else if (op == 6 || op == 7) {
+                d9k_rcp(&R[rb], D9_L, &R[ob4[0]], op == 7 ? 1 : 0, n);
+            } else if (op == 8 || op == 9 || op == 90) {
+                let kind = op == 8 ? 3 : (op == 9 ? 4 : 2);
+                d9k_dot(&R[rb], D9_L, 4, kind, &R[ob4[0]], &R[ob4[1]], &R[ob4[2]], &R[ob4[3]], &R[ob4[4]], &R[ob4[5]], &R[ob4[6]], &R[ob4[7]], &R[ob4[8]], n);
+            } else if (op == 91 || op == 92) {
+                d9k_fill(&R[rb], (float32)0.0, (int)(4 * D9_L));
+            } else if (mac) {
+                let cols = (op == 20 || op == 21) ? 4 : 3;
+                let rows = op == 20 ? 4 : (op == 21 ? 3 : (op == 22 ? 4 : (op == 23 ? 3 : 2)));
+                let base = (*code)[pc + 11];
+                let swz = (*code)[pc + 12];
+                for (r, rows) {
+                    let b = base + r * 4;
+                    let m0 = (b + (swz & 3)) * D9_L;
+                    let m1 = (b + ((swz >> 2) & 3)) * D9_L;
+                    let m2 = (b + ((swz >> 4) & 3)) * D9_L;
+                    let m3 = (b + ((swz >> 6) & 3)) * D9_L;
+                    d9k_dot(&R[rb + r * D9_L], D9_L, 1, cols, &R[ob4[0]], &R[ob4[1]], &R[ob4[2]], &R[ob4[3]], &R[m0], &R[m1], &R[m2], &R[m3], &R[0], n);
+                }
+            } else {
+                // the rest: per lane through the scalar interpreter's operation
+                for (i, n) {
+                    for (s, 3) {
+                        for (c, 4) {
+                            let v = s < ns ? (float)R[ob4[s * 4 + c] + i] : 0.0;
+                            if (s == 0) ctx->s0[c] = v;
+                            if (s == 1) ctx->s1[c] = v;
+                            if (s == 2) ctx->s2[c] = v;
                         }
                     }
-                    break;
-                case 11:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) {
-                            let x = R[s + i];
-                            let y = R[t + i];
-                            R[d + i] = x >= y ? x : y;
-                        }
-                    }
-                    break;
-                case 12:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = R[s + i] < R[t + i] ? 1.0 : 0.0;
-                    }
-                    break;
-                case 13:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = R[s + i] >= R[t + i] ? 1.0 : 0.0;
-                    }
-                    break;
-                case 18:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let u = ctx->opb[8 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) {
-                            let f = R[s + i];
-                            R[d + i] = f * (R[t + i] - R[u + i]) + R[u + i];
-                        }
-                    }
-                    break;
-                case 19:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let d = ob + c * D9_L;
-                        for (i, n) {
-                            let x = R[s + i];
-                            R[d + i] = x - floor(x);
-                        }
-                    }
-                    break;
-                case 35:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = fabs(R[s + i]);
-                    }
-                    break;
-                case 80:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let u = ctx->opb[8 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = R[s + i] > 0.5 ? R[t + i] : R[u + i];
-                    }
-                    break;
-                case 88:
-                    for (c, 4) {
-                        if ((need & (1 << c)) == 0) continue;
-                        let s = ctx->opb[c];
-                        let t = ctx->opb[4 + c];
-                        let u = ctx->opb[8 + c];
-                        let d = ob + c * D9_L;
-                        for (i, n) R[d + i] = R[s + i] >= 0.0 ? R[t + i] : R[u + i];
-                    }
-                    break;
-                case 90:
-                    for (i, n) {
-                        let s = R[a0 + i] * R[ctx->opb[4] + i] + R[a1 + i] * R[ctx->opb[5] + i] + R[ctx->opb[8] + i];
-                        for (c, 4) R[rb + c * D9_L + i] = s;
-                    }
-                    break;
-                case 91:
-                case 92:
-                    for (c, 4) {
-                        let d = rb + c * D9_L;
-                        for (i, n) R[d + i] = 0.0;
-                    }
-                    break;
-                default:
-                    if (mac) {
-                        let cols = (op == 20 || op == 21) ? 4 : 3;
-                        let rows = op == 20 ? 4 : (op == 21 ? 3 : (op == 22 ? 4 : (op == 23 ? 3 : 2)));
-                        let base = (*code)[pc + 11];
-                        let swz = (*code)[pc + 12];
-                        for (r, rows) {
-                            let b = base + r * 4;
-                            let m0 = (b + (swz & 3)) * D9_L;
-                            let m1 = (b + ((swz >> 2) & 3)) * D9_L;
-                            let m2 = (b + ((swz >> 4) & 3)) * D9_L;
-                            let m3 = (b + ((swz >> 6) & 3)) * D9_L;
-                            let d = rb + r * D9_L;
-                            for (i, n) {
-                                let s = R[a0 + i] * R[m0 + i] + R[a1 + i] * R[m1 + i] + R[a2 + i] * R[m2 + i];
-                                if (cols == 4) s += R[a3 + i] * R[m3 + i];
-                                R[d + i] = s;
-                            }
-                        }
-                    } else {
-                        // the rest: per lane through the scalar interpreter's operation
-                        for (i, n) {
-                            for (s, 3) {
-                                for (c, 4) {
-                                    let v = s < ns ? R[ctx->opb[s * 4 + c] + i] : 0.0;
-                                    if (s == 0) ctx->s0[c] = v;
-                                    if (s == 1) ctx->s1[c] = v;
-                                    if (s == 2) ctx->s2[c] = v;
-                                }
-                            }
-                            d9_scalar_op(ctx, op);
-                            for (c, 4) R[rb + c * D9_L + i] = ctx->res[c];
-                        }
-                    }
-                    break;
+                    d9_scalar_op(ctx, op);
+                    for (c, 4) R[rb + c * D9_L + i] = (float32)ctx->res[c];
+                }
             }
         }
         // write the destination
-        let db = (*code)[pc + 2];
-        let wrote = false;
-        if (op != 66 && op != 95 && op != 65) {
-            let percomp2 = op == 1 || op == 2 || op == 3 || op == 4 || op == 5 || op == 10 || op == 11 || op == 12 || op == 13 || op == 18 || op == 19 || op == 35 || op == 80 || op == 88;
-            if (percomp2 && db >= 0 && db + 3 < D9R_N * 4) {
-                let ok = true;
-                for (sl, (*code)[pc + 6]) {
-                    if ((*code)[pc + 7 + sl * 4] == db) ok = false;
-                }
-                if (ok) {
-                    wrote = true;
-                    if ((*code)[pc + 4] != 0) {
-                        let mask = (*code)[pc + 3];
-                        for (c, 4) {
-                            if ((mask & (1 << c)) == 0) continue;
-                            let d = (db + c) * D9_L;
-                            for (i, n) {
-                                let v = R[d + i];
-                                R[d + i] = v > 0.0 ? (v < 1.0 ? v : 1.0) : 0.0;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (!wrote && db >= 0 && db + 3 < D9R_N * 4) {
-            let mask = (*code)[pc + 3];
-            let sat = (*code)[pc + 4] != 0;
+        if (!direct && dok) {
             for (c, 4) {
                 if ((mask & (1 << c)) == 0) continue;
-                let s = rb + c * D9_L;
-                let d = (db + c) * D9_L;
-                if (sat) {
-                    for (i, n) {
-                        let v = R[s + i];
-                        R[d + i] = v > 0.0 ? (v < 1.0 ? v : 1.0) : 0.0;
-                    }
-                } else {
-                    for (i, n) R[d + i] = R[s + i];
-                }
+                d9k_copysat(&R[(db + c) * D9_L], &R[rb + c * D9_L], n, sat ? 1 : 0);
             }
         }
         pc += D9_IREC;
@@ -5250,83 +5361,17 @@ fn d9_runb(ctx: *D9Ctx, code: *[]int, n: int) {
 }
 
 // texld for n lanes: coordinates at ub/vb (w at wb when projective) -> result rows at rb
-fn d9_texld_lanes(ctx: *D9Ctx, samp: int, ub: int, vb: int, wb: int, proj: bool, n: int, rb: int) {
+fn d9_texld_lanes(ctx: *D9Ctx, samp: int, ub: long, vb: long, wb: long, proj: bool, n: int, rb: long) {
     let R = &ctx->rv[0];
     let img = samp >= 0 && samp < D9_SAMPLERS ? DS_IMG[samp] : 0;
     if (img == 0) {
-        for (i, n) {
-            R[rb + i] = 0.0;
-            R[rb + D9_L + i] = 0.0;
-            R[rb + 2 * D9_L + i] = 0.0;
-            R[rb + 3 * D9_L + i] = 1.0;
-        }
+        d9k_fill(&R[rb], (float32)0.0, n);
+        d9k_fill(&R[rb + D9_L], (float32)0.0, n);
+        d9k_fill(&R[rb + 2 * D9_L], (float32)0.0, n);
+        d9k_fill(&R[rb + 3 * D9_L], (float32)1.0, n);
         return;
     }
-    let tex = &D9I[img].px[0];
-    let tw = DS_W[samp];
-    let th = DS_H[samp];
-    let ftw = (float)tw;
-    let fth = (float)th;
-    let au = DS_AU[samp];
-    let av = DS_AV[samp];
-    let border = DS_BORDER[samp];
-    let lin = DS_LIN[samp];
-    for (i, n) {
-        let u = R[ub + i];
-        let v = R[vb + i];
-        if (proj) {
-            let w = R[wb + i];
-            if (w != 0.0) {
-                u /= w;
-                v /= w;
-            }
-        }
-        if (!(u > -1000000.0 && u < 1000000.0)) u = 0.0;
-        if (!(v > -1000000.0 && v < 1000000.0)) v = 0.0;
-        let t: unsigned int = 0;
-        if (!lin) {
-            let ix = (int)floor(u * ftw);
-            let iy = (int)floor(v * fth);
-            if (ix < 0 || ix >= tw) ix = d9_addr(ix, tw, au);
-            if (iy < 0 || iy >= th) iy = d9_addr(iy, th, av);
-            t = (ix < 0 || iy < 0) ? border : tex[iy * tw + ix];
-        } else {
-            let gx = u * ftw - 0.5;
-            let gy = v * fth - 0.5;
-            let x0 = (int)floor(gx);
-            let y0 = (int)floor(gy);
-            let wx = (unsigned int)((gx - (float)x0) * 256.0);
-            let wy = (unsigned int)((gy - (float)y0) * 256.0);
-            let x1 = x0 + 1;
-            let y1 = y0 + 1;
-            if (x0 < 0 || x1 >= tw || y0 < 0 || y1 >= th) {
-                x0 = d9_addr(x0, tw, au);
-                x1 = d9_addr(x1, tw, au);
-                y0 = d9_addr(y0, th, av);
-                y1 = d9_addr(y1, th, av);
-            }
-            let c00 = (x0 < 0 || y0 < 0) ? border : tex[y0 * tw + x0];
-            let c10 = (x1 < 0 || y0 < 0) ? border : tex[y0 * tw + x1];
-            let c01 = (x0 < 0 || y1 < 0) ? border : tex[y1 * tw + x0];
-            let c11 = (x1 < 0 || y1 < 0) ? border : tex[y1 * tw + x1];
-            if (c00 == c10 && c00 == c01 && c00 == c11) t = c00;
-            else {
-                let iwx = 256 - wx;
-                let iwy = 256 - wy;
-                let rb0 = ((c00 & 0xff00ff) * iwx + (c10 & 0xff00ff) * wx) >> 8;
-                let rb1 = ((c01 & 0xff00ff) * iwx + (c11 & 0xff00ff) * wx) >> 8;
-                let rbv = (((rb0 & 0xff00ff) * iwy + (rb1 & 0xff00ff) * wy) >> 8) & 0xff00ff;
-                let ag0 = (((c00 >> 8) & 0xff00ff) * iwx + ((c10 >> 8) & 0xff00ff) * wx) >> 8;
-                let ag1 = (((c01 >> 8) & 0xff00ff) * iwx + ((c11 >> 8) & 0xff00ff) * wx) >> 8;
-                let ag = (((ag0 & 0xff00ff) * iwy + (ag1 & 0xff00ff) * wy) >> 8) & 0xff00ff;
-                t = rbv | (ag << 8);
-            }
-        }
-        R[rb + i] = D9_U8[(t >> 16) & 255];
-        R[rb + D9_L + i] = D9_U8[(t >> 8) & 255];
-        R[rb + 2 * D9_L + i] = D9_U8[t & 255];
-        R[rb + 3 * D9_L + i] = D9_U8[t >> 24];
-    }
+    d9k_texld(&R[rb], D9_L, &R[ub], &R[vb], &R[wb], proj ? 1 : 0, &D9I[img].px[0], DS_W[samp], DS_H[samp], DS_AU[samp], DS_AV[samp], DS_BORDER[samp], DS_LIN[samp] ? 1 : 0, n);
 }
 
 // operations without a batched form, on D9_S0..D9_S2 -> D9_RES
@@ -5394,7 +5439,7 @@ fn d9_scalar_op(ctx: *D9Ctx, op: int) {
     }
 }
 
-// shade lanes 0..n-1 (attributes in PIXL) into OUTL
+// shade lanes 0..n-1 (attributes in pixl) into outl
 fn d9_shade_lanes(ctx: *D9Ctx, code: *[]int, n: int) {
     if (DR_PS) {
         let rv = &ctx->rv[0];
@@ -5405,23 +5450,12 @@ fn d9_shade_lanes(ctx: *D9Ctx, code: *[]int, n: int) {
             let reg = DR_PSIN[j * 2];
             let slot = DR_PSIN[j * 2 + 1];
             let b = reg >= 0 ? (D9R_TEX + reg) * 4 : (D9R_IN + (-1 - reg)) * 4;
-            for (c, 4) {
-                let d = (b + c) * D9_L;
-                let s = (slot + c) * D9_L;
-                for (i, n) rv[d + i] = pl[s + i];
-            }
+            for (c, 4) d9k_copy(&rv[(b + c) * D9_L], &pl[(slot + c) * D9_L], n);
         }
         for (i, n) ctx->lkill[i] = 0;
         d9_runb(ctx, code, n);
         let src = ((D9SH[DR_PSOBJ].ver >> 8) & 255) < 2 ? D9R_TEMP * 4 : D9R_COLOR * 4;
-        for (c, 4) {
-            let s = (src + c) * D9_L;
-            let d = c * D9_L;
-            for (i, n) {
-                let v = rv[s + i];
-                ol[d + i] = v > 0.0 ? (v < 1.0 ? v : 1.0) : 0.0;
-            }
-        }
+        for (c, 4) d9k_copysat(&ol[c * D9_L], &rv[(src + c) * D9_L], n, 1);
         return;
     }
     let na = len(DR_ATTR);
@@ -5429,10 +5463,10 @@ fn d9_shade_lanes(ctx: *D9Ctx, code: *[]int, n: int) {
         ctx->lkill[i] = 0;
         for (k, na) {
             let s = DR_ATTR[k];
-            ctx->pix[s] = ctx->pixl[s * D9_L + i];
+            ctx->pix[s] = (float)ctx->pixl[s * D9_L + i];
         }
         d9_ff_shade(ctx);
-        for (c, 4) ctx->outl[c * D9_L + i] = ctx->outc[c];
+        for (c, 4) ctx->outl[c * D9_L + i] = (float32)ctx->outc[c];
     }
 }
 
@@ -5440,17 +5474,26 @@ fn d9_shade_lanes(ctx: *D9Ctx, code: *[]int, n: int) {
 fn d9_finish_lanes(ctx: *D9Ctx, n: int) {
     let px = &D9I[DR_RT].px;
     let zimg = DR_Z;
+    let ol = &ctx->outl[0];
+    if (!DR_AT && !DR_STEN && !DR_ZW && DR_CW == 15) {
+        let over = DR_SB == 5 && DR_DB == 6 && DR_BOP == 1 && DR_SBA == 5 && DR_DBA == 6;
+        if (!DR_AB || over) {
+            d9k_finish(&(*px)[0], &ctx->lidx[0], &ctx->lkill[0], ol, D9_L, DR_AB ? 1 : 0, DR_OPAQUE ? 1 : 0, n);
+            ctx->pixels += (long)n;
+            return;
+        }
+    }
     for (i, n) {
         if (ctx->lkill[i] != 0) continue;
-        let a = ctx->outl[3 * D9_L + i];
+        let a = (float)ol[3 * D9_L + i];
         if (DR_AT && !d9_icmp(DR_AF, (int)d9_to8(a), DR_AREF)) continue;
         let p = ctx->lidx[i];
         if (DR_STEN) D9I[zimg].st[p] = (unsigned char)d9_sop(DR_SPASS, (int)D9I[zimg].st[p]);
         if (DR_ZW) D9I[zimg].z[p] = ctx->lz[i];
         if (DR_CW != 0) {
-            ctx->outc[0] = ctx->outl[i];
-            ctx->outc[1] = ctx->outl[D9_L + i];
-            ctx->outc[2] = ctx->outl[2 * D9_L + i];
+            ctx->outc[0] = (float)ol[i];
+            ctx->outc[1] = (float)ol[D9_L + i];
+            ctx->outc[2] = (float)ol[2 * D9_L + i];
             ctx->outc[3] = a;
             d9_write_color(ctx, px, p);
         }
