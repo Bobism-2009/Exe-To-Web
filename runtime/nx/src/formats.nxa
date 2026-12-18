@@ -281,6 +281,10 @@ struct NxPackage {
     pe64: bool;
     asset_paths: []string;
     asset_data: []string;
+    preload: []string;
+    cfg_args: []string;
+    cfg_env: map[string]string;
+    cfg_cwd: string;
 }
 
 fn pkg_fail(msg: string): NxPackage {
@@ -396,6 +400,34 @@ fn parse_nxp(zb: string): NxPackage {
         if (e.name.starts_with("assets/") && len(e.name) > 7) {
             p.asset_paths.push(e.name.substring(7, -1));
             p.asset_data.push(e.data);
+        } else if (e.name == "config.nxcfg" || (ends_with_ci(e.name, ".nxcfg") && e.name.index_of("/") < 0)) {
+            let cfg = json.parse(e.data);
+            if (cfg.ok()) {
+                if (cfg.has("preload") && cfg.get("preload").is_array()) {
+                    let pl = cfg.get("preload");
+                    let pi = 0;
+                    while (pi < pl.len()) {
+                        let s = pl.get(pi).as_string();
+                        if (len(s) > 0) p.preload.push(base_name(s));
+                        pi += 1;
+                    }
+                }
+                if (cfg.has("args") && cfg.get("args").is_array()) {
+                    let al = cfg.get("args");
+                    let ai = 0;
+                    while (ai < al.len()) {
+                        p.cfg_args.push(al.get(ai).as_string());
+                        ai += 1;
+                    }
+                }
+                if (cfg.has("env") && cfg.get("env").is_object()) {
+                    let ev = cfg.get("env");
+                    for (ek in ev.keys()) {
+                        p.cfg_env[ek] = ev.get(ek).as_string();
+                    }
+                }
+                p.cfg_cwd = json_str(cfg, "cwd");
+            }
         }
     }
     p.ok = true;

@@ -69,3 +69,24 @@ node tools\nxwpack.mjs -o game.nxp samples\game\game.exe samples\game\engine.dll
 ```
 
 Load `game.nxp` in `runtime/index.html` the same way as a single `.nxw`.
+
+## Custom package config (`.nxcfg`)
+
+An optional `.nxcfg` JSON file (e.g. `game.nxcfg`) can be placed in the folder passed to `--dir` or passed directly to `nxwpack.mjs`. It is stored as `config.nxcfg` inside the `.nxp` and applied automatically at startup:
+
+```json
+{
+  "preload": ["special.dll", "mods/patch.dll"],
+  "args": ["--windowed"],
+  "env": { "MY_VAR": "1" },
+  "cwd": "data"
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `preload` | Extra DLLs to convert, bundle into `modules/`, and automatically load (`DllMain`) before the entry EXE starts |
+| `args` | Default command-line arguments when none are passed |
+| `env` | Environment variables to set before startup |
+| `cwd` | Working directory relative to `C:\app\` |
+

@@ -55,7 +55,7 @@ function collectFromDir(dir) {
         continue;
       }
       const ext = extname(name).toLowerCase();
-      if ([".exe", ".dll", ".mfx", ".sft", ".nxw", ".nxd"].includes(ext)) files.push(p);
+      if ([".exe", ".dll", ".mfx", ".sft", ".nxw", ".nxd", ".nxcfg"].includes(ext)) files.push(p);
     }
   };
   visit(dir, 0);
@@ -98,8 +98,42 @@ function main(argv) {
   const modules = [];
   const zipEntries = [];
   let entry = null;
+  let cfgPath = null;
+  let cfgObj = null;
 
+  // Pull out any .nxcfg config file(s) and auto-add preload DLLs they reference.
+  const peInputs = [];
   for (const input of inputs) {
+    if (extname(input).toLowerCase() === ".nxcfg") {
+      cfgPath = resolve(input);
+      const raw = readFileSync(cfgPath, "utf8");
+      try {
+        cfgObj = JSON.parse(raw);
+      } catch (e) {
+        throw new Error(`Invalid JSON in ${input}: ${e.message}`);
+      }
+      continue;
+    }
+    peInputs.push(input);
+  }
+  if (cfgObj && Array.isArray(cfgObj.preload)) {
+    const cfgDir = dirname(cfgPath);
+    for (const rel of cfgObj.preload) {
+      if (typeof rel !== "string" || !rel.trim()) continue;
+      const cand = resolve(cfgDir, rel);
+      const candDir = dir ? resolve(dir, rel) : null;
+      const found = existsSync(cand) ? cand : (candDir && existsSync(candDir) ? candDir : null);
+      if (found) {
+        const k = found.toLowerCase();
+        if (!seen.has(k)) {
+          seen.add(k);
+          peInputs.push(found);
+        }
+      }
+    }
+  }
+
+  for (const input of peInputs) {
     const ext = extname(input).toLowerCase();
     let nxwPath = input;
     let moduleFile;
@@ -132,6 +166,12 @@ function main(argv) {
     name: "package.json",
     data: new TextEncoder().encode(JSON.stringify(pkg, null, 2)),
   });
+  if (cfgPath && cfgObj) {
+    zipEntries.push({
+      name: "config.nxcfg",
+      data: new TextEncoder().encode(JSON.stringify(cfgObj, null, 2)),
+    });
+  }
 
   // Optional assets: --dir/assets plus top-level SaveData/ and Mods/
   if (dir) {

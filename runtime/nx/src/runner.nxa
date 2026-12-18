@@ -12,7 +12,7 @@ fn run_start(data: string, file_name: string, args: []string): bool {
         host_print("error: " + pkg.err + "\n");
         return false;
     }
-    PROGRAM_ARGS = args;
+    PROGRAM_ARGS = len(args) > 0 ? args : pkg.cfg_args;
     gui_reset();
     if (!load_package(pkg)) {
         host_print("error: " + LOAD_ERR + "\n");
