@@ -161,7 +161,18 @@ static bool decode_one(Dec d0, Ins& ins) {
         ins.sz = (d.rex & 8) ? 8 : 4;
         return finish();
     }
-    // test al, imm8 / test eax, imm32
+    // test al, imm8 / test eax, imm32 / cmp al, imm8
+    if (!d.is64 && (op == 0xa8 || op == 0x3c)) {
+        uint8_t b = d.fetch();
+        if (!d.ok) return false;
+        ins.kind = op == 0xa8 ? K_TEST : K_ALU;
+        ins.alu = op == 0xa8 ? 0 : 7;
+        ins.imm = 1;
+        ins.rd = 0;
+        ins.val = b;
+        ins.sz = 1;
+        return finish();
+    }
     if (op == 0xa9) {
         int32_t v;
         if (!d.imm32(v)) return false;
@@ -330,6 +341,40 @@ static bool decode_one(Dec d0, Ins& ins) {
             if (ismem) { ins.memsrc = 1; }
             else ins.rs = rmreg;
         }
+        return finish();
+    }
+    // 8-bit TEST (84) and CMP (38/3A) — read-only + flags, safe for all 8-bit regs.
+    if (!d.is64 && (op == 0x84 || op == 0x38 || op == 0x3a)) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        ins.kind = op == 0x84 ? K_TEST : K_ALU;
+        ins.alu = op == 0x84 ? 0 : 7;
+        ins.sz = 1;
+        ins.ea = ea;
+        if (op == 0x3a) {
+            ins.rd = regf;
+            if (ismem) ins.memsrc = 1; else ins.rs = rmreg;
+        } else {
+            ins.rs = regf;
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+        }
+        return finish();
+    }
+    // 8-bit TEST r/m8, imm8 (F6 /0) and CMP r/m8, imm8 (80 /7)
+    if (!d.is64 && (op == 0xf6 || op == 0x80)) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        if (op == 0xf6 && regf != 0) return false;
+        if (op == 0x80 && regf != 7) return false;
+        uint8_t b = d.fetch();
+        if (!d.ok) return false;
+        ins.kind = op == 0xf6 ? K_TEST : K_ALU;
+        ins.alu = op == 0xf6 ? 0 : 7;
+        ins.imm = 1;
+        ins.val = b;
+        ins.sz = 1;
+        ins.ea = ea;
+        if (ismem) ins.memdst = 1; else ins.rd = rmreg;
         return finish();
     }
     // mov r/m8, r8 / mov r8, r/m8 — AL..BL only (no AH..BH).

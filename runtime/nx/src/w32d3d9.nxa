@@ -1130,30 +1130,34 @@ fn d9_swap_vt(): unsigned long {
 
 // Objects that belong to a container forward their reference count to it.
 fn d9_refobj(s: unsigned long): unsigned long {
-    if (DX.has(s) && DX[s].kind == DX_SURF9 && DX[s].owner != 0 && DX.has(DX[s].owner)) return DX[s].owner;
-    if (DX.has(s) && DX[s].kind == DX_SWAP9 && DX[s].owner != 0 && DX.has(DX[s].owner)) return DX[s].owner;
+    if (!DX.has(s)) return s;
+    let o = &DX[s];
+    if ((o->kind == DX_SURF9 || o->kind == DX_SWAP9) && o->owner != 0 && DX.has(o->owner)) return o->owner;
     return s;
 }
 
 fn d9_addref(s: unsigned long): unsigned long {
     let o = d9_refobj(s);
     if (!DX.has(o)) return 1;
-    DX[o].ref += 1;
-    return (unsigned long)DX[o].ref;
+    let p = &DX[o];
+    p->ref += 1;
+    return (unsigned long)p->ref;
 }
 
 fn d9_release(s: unsigned long): unsigned long {
     let o = d9_refobj(s);
     if (!DX.has(o)) return 0;
-    DX[o].ref -= 1;
-    if (DX[o].ref > 0) return (unsigned long)DX[o].ref;
-    DX[o].ref = 0;
+    let p = &DX[o];
+    p->ref -= 1;
+    if (p->ref > 0) return (unsigned long)p->ref;
+    p->ref = 0;
     d9_destroy(o);
     return 0;
 }
 
 // Common IUnknown handling; true when the call was one of them.
 fn d9_unknown(idx: int, ret: *unsigned long): bool {
+    if (idx > 2) return false;
     let s = dx_self();
     if (idx == 0) {
         let outp = arg(2);

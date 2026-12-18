@@ -338,7 +338,7 @@ static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
             } else if (it.imm && it.rs >= 0 && vreg(it.rs) < 0) return 0;
             continue;
         }
-        if (it.kind == K_MOV8 || it.kind == K_SETCC) {
+        if (it.kind == K_MOV8 || it.kind == K_SETCC || it.sz == 1) {
             // 8-bit high regs AH/CH/DH/BH map to EAX..EBX
             if (it.rd >= 0 && it.rd < 8 && vreg(it.rd & 3) < 0) return 0;
             if (it.rs >= 0 && it.rs < 8 && vreg(it.rs & 3) < 0) return 0;
@@ -452,12 +452,12 @@ static void w_merge(W& w, int clear) {
     w.u8(0x72); w.set(V_FLAGS);
 }
 
-static int64_t w_sign(int sz) { return sz == 8 ? (int64_t)(1ULL << 63) : (int64_t)0x80000000LL; }
+static int64_t w_sign(int sz) { return sz == 8 ? (int64_t)(1ULL << 63) : sz == 1 ? (int64_t)0x80LL : (int64_t)0x80000000LL; }
 
 static void w_logic_flags(W& w, int sz) {
     w.i32c(0); w.set(V_ACC);
     w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
-    int sh = sz == 8 ? 63 : 31;
+    int sh = sz == 8 ? 63 : sz == 1 ? 7 : 31;
     w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
     w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
     w_merge(w, 0x8d5);
@@ -472,7 +472,7 @@ static void w_arith_flags(W& w, int sz, int sub, int keep_cf) {
         w_or_bit(w, 1);
     }
     w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
-    int sh = sz == 8 ? 63 : 31;
+    int sh = sz == 8 ? 63 : sz == 1 ? 7 : 31;
     w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
     w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
     w.get(V_TMP); w.get(V_TMP2); w.u8(0x85); w.get(V_RES); w.u8(0x85); w.i64c(0x10); w.u8(0x83); w.u8(0x50); w.u8(0x45); w_or_bit(w, 0x10);
@@ -841,6 +841,44 @@ static bool w_ins(W& w, const Ins& ins) {
         }
         w.get(V_RES); w.set(vd);
         w.u8(0x0b);
+        return true;
+    }
+    // 8-bit TEST (K_TEST) and 8-bit CMP (K_ALU, alu == 7): read-only + flags.
+    if ((ins.kind == K_TEST || (ins.kind == K_ALU && ins.alu == 7)) && ins.sz == 1) {
+        auto load8 = [&](int dst, int greg, int mem) -> bool {
+            if (mem) {
+                if (!w_addr(w, ins.ea, 1, ins.ip)) return false;
+                w.get(V_ACC); w.memop(0x2d); w.u8(0xad); // i32.load8_u -> i64
+                w.set(dst);
+                return true;
+            }
+            if (!w_get8(w, greg)) return false;
+            w.get(V_RES); w.set(dst);
+            return true;
+        };
+        if (ins.imm) {
+            if (!load8(V_TMP, ins.rd, ins.memdst)) return false;
+            w.i64c((int64_t)(ins.val & 0xff)); w.set(V_TMP2);
+        } else if (ins.memdst) {
+            if (!load8(V_TMP, 0, 1)) return false;
+            if (!load8(V_TMP2, ins.rs, 0)) return false;
+        } else if (ins.memsrc) {
+            if (!load8(V_TMP, ins.rd, 0)) return false;
+            if (!load8(V_TMP2, 0, 1)) return false;
+        } else {
+            if (!load8(V_TMP, ins.rd, 0)) return false;
+            if (!load8(V_TMP2, ins.rs, 0)) return false;
+        }
+        if (ins.kind == K_TEST) {
+            w.get(V_TMP); w.get(V_TMP2); w.u8(0x83); // i64.and
+            w.set(V_RES);
+            w_logic_flags(w, 1);
+        } else {
+            w.get(V_TMP); w.get(V_TMP2); w.u8(0x7d); // i64.sub
+            w.i64c(0xff); w.u8(0x83);                // & 0xff
+            w.set(V_RES);
+            w_arith_flags(w, 1, 1, 0);
+        }
         return true;
     }
     if (ins.kind == K_TEST || ins.kind == K_ALU) {
