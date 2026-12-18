@@ -514,7 +514,15 @@ static bool decode_one(Dec d0, Ins& ins) {
             if (ismem) ins.memdst = 1; else ins.rd = rmreg;
             return finish();
         }
-        // FF /6 push r/m — safe. Indirect call/jmp stay interpreted for now.
+        // FF /2 call, /4 jmp, /6 push — indirect (target loaded before push).
+        if (regf == 2 || regf == 4) {
+            ins.kind = regf == 2 ? K_CALL : K_JMP;
+            ins.sz = d.is64 ? 8 : 4;
+            ins.imm = 1;
+            if (ismem) { ins.memsrc = 1; ins.ea = ea; }
+            else ins.rs = rmreg;
+            return finish();
+        }
         if (regf == 6) {
             ins.kind = K_PUSH;
             ins.sz = d.is64 ? 8 : 4;
