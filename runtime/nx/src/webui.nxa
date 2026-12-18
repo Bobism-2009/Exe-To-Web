@@ -330,7 +330,7 @@ static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
         if (lastk == K_CALL || lastk == K_RET) return 0;
     } else {
         int transfer = lastk == K_JMP || lastk == K_JCC || lastk == K_CALL || lastk == K_RET;
-        if ((int)ins.size() < (transfer ? 3 : 4)) return 0;
+        if ((int)ins.size() < (transfer ? 2 : 4)) return 0;
     }
     for (auto& it : ins) {
         if (w_uses(it, 10) || w_uses(it, 11)) return 0;
@@ -447,12 +447,13 @@ static bool w_addr(W& w, const EA& ea, int sz, uint64_t ip) {
 
 static void w_load_addr(W& w, int sz) {
     w.get(V_ACC);
-    w.memop(sz == 8 ? 0x29 : 0x35);
+    if (sz == 2) { w.memop(0x2f); w.u8(0xad); }
+    else w.memop(sz == 8 ? 0x29 : 0x35);
 }
 
 static void w_store_addr(W& w, int sz) {
     w.get(V_ACC); w.get(V_RES);
-    w.memop(sz == 8 ? 0x37 : 0x3e);
+    w.memop(sz == 8 ? 0x37 : sz == 2 ? 0x3d : 0x3e);
 }
 
 static bool w_read(W& w, int dst, int greg, int mem, const EA& ea, int sz, uint64_t ip, bool narrow) {
@@ -465,7 +466,8 @@ static bool w_read(W& w, int dst, int greg, int mem, const EA& ea, int sz, uint6
     int v = vreg(greg);
     if (v < 0) return false;
     w.get(v);
-    if (narrow && sz == 4) { w.u8(0xa7); w.u8(0xad); }
+    if (sz == 2) { w.i64c(0xffff); w.u8(0x83); }
+    else if (narrow && sz == 4) { w.u8(0xa7); w.u8(0xad); }
     w.set(dst);
     return true;
 }
@@ -482,12 +484,12 @@ static void w_merge(W& w, int clear) {
     w.u8(0x72); w.set(V_FLAGS);
 }
 
-static int64_t w_sign(int sz) { return sz == 8 ? (int64_t)(1ULL << 63) : sz == 1 ? (int64_t)0x80LL : (int64_t)0x80000000LL; }
+static int64_t w_sign(int sz) { return sz == 8 ? (int64_t)(1ULL << 63) : sz == 2 ? (int64_t)0x8000LL : sz == 1 ? (int64_t)0x80LL : (int64_t)0x80000000LL; }
 
 static void w_logic_flags(W& w, int sz) {
     w.i32c(0); w.set(V_ACC);
     w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
-    int sh = sz == 8 ? 63 : sz == 1 ? 7 : 31;
+    int sh = sz == 8 ? 63 : sz == 2 ? 15 : sz == 1 ? 7 : 31;
     w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
     w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
     w_merge(w, 0x8d5);
@@ -502,7 +504,7 @@ static void w_arith_flags(W& w, int sz, int sub, int keep_cf) {
         w_or_bit(w, 1);
     }
     w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
-    int sh = sz == 8 ? 63 : sz == 1 ? 7 : 31;
+    int sh = sz == 8 ? 63 : sz == 2 ? 15 : sz == 1 ? 7 : 31;
     w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
     w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
     w.get(V_TMP); w.get(V_TMP2); w.u8(0x85); w.get(V_RES); w.u8(0x85); w.i64c(0x10); w.u8(0x83); w.u8(0x50); w.u8(0x45); w_or_bit(w, 0x10);
@@ -518,10 +520,12 @@ static void w_arith_flags(W& w, int sz, int sub, int keep_cf) {
 }
 
 static void w_compute(W& w, int alu, int sz) {
-    if (sz == 4) {
+    if (sz == 4 || sz == 2) {
         w.get(V_TMP); w.u8(0xa7); w.get(V_TMP2); w.u8(0xa7);
         uint8_t op = alu == 0 ? 0x6a : alu == 1 ? 0x72 : alu == 4 ? 0x71 : alu == 5 ? 0x6b : alu == 6 ? 0x73 : 0x6b;
-        w.u8(op); w.u8(0xad);
+        w.u8(op);
+        if (sz == 2) { w.i32c(0xffff); w.u8(0x71); }
+        w.u8(0xad);
     } else {
         w.get(V_TMP); w.get(V_TMP2);
         uint8_t op = alu == 0 ? 0x7c : alu == 1 ? 0x84 : alu == 4 ? 0x83 : alu == 5 ? 0x7d : alu == 6 ? 0x85 : 0x7d;
@@ -532,6 +536,12 @@ static void w_compute(W& w, int alu, int sz) {
 
 static void w_write_reg(W& w, int rd, int sz) {
     int v = vreg(rd);
+    if (sz == 2) {
+        w.get(v); w.i64c((int64_t)0xffff0000ULL); w.u8(0x83);
+        w.get(V_RES); w.i64c(0xffff); w.u8(0x83); w.u8(0x84);
+        w.set(v);
+        return;
+    }
     w.get(V_RES);
     if (sz == 4) { w.u8(0xa7); w.u8(0xad); }
     w.set(v);
@@ -593,7 +603,7 @@ static bool w_set8(W& w, int r) {
 }
 
 static bool w_ins(W& w, const Ins& ins) {
-    int sz = ins.sz == 8 ? 8 : 4;
+    int sz = ins.sz == 8 ? 8 : ins.sz == 2 ? 2 : 4;
     if (ins.kind == K_NOP) return true;
     if (ins.kind == K_LEAVE) {
         int vb = vreg(5), vs = vreg(4);
@@ -718,7 +728,7 @@ static bool w_ins(W& w, const Ins& ins) {
         int64_t sign = w_sign(sz);
         w.i32c(0); w.set(V_ACC);
         w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
-        int sh = sz == 8 ? 63 : 31;
+        int sh = sz == 8 ? 63 : sz == 2 ? 15 : 31;
         w.get(V_RES); w.i64c(sh); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
         w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
         if (ins.kind == K_INC) {
@@ -1069,6 +1079,21 @@ static bool w_ins(W& w, const Ins& ins) {
             w.u8(0x04); w.u8(0x40); w.i32c(0x4000); w.set(V_ACC); w.u8(0x0b);
             w.get(V_FSW); w.i32c(~0x4500); w.u8(0x71);
             w.get(V_ACC); w.u8(0x72); w.set(V_FSW);
+            if (ins.imm >= 1) fpu_pop();
+            if (ins.imm >= 2) fpu_pop();
+            return true;
+        }
+        if (op == 18) { // FCOMI / FUCOMI / FCOMIP / FUCOMIP -> EFLAGS (ZF=0x40, PF=0x04, CF=0x01)
+            fpu_load_st(0); w.set(V_FTMP);
+            fpu_load_st(ins.rs); w.set(V_FTMP2);
+            w.i32c(0x45); w.set(V_ACC);
+            w.get(V_FTMP); w.get(V_FTMP2); w.u8(0x64); // f64.gt
+            w.u8(0x04); w.u8(0x40); w.i32c(0); w.set(V_ACC); w.u8(0x0b);
+            w.get(V_FTMP); w.get(V_FTMP2); w.u8(0x63); // f64.lt
+            w.u8(0x04); w.u8(0x40); w.i32c(1); w.set(V_ACC); w.u8(0x0b);
+            w.get(V_FTMP); w.get(V_FTMP2); w.u8(0x61); // f64.eq
+            w.u8(0x04); w.u8(0x40); w.i32c(0x40); w.set(V_ACC); w.u8(0x0b);
+            w_merge(w, 0x8d5);
             if (ins.imm) fpu_pop();
             return true;
         }
@@ -1084,6 +1109,20 @@ static bool w_ins(W& w, const Ins& ins) {
                 w.memop(0x37);          // i64.store
             }
             fpu_pop();
+            return true;
+        }
+        if (op == 19) { // FLDCW m16
+            if (!w_addr(w, ins.ea, 2, ins.ip)) return false;
+            w.get(P_IO);
+            w.get(V_ACC); w.memop(0x2f); // i32.load16_u
+            w.u8(0x3b); w.leb(0); w.leb(44); // i32.store16 at P_IO+44
+            return true;
+        }
+        if (op == 20) { // FNSTCW m16
+            if (!w_addr(w, ins.ea, 2, ins.ip)) return false;
+            w.get(V_ACC);
+            w.get(P_IO); w.u8(0x2f); w.leb(0); w.leb(44); // i32.load16_u at P_IO+44
+            w.memop(0x3b); // i32.store16
             return true;
         }
         if (op == 16) { // FNSTSW AX
@@ -1211,6 +1250,29 @@ static bool w_ins(W& w, const Ins& ins) {
         return true;
     }
     if (ins.kind == K_TEST || ins.kind == K_ALU) {
+        if (ins.kind == K_ALU && !W64 && ins.alu == 17) { // SAHF
+            int va = vreg(0);
+            if (va < 0) return false;
+            w.get(va); w.i64c(8); w.u8(0x88); w.u8(0xa7); w.i32c(0xd5); w.u8(0x71);
+            w.set(V_ACC);
+            w_merge(w, 0xd5);
+            return true;
+        }
+        if (ins.kind == K_TEST && ins.alu == 1) { // 32-bit BT r/m32, r32 / imm8
+            if (!w_read(w, V_TMP, ins.rd, ins.memdst, ins.ea, 4, ins.ip, true)) return false;
+            if (ins.imm) { w.i64c((int64_t)(ins.val & 31)); w.set(V_TMP2); }
+            else {
+                int vs = vreg(ins.rs);
+                if (vs < 0) return false;
+                w.get(vs); w.i64c(31); w.u8(0x83); w.set(V_TMP2);
+            }
+            w.get(V_TMP); w.u8(0xa7); w.get(V_TMP2); w.u8(0xa7);
+            w.u8(0x76); // i32.shr_u
+            w.i32c(1); w.u8(0x71);
+            w.set(V_ACC);
+            w_merge(w, 1);
+            return true;
+        }
         if (ins.kind == K_ALU && !W64 && ins.alu >= 13 && ins.alu <= 16) {
             // 32-bit one-operand MUL (13), IMUL (14), DIV (15), IDIV (16)
             if (!w_read(w, V_TMP2, ins.rd, ins.memdst, ins.ea, 4, ins.ip, false)) return false;
@@ -1602,8 +1664,8 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
         w.get(P_IO);
         w.get(V_FTOP); w.i32c(7); w.u8(0x71);
         w.get(V_FSW); w.i32c(16); w.u8(0x74);
-        w.u8(0x72); w.u8(0xad);
-        w.u8(0x37); w.leb(0); w.leb(40);
+        w.u8(0x72);
+        w.u8(0x36); w.leb(0); w.leb(40);
     }
     w.get(P_IO); w.get(V_FLAGS); w.u8(0xad); w.u8(0x37); w.leb(0); w.leb(8);
     w.get(P_IO); w.get(V_STEPS); w.u8(0x37); w.leb(0); w.leb(16);

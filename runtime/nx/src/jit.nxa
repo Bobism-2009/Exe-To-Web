@@ -152,9 +152,60 @@ static bool decode_one(Dec d0, Ins& ins) {
             if (ismem) ins.memdst = 1; else ins.rd = rmreg;
             return finish();
         }
+        if (op == 0x01 || op == 0x03 || op == 0x09 || op == 0x0b || op == 0x21 || op == 0x23 || op == 0x29 || op == 0x2b || op == 0x31 || op == 0x33 || op == 0x39 || op == 0x3b || op == 0x85) {
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            ins.kind = op == 0x85 ? K_TEST : K_ALU;
+            ins.alu = op == 0x85 ? 0 : ((op >> 3) & 7);
+            ins.sz = 2; ins.ea = ea;
+            if (op != 0x85 && (op & 2) != 0) {
+                ins.rd = regf;
+                if (ismem) ins.memsrc = 1; else ins.rs = rmreg;
+            } else {
+                ins.rs = regf;
+                if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            }
+            return finish();
+        }
+        if (op == 0x05 || op == 0x0d || op == 0x25 || op == 0x2d || op == 0x35 || op == 0x3d || op == 0xa9) {
+            uint8_t b0 = d.fetch(), b1 = d.fetch();
+            if (!d.ok) return false;
+            ins.kind = op == 0xa9 ? K_TEST : K_ALU;
+            ins.alu = op == 0xa9 ? 0 : ((op >> 3) & 7);
+            ins.imm = 1; ins.rd = 0; ins.sz = 2;
+            ins.val = (uint64_t)(b0 | ((uint32_t)b1 << 8));
+            return finish();
+        }
+        if (op == 0x81 || op == 0x83 || op == 0xf7) {
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            if (op == 0xf7 && regf != 0) return false;
+            if (op != 0xf7 && (regf == 2 || regf == 3)) return false;
+            uint16_t iv = 0;
+            if (op == 0x83) { uint8_t b = d.fetch(); if (!d.ok) return false; iv = (uint16_t)(int16_t)(int8_t)b; }
+            else { uint8_t b0 = d.fetch(), b1 = d.fetch(); if (!d.ok) return false; iv = (uint16_t)(b0 | ((uint32_t)b1 << 8)); }
+            ins.kind = op == 0xf7 ? K_TEST : K_ALU;
+            ins.alu = op == 0xf7 ? 0 : regf;
+            ins.imm = 1; ins.sz = 2; ins.ea = ea; ins.val = iv;
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            return finish();
+        }
+        if (!d.is64 && op >= 0xb8 && op <= 0xbf) {
+            uint8_t b0 = d.fetch(), b1 = d.fetch();
+            if (!d.ok) return false;
+            ins.kind = K_MOV16; ins.sz = 2; ins.imm = 1; ins.rd = op & 7;
+            ins.val = (uint64_t)(b0 | ((uint32_t)b1 << 8));
+            return finish();
+        }
+        if (!d.is64 && op >= 0x40 && op <= 0x4f) {
+            ins.kind = op >= 0x48 ? K_DEC : K_INC;
+            ins.rd = op & 7; ins.sz = 2;
+            return finish();
+        }
         return false;
     }
-    if (op == 0x90 && d.rex == 0) { ins.kind = K_NOP; return finish(); }
+    if ((op == 0x90 && d.rex == 0) || (!d.is64 && op == 0x9b)) { ins.kind = K_NOP; return finish(); }
+    if (!d.is64 && op == 0x9e) { ins.kind = K_ALU; ins.alu = 17; ins.sz = 4; return finish(); } // SAHF
     if (!d.is64 && op >= 0x91 && op <= 0x97) {
         ins.kind = K_XCHG; ins.rd = op & 7; ins.rs = 0; ins.sz = 4;
         return finish();
@@ -353,6 +404,21 @@ static bool decode_one(Dec d0, Ins& ins) {
             else ins.rd = rmreg;
             return finish();
         }
+        if (!d.is64 && (s == 0xa3 || s == 0xba)) { // BT r/m32, r32 / imm8
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            if (s == 0xba) {
+                if (regf != 4) return false;
+                uint8_t b = d.fetch();
+                if (!d.ok) return false;
+                ins.kind = K_TEST; ins.alu = 1; ins.imm = 1; ins.sz = 4; ins.val = b & 31; ins.ea = ea;
+                if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+                return finish();
+            }
+            if (ismem) return false;
+            ins.kind = K_TEST; ins.alu = 1; ins.sz = 4; ins.rd = rmreg; ins.rs = regf;
+            return finish();
+        }
         if (s == 0x1f || s == 0x1e) { // multi-byte NOP
             EA ea; int regf = 0, rmreg = 0, ismem = 0;
             if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
@@ -461,6 +527,21 @@ static bool decode_one(Dec d0, Ins& ins) {
             ins.rd = regf;
             if (ismem) ins.memsrc = 1; else ins.rs = rmreg;
         }
+        return finish();
+    }
+    // test r/m8, imm8 (F6 /0)
+    if (!d.is64 && op == 0xf6) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        if (regf != 0) return false;
+        uint8_t b = d.fetch();
+        if (!d.ok) return false;
+        ins.kind = K_TEST;
+        ins.imm = 1;
+        ins.val = b;
+        ins.sz = 1;
+        ins.ea = ea;
+        if (ismem) ins.memdst = 1; else ins.rd = rmreg;
         return finish();
     }
     // test r/m32, imm32 (/0); NOT (/2); NEG (/3)
@@ -610,6 +691,8 @@ static bool decode_one(Dec d0, Ins& ins) {
                 ins.sz = op == 0xd9 ? 4 : 8;
                 if (regf == 0) { ins.alu = 0; ins.memsrc = 1; return finish(); }
                 if (regf == 2 || regf == 3) { ins.alu = regf; ins.memdst = 1; return finish(); }
+                if (op == 0xd9 && regf == 5) { ins.alu = 19; ins.sz = 2; ins.memsrc = 1; return finish(); } // FLDCW m16
+                if (op == 0xd9 && regf == 7) { ins.alu = 20; ins.sz = 2; ins.memdst = 1; return finish(); } // FNSTCW m16
                 return false;
             }
             if ((op == 0xdb || op == 0xdf) && regf == 0) {
@@ -638,6 +721,10 @@ static bool decode_one(Dec d0, Ins& ins) {
             if (regf == 5 && rmreg == 6) { ins.alu = 13; return finish(); } // FLDZ
             return false;
         }
+        if (op == 0xdb) {
+            if (regf == 5 || regf == 6) { ins.alu = 18; ins.rs = rmreg; ins.imm = 0; return finish(); } // FUCOMI/FCOMI
+            return false;
+        }
         if (op == 0xdc) {
             if (regf == 2 || regf == 3) return false;
             // DC C0..FF: ST(i) = ST(i) op ST(0); note DC E0..EF is FSUBR/FSUB swapped vs D8
@@ -647,18 +734,21 @@ static bool decode_one(Dec d0, Ins& ins) {
         }
         if (op == 0xdd) {
             if (regf == 2 || regf == 3) { ins.alu = regf; ins.rd = rmreg; return finish(); } // FST/FSTP ST(i)
+            if (regf == 4 || regf == 5) { ins.alu = 15; ins.rs = rmreg; ins.imm = regf == 5 ? 1 : 0; return finish(); } // FUCOM/FUCOMP
             return false;
         }
         if (op == 0xde) {
+            if (regf == 3 && rmreg == 1) { ins.alu = 15; ins.rs = 1; ins.imm = 2; return finish(); } // FCOMPP
             if (regf == 2 || regf == 3) return false;
             // DE C0..FF: FADDP/FMULP/FSUBRP/FSUBP/FDIVRP/FDIVP ST(i), ST(0) + pop
             ins.alu = regf == 0 ? 4 : regf == 1 ? 5 : regf == 4 ? 7 : regf == 5 ? 6 : regf == 6 ? 9 : 8;
             ins.rd = rmreg; ins.rs = 0; ins.imm = 1;
             return finish();
         }
-        if (op == 0xdf && regf == 4 && rmreg == 0) {
-            ins.alu = 16; // FNSTSW AX
-            return finish();
+        if (op == 0xdf) {
+            if (regf == 4 && rmreg == 0) { ins.alu = 16; return finish(); } // FNSTSW AX
+            if (regf == 5 || regf == 6) { ins.alu = 18; ins.rs = rmreg; ins.imm = 1; return finish(); } // FUCOMIP/FCOMIP
+            return false;
         }
         return false;
     }
@@ -687,7 +777,7 @@ fn jit_exec(limit: long): int {
     JIT_IO[2] = (unsigned long)STEPS;
     JIT_IO[3] = (unsigned long)limit;
     JIT_IO[4] = nx_fpu_ptr(FPU_R);
-    JIT_IO[5] = (unsigned long)(FPU_TOP & 7) | ((unsigned long)(FPU_SW & 0xffff) << 16);
+    JIT_IO[5] = (unsigned long)(FPU_TOP & 7) | ((unsigned long)(FPU_SW & 0xffff) << 16) | ((unsigned long)(FPU_CW & 0xffff) << 32);
     let n = nx_jit_exec(&R[0], &JIT_IO[0], MEM, MEM_BASE, MEM_SIZE, X64 ? 1 : 0);
     if (n == 0) return 0;
     RIP = JIT_IO[0] & AMASK;
@@ -695,5 +785,6 @@ fn jit_exec(limit: long): int {
     STEPS = (long)JIT_IO[2];
     FPU_TOP = (int)(JIT_IO[5] & 7);
     FPU_SW = (int)((JIT_IO[5] >> 16) & 0xffff);
+    FPU_CW = (int)((JIT_IO[5] >> 32) & 0xffff);
     return 1;
 }

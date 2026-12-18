@@ -8,12 +8,16 @@ inline_cpp! {
 __attribute__((noinline)) static void exec__exec_0f(int);
 }
 
+let CPU_BRANCHED: bool = false;
+
 fn branch_to(t: unsigned long) {
     RIP = t & AMASK;
+    CPU_BRANCHED = true;
 }
 
 fn rel_branch(disp: unsigned long) {
     RIP = (RIP + disp) & AMASK;
+    CPU_BRANCHED = true;
 }
 
 fn cpu_step() {

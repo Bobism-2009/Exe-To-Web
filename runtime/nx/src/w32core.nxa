@@ -669,14 +669,14 @@ fn run_slice(budget: long) {
         } else if (try_jit) {
             if (jit_exec(end) == 0) {
                 try_jit = false;
-                let b_rip = RIP;
+                CPU_BRANCHED = false;
                 cpu_step_guarded();
-                if (RIP < b_rip || RIP - b_rip > 15) try_jit = jit;
+                if (CPU_BRANCHED) try_jit = jit;
             }
         } else {
-            let b_rip = RIP;
+            CPU_BRANCHED = false;
             cpu_step_guarded();
-            if (RIP < b_rip || RIP - b_rip > 15) try_jit = jit;
+            if (CPU_BRANCHED) try_jit = jit;
         }
     }
 }
@@ -826,14 +826,14 @@ fn call_guest(fn_addr: unsigned long, args: []unsigned long): unsigned long {
         } else if (try_jit) {
             if (jit_exec(next_f) == 0) {
                 try_jit = false;
-                let b_rip = RIP;
+                CPU_BRANCHED = false;
                 cpu_step_guarded();
-                if (RIP < b_rip || RIP - b_rip > 15) try_jit = jit;
+                if (CPU_BRANCHED) try_jit = jit;
             }
         } else {
-            let b_rip = RIP;
+            CPU_BRANCHED = false;
             cpu_step_guarded();
-            if (RIP < b_rip || RIP - b_rip > 15) try_jit = jit;
+            if (CPU_BRANCHED) try_jit = jit;
         }
         if (STEPS >= next_f) {
             next_f = STEPS + 65536;
