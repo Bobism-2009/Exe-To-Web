@@ -583,29 +583,31 @@ fn dispatch_stub() {
         SWITCH_REQ = true;
         return;
     }
-    if (!STUBS.has(a)) {
+    let idx = (int)((a - STUB_BASE) >> 4);
+    if (((a - STUB_BASE) & 15) != 0 || idx < 0 || idx >= len(STUB_ARR) || STUB_ARR[idx].api == -2) {
         CPU_STOP = STOP_BADOP;
         CPU_MSG = "jump into the import stub area at 0x" + hex(a) + " (return address 0x" + hex(rdptr(R[4])) + ")";
         return;
     }
-    let st = STUBS[a];
+    let st = &STUB_ARR[idx];
     API_ACTION = ACT_RET;
     API_SET_HI = false;
     let v: unsigned long = 0;
     let nargs = 0;
-    if (st.api >= 0) {
-        if (API_TRACE) con_log("[api] " + st.dll + "!" + st.name);
-        API_FN = st.name;
-        API_P = API_LIST[st.api].p;
-        v = API_LIST[st.api].f();
-        nargs = API_LIST[st.api].nargs;
+    if (st->api >= 0) {
+        if (API_TRACE) con_log("[api] " + st->dll + "!" + st->name);
+        API_FN = st->name;
+        let ai = st->api;
+        API_P = API_LIST[ai].p;
+        v = API_LIST[ai].f();
+        nargs = API_LIST[ai].nargs;
     } else {
-        let k = lower(st.dll) + "!" + st.name;
+        let k = lower(st->dll) + "!" + st->name;
         if (!API_WARNED.has(k)) {
             API_WARNED[k] = true;
-            con_log("[stub] " + st.dll + "!" + st.name + " is not implemented");
+            con_log("[stub] " + st->dll + "!" + st->name + " is not implemented");
         }
-        v = stub_success(st.name);
+        v = stub_success(st->name);
     }
     if (API_ACTION == ACT_BLOCK) {
         THREADS[CUR_THREAD].wait_started = true;

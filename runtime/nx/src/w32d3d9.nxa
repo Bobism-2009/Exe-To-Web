@@ -1250,8 +1250,9 @@ fn d9_new_surface(img: int, owner: unsigned long, level: int): unsigned long {
 
 fn d9_surf_img(s: unsigned long): int {
     if (!DX.has(s)) return 0;
-    if (DX[s].kind == DX_SURF9) return DX[s].img;
-    if (DX[s].kind == DX_TEX9 && len(DX[s].lv) > 0 && DX.has(DX[s].lv[0])) return DX[DX[s].lv[0]].img;
+    let o = &DX[s];
+    if (o->kind == DX_SURF9) return o->img;
+    if (o->kind == DX_TEX9 && len(o->lv) > 0 && DX.has(o->lv[0])) return DX[o->lv[0]].img;
     return 0;
 }
 

@@ -36,6 +36,7 @@ let RET_MARK: unsigned long = 0;
 let STACK_TOP: unsigned long = 0;
 let HEAP_START: unsigned long = 0;
 let STUBS: map[unsigned long]StubInfo;
+let STUB_ARR: []StubInfo;
 let LOAD_ERR: string = "";
 let PE64: bool = false;
 let MAIN_TEB: unsigned long = 0;
@@ -264,6 +265,13 @@ fn new_stub(dll: string, fname: string): unsigned long {
     st.name = fname;
     st.api = api_lookup(dll, fname);
     STUBS[a] = st;
+    let idx = (int)((a - STUB_BASE) >> 4);
+    while (len(STUB_ARR) <= idx) {
+        let z: StubInfo;
+        z.api = -2;
+        STUB_ARR.push(z);
+    }
+    STUB_ARR[idx] = st;
     return a;
 }
 
@@ -402,6 +410,7 @@ fn load_package(p: NxPackage): bool {
     MODS.clear();
     MOD_BY_NAME.clear();
     STUBS.clear();
+    STUB_ARR.clear();
     LOAD_ERR = "";
     ENTRY_MOD = 0;
     mem_free_all();
