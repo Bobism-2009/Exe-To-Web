@@ -1,7 +1,307 @@
 // DirectX-era libraries in software: DirectDraw (surfaces, blits, flips,
-// palettes, clippers), DirectSound (buffers keep time; static buffers play
-// through the host's mixer) and BASS (WAV samples and streams play).
-// Direct3D 9 is in w32d3d9.nxa.
+// palettes, clippers), DirectSound (buffers keep time; static and streaming
+// buffers play via Web Audio / AudioWorklet on WASM) and BASS (WAV samples and
+// streams play). Direct3D 9 is in w32d3d9.nxa.
+
+#if defined(__wasm__)
+#include <std/inline>
+
+inline_cpp! {
+#include <emscripten.h>
+#include <math.h>
+
+EM_JS(void, nx_wa_init_js, (), {
+    if (Module.__nxwa) return;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    var ctx = new AC();
+    var wa = {
+        ctx: ctx,
+        voices: new Map(),
+        workletReady: false,
+        workletFailed: false,
+        workletLoading: false,
+        onReady: []
+    };
+    Module.__nxwa = wa;
+    var resume = function() {
+        if (ctx.state === "suspended") {
+            ctx.resume().catch(function(){});
+        }
+    };
+    window.addEventListener("pointerdown", resume, { capture: true, passive: true });
+    window.addEventListener("mousedown", resume, { capture: true, passive: true });
+    window.addEventListener("keydown", resume, { capture: true, passive: true });
+    window.addEventListener("touchstart", resume, { capture: true, passive: true });
+
+    if (ctx.audioWorklet && typeof Blob !== "undefined" && typeof URL !== "undefined") {
+        wa.workletLoading = true;
+        var code = [
+            "class NxPcmStream extends AudioWorkletProcessor {",
+            "  constructor() {",
+            "    super();",
+            "    this.cap = 262144;",
+            "    this.mask = this.cap - 1;",
+            "    this.l = new Float32Array(this.cap);",
+            "    this.r = new Float32Array(this.cap);",
+            "    this.rd = 0;",
+            "    this.wr = 0;",
+            "    this.frac = 0;",
+            "    this.srcRate = sampleRate;",
+            "    this.port.onmessage = (e) => {",
+            "      var d = e.data;",
+            "      if (!d) return;",
+            "      if (d.t === 0) { this.rd = 0; this.wr = 0; this.frac = 0; return; }",
+            "      if (d.t === 1) {",
+            "        var L = d.l, R = d.r, n = L.length;",
+            "        if (d.rate > 0) this.srcRate = d.rate;",
+            "        var used = (this.wr - this.rd) >>> 0;",
+            "        if (used + n >= this.cap) {",
+            "          var drop = used + n - (this.cap - 1);",
+            "          this.rd = (this.rd + drop) >>> 0;",
+            "        }",
+            "        for (var i = 0; i < n; i++) {",
+            "          var idx = (this.wr + i) & this.mask;",
+            "          this.l[idx] = L[i];",
+            "          this.r[idx] = R[i];",
+            "        }",
+            "        this.wr = (this.wr + n) >>> 0;",
+            "      }",
+            "    };",
+            "  }",
+            "  process(inputs, outputs) {",
+            "    var out = outputs[0];",
+            "    if (!out || out.length === 0) return true;",
+            "    var oL = out[0], oR = out.length > 1 ? out[1] : null;",
+            "    var frames = oL.length;",
+            "    var step = this.srcRate / sampleRate;",
+            "    var avail = (this.wr - this.rd) >>> 0;",
+            "    if (avail < 2) {",
+            "      oL.fill(0); if (oR) oR.fill(0); return true;",
+            "    }",
+            "    for (var i = 0; i < frames; i++) {",
+            "      avail = (this.wr - this.rd) >>> 0;",
+            "      if (avail < 2) { oL[i] = 0; if (oR) oR[i] = 0; continue; }",
+            "      var i0 = this.rd & this.mask;",
+            "      var i1 = (this.rd + 1) & this.mask;",
+            "      var f = this.frac;",
+            "      oL[i] = this.l[i0] + (this.l[i1] - this.l[i0]) * f;",
+            "      if (oR) oR[i] = this.r[i0] + (this.r[i1] - this.r[i0]) * f;",
+            "      f += step;",
+            "      var adv = f | 0;",
+            "      if (adv > 0) { this.rd = (this.rd + adv) >>> 0; f -= adv; }",
+            "      this.frac = f;",
+            "    }",
+            "    return true;",
+            "  }",
+            "}",
+            "registerProcessor('nx-pcm-stream', NxPcmStream);"
+        ].join("\n");
+        var url = URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
+        ctx.audioWorklet.addModule(url).then(function() {
+            URL.revokeObjectURL(url);
+            wa.workletReady = true;
+            wa.workletLoading = false;
+            var q = wa.onReady; wa.onReady = [];
+            for (var i = 0; i < q.length; i++) q[i]();
+        }).catch(function() {
+            URL.revokeObjectURL(url);
+            wa.workletFailed = true;
+            wa.workletLoading = false;
+            var q = wa.onReady; wa.onReady = [];
+            for (var i = 0; i < q.length; i++) q[i]();
+        });
+    } else {
+        wa.workletFailed = true;
+    }
+});
+
+EM_JS(void, nx_wa_play_static_js, (uint32_t id, const uint8_t* ptr, int bytes, int rate, int chans, int bits, int looping, float gain), {
+    var wa = Module.__nxwa;
+    if (!wa) return;
+    var ctx = wa.ctx;
+    if (ctx.state === "suspended") ctx.resume().catch(function(){});
+    if (chans < 1) chans = 1;
+    if (chans > 2) chans = 2;
+    if (rate < 4000) rate = 22050;
+    var bps = bits === 8 ? 1 : 2;
+    var frameBytes = chans * bps;
+    var frames = (bytes / frameBytes) | 0;
+    if (frames <= 0) return;
+
+    var v = wa.voices.get(id);
+    if (!v) {
+        var g = ctx.createGain();
+        var p = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+        if (p) { g.connect(p); p.connect(ctx.destination); }
+        else { g.connect(ctx.destination); }
+        v = { gain: g, pan: p, src: null, worklet: null, pending: [], streaming: false, nextTime: 0 };
+        wa.voices.set(id, v);
+    }
+    if (v.src) { try { v.src.stop(); v.src.disconnect(); } catch(e){} v.src = null; }
+    if (v.worklet) { v.worklet.port.postMessage({ t: 0 }); }
+    v.streaming = false;
+    v.pending.length = 0;
+    v.gain.gain.value = gain;
+
+    var buf = ctx.createBuffer(chans, frames, rate);
+    var ch0 = buf.getChannelData(0);
+    var ch1 = chans > 1 ? buf.getChannelData(1) : null;
+    if (bits === 8) {
+        var u8 = HEAPU8;
+        if (chans === 1) {
+            for (var i = 0; i < frames; i++) ch0[i] = (u8[ptr + i] - 128) / 128.0;
+        } else {
+            for (var i = 0; i < frames; i++) {
+                ch0[i] = (u8[ptr + i * 2] - 128) / 128.0;
+                ch1[i] = (u8[ptr + i * 2 + 1] - 128) / 128.0;
+            }
+        }
+    } else {
+        var dv = new DataView(HEAPU8.buffer, ptr, frames * frameBytes);
+        if (chans === 1) {
+            for (var i = 0; i < frames; i++) ch0[i] = dv.getInt16(i * 2, true) / 32768.0;
+        } else {
+            for (var i = 0; i < frames; i++) {
+                ch0[i] = dv.getInt16(i * 4, true) / 32768.0;
+                ch1[i] = dv.getInt16(i * 4 + 2, true) / 32768.0;
+            }
+        }
+    }
+    var src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = !!looping;
+    src.connect(v.gain);
+    src.start(0);
+    v.src = src;
+});
+
+EM_JS(void, nx_wa_stream_push_js, (uint32_t id, const uint8_t* ptr, int bytes, int rate, int chans, int bits, float gain), {
+    var wa = Module.__nxwa;
+    if (!wa) return;
+    var ctx = wa.ctx;
+    if (ctx.state === "suspended") ctx.resume().catch(function(){});
+    if (chans < 1) chans = 1;
+    if (chans > 2) chans = 2;
+    if (rate < 4000) rate = 22050;
+    var bps = bits === 8 ? 1 : 2;
+    var frameBytes = chans * bps;
+    var frames = (bytes / frameBytes) | 0;
+    if (frames <= 0) return;
+
+    var v = wa.voices.get(id);
+    if (!v) {
+        var g = ctx.createGain();
+        var p = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+        if (p) { g.connect(p); p.connect(ctx.destination); }
+        else { g.connect(ctx.destination); }
+        v = { gain: g, pan: p, src: null, worklet: null, pending: [], streaming: true, nextTime: 0 };
+        wa.voices.set(id, v);
+    }
+    if (v.src) { try { v.src.stop(); v.src.disconnect(); } catch(e){} v.src = null; }
+    v.streaming = true;
+    v.gain.gain.value = gain;
+
+    var L = new Float32Array(frames);
+    var R = new Float32Array(frames);
+    if (bits === 8) {
+        var u8 = HEAPU8;
+        if (chans === 1) {
+            for (var i = 0; i < frames; i++) { var s = (u8[ptr + i] - 128) / 128.0; L[i] = s; R[i] = s; }
+        } else {
+            for (var i = 0; i < frames; i++) {
+                L[i] = (u8[ptr + i * 2] - 128) / 128.0;
+                R[i] = (u8[ptr + i * 2 + 1] - 128) / 128.0;
+            }
+        }
+    } else {
+        var dv = new DataView(HEAPU8.buffer, ptr, frames * frameBytes);
+        if (chans === 1) {
+            for (var i = 0; i < frames; i++) { var s = dv.getInt16(i * 2, true) / 32768.0; L[i] = s; R[i] = s; }
+        } else {
+            for (var i = 0; i < frames; i++) {
+                L[i] = dv.getInt16(i * 4, true) / 32768.0;
+                R[i] = dv.getInt16(i * 4 + 2, true) / 32768.0;
+            }
+        }
+    }
+
+    var sendChunk = function(L0, R0, r0) {
+        if (wa.workletReady) {
+            if (!v.worklet) {
+                v.worklet = new AudioWorkletNode(ctx, "nx-pcm-stream", { outputChannelCount: [2] });
+                v.worklet.connect(v.gain);
+            }
+            v.worklet.port.postMessage({ t: 1, l: L0, r: R0, rate: r0 }, [L0.buffer, R0.buffer]);
+        } else {
+            var buf = ctx.createBuffer(2, L0.length, r0);
+            buf.copyToChannel(L0, 0);
+            buf.copyToChannel(R0, 1);
+            var s = ctx.createBufferSource();
+            s.buffer = buf;
+            s.connect(v.gain);
+            var now = ctx.currentTime;
+            if (v.nextTime < now + 0.01) v.nextTime = now + 0.02;
+            s.start(v.nextTime);
+            v.nextTime += buf.duration;
+        }
+    };
+
+    if (wa.workletLoading) {
+        v.pending.push([L, R, rate]);
+        if (v.pending.length === 1) {
+            wa.onReady.push(function() {
+                if (!v.streaming) { v.pending.length = 0; return; }
+                var list = v.pending; v.pending = [];
+                for (var k = 0; k < list.length; k++) sendChunk(list[k][0], list[k][1], list[k][2]);
+            });
+        }
+    } else {
+        sendChunk(L, R, rate);
+    }
+});
+
+EM_JS(void, nx_wa_stop_js, (uint32_t id), {
+    var wa = Module.__nxwa;
+    if (!wa) return;
+    var v = wa.voices.get(id);
+    if (!v) return;
+    v.streaming = false;
+    v.pending.length = 0;
+    v.nextTime = 0;
+    if (v.src) { try { v.src.stop(); v.src.disconnect(); } catch(e){} v.src = null; }
+    if (v.worklet) { v.worklet.port.postMessage({ t: 0 }); }
+});
+
+EM_JS(void, nx_wa_set_gain_js, (uint32_t id, float gain), {
+    var wa = Module.__nxwa;
+    if (!wa) return;
+    var v = wa.voices.get(id);
+    if (v && v.gain) v.gain.gain.value = gain;
+});
+
+EM_JS(void, nx_wa_set_pan_js, (uint32_t id, float pan), {
+    var wa = Module.__nxwa;
+    if (!wa) return;
+    var v = wa.voices.get(id);
+    if (v && v.pan) v.pan.pan.value = pan < -1 ? -1 : (pan > 1 ? 1 : pan);
+});
+
+EM_JS(void, nx_wa_release_js, (uint32_t id), {
+    var wa = Module.__nxwa;
+    if (!wa) return;
+    var v = wa.voices.get(id);
+    if (!v) return;
+    v.streaming = false;
+    v.pending.length = 0;
+    if (v.src) { try { v.src.stop(); v.src.disconnect(); } catch(e){} }
+    if (v.worklet) { try { v.worklet.port.postMessage({ t: 0 }); v.worklet.disconnect(); } catch(e){} }
+    if (v.gain) { try { v.gain.disconnect(); } catch(e){} }
+    if (v.pan) { try { v.pan.disconnect(); } catch(e){} }
+    wa.voices.delete(id);
+});
+}
+#endif
 
 struct DxObj {
     kind: int;
@@ -209,7 +509,13 @@ fn dx_iunknown(m: string): long {
         DX[s].ref -= 1;
         if (DX[s].ref < 0) DX[s].ref = 0;
         let r = DX[s].ref;
-        if (r == 0 && DX[s].kind == DX_DSBUF && DX[s].voice != 0) gfx.stop(DX[s].voice);
+        if (r == 0 && DX[s].kind == DX_DSBUF) {
+#if defined(__wasm__)
+            nx_wa_release_js((unsigned int)s);
+#else
+            if (DX[s].voice != 0) gfx.stop(DX[s].voice);
+#endif
+        }
         return (long)r;
     }
     return -1;
@@ -1056,7 +1362,11 @@ fn ds_method(): unsigned long {
         DX[b].pixels = heap_alloc((unsigned long)size, true);
         ds_set_format(b, d != 0 ? rdptr(d + 16) : (unsigned long)0);
         wrptr(arg(2), b);
+#if defined(__wasm__)
+        dx_log_once("dsbuf", "[dsound] sound buffers active via Web Audio / AudioWorklet");
+#else
         dx_log_once("dsbuf", "[dsound] sound buffers are emulated; static buffers play, streams are silent");
+#endif
         return 0;
     }
     if (m == "DuplicateSoundBuffer") {
@@ -1127,6 +1437,22 @@ fn dsbuf_method(): unsigned long {
     }
     if (m == "Unlock") {
         DX[s].gen += 1;
+#if defined(__wasm__)
+        if (!DX[s].primary && DX[s].playing && DX[s].looping) {
+            nx_wa_init_js();
+            let g = (float)DX[s].volume / 255.0;
+            let p1 = arg(1);
+            let n1 = (int)arg32(2);
+            let p2 = arg(3);
+            let n2 = (int)arg32(4);
+            if (p1 != 0 && n1 > 0 && in_mem(p1, (unsigned long)n1)) {
+                nx_wa_stream_push_js((unsigned int)s, &MEM[p1 - MEM_BASE], n1, DX[s].rate, DX[s].chans, DX[s].bits, g);
+            }
+            if (p2 != 0 && n2 > 0 && in_mem(p2, (unsigned long)n2)) {
+                nx_wa_stream_push_js((unsigned int)s, &MEM[p2 - MEM_BASE], n2, DX[s].rate, DX[s].chans, DX[s].bits, g);
+            }
+        }
+#endif
         return 0;
     }
     if (m == "GetCurrentPosition") {
@@ -1162,6 +1488,15 @@ fn dsbuf_method(): unsigned long {
         DX[s].playing = true;
         DX[s].looping = looping;
         DX[s].play_ms = now_ms() - (float)DX[s].stop_pos / ds_byte_rate(DX[s]) * 1000.0;
+#if defined(__wasm__)
+        if (!DX[s].primary && DX[s].pixels != 0 && DX[s].bytes > 0 && in_mem(DX[s].pixels, (unsigned long)DX[s].bytes)) {
+            nx_wa_init_js();
+            let g = (float)DX[s].volume / 255.0;
+            if (!looping || (DX[s].bytes <= 4 * 1024 * 1024 && DX[s].gen <= 1)) {
+                nx_wa_play_static_js((unsigned int)s, &MEM[DX[s].pixels - MEM_BASE], DX[s].bytes, DX[s].rate, DX[s].chans, DX[s].bits, looping ? 1 : 0, g);
+            }
+        }
+#else
         // a static sound: hand its samples to the mixer
         if (!DX[s].primary && !looping) {
             let id = snd_load("ds:" + hex(DX[s].pixels) + ":" + (string)DX[s].gen, ds_wav(DX[s]));
@@ -1170,12 +1505,17 @@ fn dsbuf_method(): unsigned long {
             let id = snd_load("ds:" + hex(DX[s].pixels) + ":" + (string)DX[s].gen, ds_wav(DX[s]));
             DX[s].voice = snd_play(id, true, DX[s].volume);
         }
+#endif
         return 0;
     }
     if (m == "Stop") {
         DX[s].stop_pos = ds_position(DX[s]);
         DX[s].playing = false;
+#if defined(__wasm__)
+        nx_wa_stop_js((unsigned int)s);
+#else
         if (DX[s].voice != 0) gfx.stop(DX[s].voice);
+#endif
         DX[s].voice = 0;
         return 0;
     }
@@ -1201,6 +1541,18 @@ fn dsbuf_method(): unsigned long {
         let db = (int)sx32(arg(1));
         let v = 255 + db * 255 / 3000;
         DX[s].volume = v < 0 ? 0 : (v > 255 ? 255 : v);
+#if defined(__wasm__)
+        let g = db <= -10000 ? 0.0 : (db >= 0 ? 1.0 : (float)pow(10.0, (float)db / 2000.0));
+        DX[s].volume = (int)(g * 255.0 + 0.5);
+        nx_wa_set_gain_js((unsigned int)s, g);
+#endif
+        return 0;
+    }
+    if (m == "SetPan") {
+#if defined(__wasm__)
+        let pan = (int)sx32(arg(1));
+        nx_wa_set_pan_js((unsigned int)s, (float)pan / 10000.0);
+#endif
         return 0;
     }
     if (m == "GetVolume" || m == "GetPan") {
