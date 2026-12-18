@@ -1933,6 +1933,7 @@ struct D9Img {
     lpitch: int = 0;
     lro: bool = false;
     live: bool = false;
+    gpu_dirty: bool = true;
 }
 
 let D9I: []D9Img;
@@ -1978,6 +1979,7 @@ fn d9_img_new(w: int, h: int, fmt: int): int {
     im->lock = 0;
     im->lro = false;
     im->live = true;
+    im->gpu_dirty = true;
     let n = w * h;
     if (d9_is_depth(fmt)) {
         nx_vfree_u32(&im->px);
@@ -1998,6 +2000,7 @@ fn d9_img_free(id: int) {
     if (im->lock != 0) heap_free(im->lock);
     im->lock = 0;
     im->live = false;
+    nx_wgpu_tex_free_js(id);
     nx_vfree_u32(&im->px);
     nx_vfree_f(&im->z);
     nx_vfree_u8(&im->st);
@@ -2124,6 +2127,7 @@ fn d9_img_unlock(id: int) {
     let buf = D9I[id].lock;
     let pitch = D9I[id].lpitch;
     if (!D9I[id].lro && !d9_is_depth(fmt)) {
+        D9I[id].gpu_dirty = true;
         if ((fmt == 21 || fmt == 22) && in_mem(buf, (unsigned long)(w * h * 4))) {
             memcpy(&D9I[id].px[0], &MEM[buf - MEM_BASE], (size_t)(w * h * 4));
             if (fmt == 22) {
@@ -2922,6 +2926,12 @@ fn d9_present(dev: unsigned long) {
     D9_FR_COST = 0.0;
 }
 
+fn d9_wgpu_sync(id: int) {
+    if (!d9_img_ok(id) || len(D9I[id].px) == 0) return;
+    nx_wgpu_tex_sync(id, &D9I[id].px[0], D9I[id].w, D9I[id].h, D9I[id].gpu_dirty ? 1 : 0);
+    D9I[id].gpu_dirty = false;
+}
+
 fn d9_present_copy(dev: unsigned long) {
     let t0 = now_ms();
     let d = &D9[dev];
@@ -2929,6 +2939,24 @@ fn d9_present_copy(dev: unsigned long) {
     if (!d9_img_ok(img)) return;
     let w = D9I[img].w;
     let h = D9I[img].h;
+    if (wgpu_ready()) {
+        let hwnd = d->hwnd;
+        if (!win_alive(hwnd)) hwnd = MAIN_HWND;
+        if (win_alive(hwnd)) {
+            if (is_child(WINS[hwnd])) hwnd = top_of(hwnd);
+            if (WINS[hwnd].sw != w || WINS[hwnd].sh != h) {
+                WINS[hwnd].sw = w;
+                WINS[hwnd].sh = h;
+                if (len(WSURF[hwnd]) < w * h) nx_vfill_i32(&WSURF[hwnd], (long)(w * h), 0);
+                WINS[hwnd].dirty = true;
+                DISPLAY_DIRTY = true;
+            }
+        }
+        d9_wgpu_sync(img);
+        nx_wgpu_present_js(img, w, h);
+        D9_T_COPY += now_ms() - t0;
+        return;
+    }
     let hwnd = d->hwnd;
     if (!win_alive(hwnd)) hwnd = MAIN_HWND;
     if (!win_alive(hwnd)) return;
@@ -4211,6 +4239,12 @@ fn d9_stretch(si: int, sx0: int, sy0: int, sx1: int, sy1: int, di: int, dx0: int
     let dst = &D9I[di].px;
     // Same surface, same rect: nothing to do (common Clickteam no-op).
     if (si == di && sx0 == dx0 && sy0 == dy0 && same) return;
+    if (wgpu_ready()) {
+        d9_wgpu_sync(si);
+        d9_wgpu_sync(di);
+        nx_wgpu_stretch_js(si, sw, sh, sx0, sy0, sx1, sy1, di, dw, dh, dx0, dy0, dx1, dy1, lin ? 1 : 0);
+        return;
+    }
     // Full-surface 1:1: one contiguous C copy.
     if (same && sx0 == 0 && sy0 == 0 && dx0 == 0 && dy0 == 0 && rw == sw && rh == sh && ow == dw && oh == dh && sw == dw && sh == dh) {
         if (si == di && orr == 0) return;
@@ -4265,7 +4299,14 @@ fn d9_clear(dev: unsigned long) {
             if (ry1 < y1) y1 = ry1;
         }
         if (x1 <= x0 || y1 <= y0) continue;
-        if ((flags & 1) != 0 && d9_img_ok(rti)) d9_fill(rti, x0, y0, x1, y1, color);
+        if ((flags & 1) != 0 && d9_img_ok(rti)) {
+            if (wgpu_ready()) {
+                d9_wgpu_sync(rti);
+                nx_wgpu_clear_js(rti, D9I[rti].w, D9I[rti].h, x0, y0, x1, y1, color);
+            } else {
+                d9_fill(rti, x0, y0, x1, y1, color);
+            }
+        }
         if ((flags & 6) != 0 && d9_img_ok(zi) && d9_is_depth(D9I[zi].fmt)) {
             let w = D9I[zi].w;
             let h = D9I[zi].h;
@@ -6433,6 +6474,23 @@ fn d9_tri(buf: *[]float, a0: int, b0: int, c0: int) {
     if (!(area > 0.0) && !(area < 0.0)) return;
     if (DR_CULL == 2 && area > 0.0) return;
     if (DR_CULL == 3 && area < 0.0) return;
+    if (wgpu_ready() && !DR_PS && DR_FAST >= 1 && DR_FAST <= 5 && DR_FCOL >= 1 && DR_FCOL <= 3 && DR_FALP >= 1 && DR_FALP <= 3) {
+        let img = DS_IMG[0];
+        let at_pack = 0;
+        if (DR_AT) {
+            if (DR_AF == 1) return;
+            if (DR_AF >= 2 && DR_AF <= 7) at_pack = (DR_AF << 8) | (DR_AREF & 255);
+        }
+        d9_wgpu_sync(DR_RT);
+        d9_wgpu_sync(img);
+        let kd = DR_KD;
+        nx_wgpu_tri_js(DR_RT, D9I[DR_RT].w, D9I[DR_RT].h, img,
+            (float32)x0, (float32)y0, (float32)(*buf)[a + DR_KU], (float32)(*buf)[a + DR_KV], (float32)(*buf)[a + kd], (float32)(*buf)[a + kd + 1], (float32)(*buf)[a + kd + 2], (float32)(*buf)[a + kd + 3],
+            (float32)x1, (float32)y1, (float32)(*buf)[b + DR_KU], (float32)(*buf)[b + DR_KV], (float32)(*buf)[b + kd], (float32)(*buf)[b + kd + 1], (float32)(*buf)[b + kd + 2], (float32)(*buf)[b + kd + 3],
+            (float32)x2, (float32)y2, (float32)(*buf)[c + DR_KU], (float32)(*buf)[c + DR_KV], (float32)(*buf)[c + kd], (float32)(*buf)[c + kd + 1], (float32)(*buf)[c + kd + 2], (float32)(*buf)[c + kd + 3],
+            DR_FCOL, DR_FALP, DR_FAST, DS_LIN[0] ? 1 : 0, DS_AU[0], DS_AV[0], at_pack);
+        return;
+    }
     let first = a;
     if (area < 0.0) {
         let t = b;
@@ -7358,6 +7416,29 @@ fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int, diag_mode: int): bool {
         let dUy: long = (long)(DA_Y[DR_KU] * ftw * 65536.0);
         let dVy: long = (long)(DA_Y[DR_KV] * fth * 65536.0);
         let op = DR_OPAQUE ? 1 : 0;
+        if (wgpu_ready()) {
+            d9_wgpu_sync(DR_RT);
+            d9_wgpu_sync(img);
+            let gx0 = (float)bx0;
+            let gy0 = (float)by0;
+            let gx1 = (float)(bx1 + 1);
+            let gy1 = (float)(by1 + 1);
+            let u0 = DA_0[DR_KU] + DA_X[DR_KU] * gx0 + DA_Y[DR_KU] * gy0;
+            let v0 = DA_0[DR_KV] + DA_X[DR_KV] * gx0 + DA_Y[DR_KV] * gy0;
+            let u1 = DA_0[DR_KU] + DA_X[DR_KU] * gx1 + DA_Y[DR_KU] * gy0;
+            let v1 = DA_0[DR_KV] + DA_X[DR_KV] * gx1 + DA_Y[DR_KV] * gy0;
+            let u2 = DA_0[DR_KU] + DA_X[DR_KU] * gx0 + DA_Y[DR_KU] * gy1;
+            let v2 = DA_0[DR_KV] + DA_X[DR_KV] * gx0 + DA_Y[DR_KV] * gy1;
+            let u3 = DA_0[DR_KU] + DA_X[DR_KU] * gx1 + DA_Y[DR_KU] * gy1;
+            let v3 = DA_0[DR_KV] + DA_X[DR_KV] * gx1 + DA_Y[DR_KV] * gy1;
+            let cr = DA_0[kd] + DA_X[kd] * fx + DA_Y[kd] * fy;
+            let cg = DA_0[kd + 1] + DA_X[kd + 1] * fx + DA_Y[kd + 1] * fy;
+            let cb = DA_0[kd + 2] + DA_X[kd + 2] * fx + DA_Y[kd + 2] * fy;
+            let ca = DA_0[kd + 3] + DA_X[kd + 3] * fx + DA_Y[kd + 3] * fy;
+            nx_wgpu_rect_js(DR_RT, D9I[DR_RT].w, D9I[DR_RT].h, img, tw, th, (float32)gx0, (float32)gy0, (float32)gx1, (float32)gy1, (float32)u0, (float32)v0, (float32)u1, (float32)v1, (float32)u2, (float32)v2, (float32)u3, (float32)v3, (float32)cr, (float32)cg, (float32)cb, (float32)ca, col, alp, kind, lin ? 1 : 0, DS_AU[0], DS_AV[0], at_pack);
+            ctx->pixels += (long)(bx1 - bx0 + 1) * (long)(by1 - by0 + 1);
+            return true;
+        }
         let tex = &D9I[img].px[0];
         d9k_fast_rect(px, rtw, bx0, bx1, by0, by1, tex, tw, th, DS_AU[0], DS_AV[0], DS_BORDER[0], U0, V0, dUx, dVx, dUy, dVy, CR0, CG0, CB0, CA0, dRx, dGx, dBx, dAx, dRy, dGy, dBy, dAy, col, alp, kind, op, lin ? 1 : 0, at_pack);
         ctx->pixels += (long)(bx1 - bx0 + 1) * (long)(by1 - by0 + 1);

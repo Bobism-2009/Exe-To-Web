@@ -21,6 +21,7 @@
 #include "display.nxa"
 #include "w32misc.nxa"
 #include "w32dx.nxa"
+#include "wgpu.nxa"
 #include "w32d3d9.nxa"
 #include "w32d3dx.nxa"
 #include "hle.nxa"

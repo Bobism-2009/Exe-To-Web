@@ -2161,8 +2161,13 @@ fn ui_frame() {
         UI_GW = gw;
         UI_GH = gh;
         gfx.fill(gx - 2, gy - 2, gw + 4, gh + 4, UI_GUEST_FOCUS ? 90 : 60, UI_GUEST_FOCUS ? 150 : 64, UI_GUEST_FOCUS ? 255 : 72);
-        img = s == 1.0 ? disp_image() : disp_image_fit(gw, gh);
-        if (img != 0) gfx.blit(gx, gy, img);
+        if (wgpu_ready() && D3D_PRES > 0) {
+            nx_wgpu_place_js(gx, gy, gw, gh, RUN_ACTIVE ? 1 : 0);
+        } else {
+            nx_wgpu_place_js(0, 0, 0, 0, 0);
+            img = s == 1.0 ? disp_image() : disp_image_fit(gw, gh);
+            if (img != 0) gfx.blit(gx, gy, img);
+        }
         con_y = gy + gh + 10;
         let mx = gfx.mouse_x();
         let my = gfx.mouse_y();
@@ -2178,6 +2183,7 @@ fn ui_frame() {
     } else {
         UI_GUEST_FOCUS = false;
         UI_GW = 0;
+        nx_wgpu_place_js(0, 0, 0, 0, 0);
         nx_js_mouse_clear();
     }
     ui_stdin_keys();
@@ -2215,6 +2221,7 @@ fn ui_main(): int {
     }
     if (nx_query("nojit") == "1") JIT_OFF = true;
     if (nx_query("stats") == "1") GUI_STATS = true;
+    if (nx_query("nowgpu") != "1") nx_wgpu_init_js();
     if (nx_query("nofameskip") == "1" || nx_query("noframeskip") == "1") D9_FRAMESKIP = false;
     let q_args: string = nx_query("args");
     if (len(q_args) > 0) UI_ARGS = q_args;
