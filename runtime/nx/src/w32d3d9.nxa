@@ -687,8 +687,9 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
     if (kind == 2 && at_nz) { at_pack = 0; at_nz = 0; }
 
     // Hoisted-row bilinear fast path for horizontal spans (dV == 0), including
-    // full-width sprites whose 1px left/right border falls outside [0, tw-2].
-    if (dV == 0 && (!need_diff || const_diff) && at_pack == 0 && (kind == 1 || kind == 2)) {
+    // full-width sprites whose 1px left/right border falls outside [0, tw-2],
+    // and all blend modes / alpha tests.
+    if (dV == 0 && (!need_diff || const_diff)) {
         int y0 = (int)(V >> 16);
         int y1 = y0 + 1;
         uint32_t wy = (uint32_t)((V >> 8) & 255u);
@@ -732,6 +733,55 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
                 int ix0 = (int)(U >> 16);
                 int ix1 = (int)((U + (long long)(n - 1) * dU) >> 16);
                 if (ix0 >= 0 && ix0 + 1 < tw && ix1 >= 0 && ix1 + 1 < tw) { i0 = 0; i1 = n; }
+            }
+            if (i1 > i0 && (at_pack != 0 || kind >= 3)) {
+                // Hoisted-row interior for kind 3..5 or active alpha test.
+                long long curU = U;
+                auto emit_any = [&](int idx, uint32_t t) __attribute__((always_inline)) {
+                    uint32_t sr = (t >> 16) & 255u, sg = (t >> 8) & 255u, sb = t & 255u, sa = t >> 24;
+                    if (need_diff) {
+                        if (col == 2) { sr = vr > 255u ? 255u : vr; sg = vg > 255u ? 255u : vg; sb = vb > 255u ? 255u : vb; }
+                        else if (col == 3) { sr = (sr * vr) >> 8; sg = (sg * vg) >> 8; sb = (sb * vb) >> 8; }
+                        if (alp == 2) sa = va > 255u ? 255u : va;
+                        else if (alp == 3) sa = (sa * va) >> 8;
+                    }
+                    if (at_pack && !d9k_alpha_pass(af, sa, aref)) return;
+                    if (kind == 1) {
+                        dst[idx] = (opaque ? 0xff000000u : (sa << 24)) | (sr << 16) | (sg << 8) | sb;
+                    } else if (kind == 2) {
+                        if (sa == 0) return;
+                        if (sa == 255) { dst[idx] = 0xff000000u | (sr << 16) | (sg << 8) | sb; return; }
+                        dst[idx] = d9k_blend_k2_rgb(dst[idx], sr, sg, sb, sa, opaque);
+                    } else {
+                        d9k_write_pixel(dst, idx, sr, sg, sb, sa, kind, opaque);
+                    }
+                };
+                for (int i = 0; i < i0; i++) {
+                    emit_any(i, d9k_sample_lin(tex, tw, th, au, av, border, curU, V));
+                    curU += dU;
+                }
+                if (wy == 0) {
+                    for (int i = i0; i < i1; i++) {
+                        int x0 = (int)(curU >> 16);
+                        uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                        uint32_t t = wx == 0 ? r0[x0] : d9k_lerp_1d(r0[x0], r0[x0 + 1], wx);
+                        curU += dU;
+                        emit_any(i, t);
+                    }
+                } else {
+                    for (int i = i0; i < i1; i++) {
+                        int x0 = (int)(curU >> 16);
+                        uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                        uint32_t t = d9k_lerp_2d(r0[x0], r0[x0 + 1], r1[x0], r1[x0 + 1], wx, wy);
+                        curU += dU;
+                        emit_any(i, t);
+                    }
+                }
+                for (int i = i1; i < n; i++) {
+                    emit_any(i, d9k_sample_lin(tex, tw, th, au, av, border, curU, V));
+                    curU += dU;
+                }
+                return;
             }
             if (i1 > i0) {
                 // Leading edge pixels (usually 0 or 1 pixel from fu -= 0.5).
@@ -1204,8 +1254,52 @@ extern "C" void d9k_stretch_lin(uint32_t* dst, int dw, int dh,
     double fy = (double)rh / (double)oh;
     int sxmin = sx0 < 0 ? 0 : (sx0 >= sw ? sw - 1 : sx0);
     int sxmax = sx1 - 1 < 0 ? 0 : (sx1 - 1 >= sw ? sw - 1 : sx1 - 1);
+    int symin = sy0 < 0 ? 0 : (sy0 >= sh ? sh - 1 : sy0);
+    int symax = sy1 - 1 < 0 ? 0 : (sy1 - 1 >= sh ? sh - 1 : sy1 - 1);
     long long stepx = (long long)((double)rw * 16777216.0 / (double)ow);
     long long u_start = (long long)floor(((double)sx0 + ((double)x_lo + 0.5) * fx - 0.5) * 16777216.0);
+    long long stepy = (long long)((double)rh * 16777216.0 / (double)oh);
+    long long v_cur = (long long)floor(((double)sy0 + ((double)y_lo + 0.5) * fy - 0.5) * 16777216.0);
+    // Dedicated 1px-wide vertical strip fast path (e.g. Perspective.mfx columns).
+    if (x_hi - x_lo == 1 && rw == 1 && sx0 >= 0 && sx0 < sw) {
+        int col = sx0;
+        uint32_t* dp = dst + (size_t)(dy0 + y_lo) * (size_t)dw + (size_t)(dx0 + x_lo);
+        int yi0 = y_lo, yi1 = y_hi;
+        if (symin < symax && stepy > 0) {
+            while (yi0 < y_hi && (int)((v_cur + (long long)(yi0 - y_lo) * stepy) >> 24) < symin) yi0++;
+            while (yi1 > yi0 && (int)((v_cur + (long long)(yi1 - 1 - y_lo) * stepy) >> 24) + 1 > symax) yi1--;
+        } else {
+            yi0 = yi1 = y_lo;
+        }
+        long long v = v_cur;
+        for (int y = y_lo; y < yi0; y++) {
+            int iy = (int)(v >> 24);
+            uint32_t wy = (uint32_t)((v >> 16) & 255u);
+            int y0 = iy < symin ? symin : (iy > symax ? symax : iy);
+            int y1 = iy + 1 < symin ? symin : (iy + 1 > symax ? symax : iy + 1);
+            *dp = (y0 == y1 || wy == 0 ? src[(size_t)y0 * (size_t)sw + col] : d9k_lerp_1d(src[(size_t)y0 * (size_t)sw + col], src[(size_t)y1 * (size_t)sw + col], wy)) | orr;
+            dp += dw;
+            v += stepy;
+        }
+        for (int y = yi0; y < yi1; y++) {
+            int iy = (int)(v >> 24);
+            uint32_t wy = (uint32_t)((v >> 16) & 255u);
+            const uint32_t* p0 = src + (size_t)iy * (size_t)sw + col;
+            *dp = (wy == 0 ? *p0 : d9k_lerp_1d(*p0, *(p0 + sw), wy)) | orr;
+            dp += dw;
+            v += stepy;
+        }
+        for (int y = yi1; y < y_hi; y++) {
+            int iy = (int)(v >> 24);
+            uint32_t wy = (uint32_t)((v >> 16) & 255u);
+            int y0 = iy < symin ? symin : (iy > symax ? symax : iy);
+            int y1 = iy + 1 < symin ? symin : (iy + 1 > symax ? symax : iy + 1);
+            *dp = (y0 == y1 || wy == 0 ? src[(size_t)y0 * (size_t)sw + col] : d9k_lerp_1d(src[(size_t)y0 * (size_t)sw + col], src[(size_t)y1 * (size_t)sw + col], wy)) | orr;
+            dp += dw;
+            v += stepy;
+        }
+        return;
+    }
     // Find clamp-free horizontal interior [xi0, xi1) where sxmin <= ix && ix + 1 <= sxmax.
     int xi0 = x_lo, xi1 = x_hi;
     if (sxmin < sxmax && stepx > 0) {
@@ -1217,16 +1311,11 @@ extern "C" void d9k_stretch_lin(uint32_t* dst, int dw, int dh,
     int horiz_1to1 = (rw == ow && sx0 >= 0 && sx1 <= sw);
     for (int y = y_lo; y < y_hi; y++) {
         int ty = dy0 + y;
-        double ay = (double)sy0 + ((double)y + 0.5) * fy - 0.5;
-        int iy = (int)floor(ay);
-        uint32_t wy = (uint32_t)((ay - (double)iy) * 256.0);
-        if (wy > 255) wy = 255;
-        int y0 = iy < sy0 ? sy0 : (iy >= sy1 ? sy1 - 1 : iy);
-        int y1 = iy + 1 < sy0 ? sy0 : (iy + 1 >= sy1 ? sy1 - 1 : iy + 1);
-        if (y0 < 0) y0 = 0;
-        if (y1 < 0) y1 = 0;
-        if (y0 >= sh) y0 = sh - 1;
-        if (y1 >= sh) y1 = sh - 1;
+        int iy = (int)(v_cur >> 24);
+        uint32_t wy = (uint32_t)((v_cur >> 16) & 255u);
+        v_cur += stepy;
+        int y0 = iy < symin ? symin : (iy > symax ? symax : iy);
+        int y1 = iy + 1 < symin ? symin : (iy + 1 > symax ? symax : iy + 1);
         uint32_t* r0 = src + (size_t)y0 * (size_t)sw;
         uint32_t* r1 = src + (size_t)y1 * (size_t)sw;
         uint32_t* drow = dst + (size_t)ty * (size_t)dw + (size_t)dx0;

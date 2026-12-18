@@ -53,7 +53,7 @@ struct Ins {
     uint64_t target;
 };
 
-enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX, K_MOV8, K_SETCC, K_LEAVE, K_CMOV };
+enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX, K_MOV8, K_SETCC, K_LEAVE, K_CMOV, K_MOV16, K_XCHG };
 
 static bool read_ea(Dec& d, EA& ea, int& regf, int& rmreg, int& ismem) {
     uint8_t modrm = d.fetch();
@@ -98,7 +98,7 @@ static bool decode_one(Dec d0, Ins& ins) {
     Dec d = d0;
     d.rex = 0;
     d.ok = true;
-    int f3 = 0;
+    int f3 = 0, p66 = 0;
     uint8_t op = 0;
     for (;;) {
         op = d.fetch();
@@ -106,7 +106,8 @@ static bool decode_one(Dec d0, Ins& ins) {
         if (op == 0x2e || op == 0x3e || op == 0x26 || op == 0x36) continue;
         // MSVC "rep ret" padding — treat as a plain ret.
         if (op == 0xf3) { f3 = 1; continue; }
-        if (op == 0x66 || op == 0x67 || op == 0xf0 || op == 0xf2 || op == 0x64 || op == 0x65) return false;
+        if (op == 0x66) { if (d.is64) return false; p66 = 1; continue; }
+        if (op == 0x67 || op == 0xf0 || op == 0xf2 || op == 0x64 || op == 0x65) return false;
         if (d.is64 && op >= 0x40 && op <= 0x4f) { d.rex = op; continue; }
         break;
     }
@@ -117,7 +118,39 @@ static bool decode_one(Dec d0, Ins& ins) {
     ins.rd = -1; ins.rs = -1;
     auto finish = [&]() { ins.next = d.ip; return d.ok; };
     if (f3 && op != 0xc3 && op != 0xc2) return false;
+    if (p66) {
+        if (op == 0x90) { ins.kind = K_NOP; return finish(); }
+        if (op == 0x89 || op == 0x8b) {
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            ins.kind = K_MOV16; ins.sz = 2; ins.ea = ea;
+            if (op == 0x89) {
+                ins.rs = regf;
+                if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            } else {
+                ins.rd = regf;
+                if (ismem) ins.memsrc = 1; else ins.rs = rmreg;
+            }
+            return finish();
+        }
+        if (op == 0xc7) {
+            EA ea; int regf = 0, rmreg = 0, ismem = 0;
+            if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+            if (regf != 0) return false;
+            uint8_t b0 = d.fetch(), b1 = d.fetch();
+            if (!d.ok) return false;
+            ins.kind = K_MOV16; ins.sz = 2; ins.imm = 1; ins.ea = ea;
+            ins.val = (uint64_t)(b0 | ((uint32_t)b1 << 8));
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            return finish();
+        }
+        return false;
+    }
     if (op == 0x90 && d.rex == 0) { ins.kind = K_NOP; return finish(); }
+    if (!d.is64 && op >= 0x91 && op <= 0x97) {
+        ins.kind = K_XCHG; ins.rd = op & 7; ins.rs = 0; ins.sz = 4;
+        return finish();
+    }
     if (!d.is64 && op >= 0x40 && op <= 0x4f) {
         ins.kind = (op >= 0x48) ? K_DEC : K_INC;
         ins.rd = op & 7;
@@ -323,6 +356,8 @@ static bool decode_one(Dec d0, Ins& ins) {
     int alu = -1;
     if (op == 0x01 || op == 0x03) alu = 0;
     else if (op == 0x09 || op == 0x0b) alu = 1;
+    else if (!d.is64 && (op == 0x11 || op == 0x13)) alu = 2;
+    else if (!d.is64 && (op == 0x19 || op == 0x1b)) alu = 3;
     else if (op == 0x21 || op == 0x23) alu = 4;
     else if (op == 0x29 || op == 0x2b) alu = 5;
     else if (op == 0x31 || op == 0x33) alu = 6;
@@ -441,6 +476,13 @@ static bool decode_one(Dec d0, Ins& ins) {
             if (ismem) ins.memdst = 1; else ins.rd = rmreg;
             return finish();
         }
+        if (!d.is64 && regf >= 4 && regf <= 7) {
+            ins.kind = K_ALU;
+            ins.alu = 9 + regf; // 13=MUL, 14=IMUL1, 15=DIV, 16=IDIV
+            ins.ea = ea;
+            if (ismem) ins.memdst = 1; else ins.rd = rmreg;
+            return finish();
+        }
         return false;
     }
     // mov r/m8, imm8 — AL..BL / mem only (/0)
@@ -462,7 +504,7 @@ static bool decode_one(Dec d0, Ins& ins) {
     if (op == 0x81 || op == 0x83 || op == 0xc7) {
         EA ea; int regf = 0, rmreg = 0, ismem = 0;
         if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
-        if (op != 0xc7 && (regf == 2 || regf == 3)) return false;
+        if (op != 0xc7 && d.is64 && (regf == 2 || regf == 3)) return false;
         int32_t imm = 0;
         if (op == 0x83) { uint8_t b = d.fetch(); if (!d.ok) return false; imm = (int8_t)b; }
         else if (!d.imm32(imm)) return false;
@@ -496,12 +538,11 @@ static bool decode_one(Dec d0, Ins& ins) {
         else ins.rs = rmreg;
         return finish();
     }
-    if (op == 0x05 || op == 0x0d || op == 0x25 || op == 0x2d || op == 0x35 || op == 0x3d) {
-        int map[6] = { 0, 1, 4, 5, 6, 7 };
-        int which = (op == 0x05) ? 0 : (op == 0x0d) ? 1 : (op == 0x25) ? 2 : (op == 0x2d) ? 3 : (op == 0x35) ? 4 : 5;
+    if (op == 0x05 || op == 0x0d || op == 0x25 || op == 0x2d || op == 0x35 || op == 0x3d || (!d.is64 && (op == 0x15 || op == 0x1d))) {
+        int which = (op == 0x05) ? 0 : (op == 0x0d) ? 1 : (op == 0x15) ? 2 : (op == 0x1d) ? 3 : (op == 0x25) ? 4 : (op == 0x2d) ? 5 : (op == 0x35) ? 6 : 7;
         int32_t imm;
         if (!d.imm32(imm)) return false;
-        ins.kind = K_ALU; ins.alu = map[which]; ins.imm = 1; ins.rd = 0;
+        ins.kind = K_ALU; ins.alu = which; ins.imm = 1; ins.rd = 0;
         ins.val = (uint64_t)(int64_t)imm;
         return finish();
     }

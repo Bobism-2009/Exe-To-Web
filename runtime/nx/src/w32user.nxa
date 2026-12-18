@@ -1162,7 +1162,7 @@ fn reg_user32() {
     });
     api(u, "EndPaint", 2, fn (): unsigned long {
         DCS.remove(rdptr(arg(1)));
-        DISPLAY_DIRTY = true;
+        if (D3D_PRES == 0) DISPLAY_DIRTY = true;
         return 1;
     });
     api(u, "GetDC", 1, fn (): unsigned long { return dc_of_window(arg(0)); });
@@ -1170,7 +1170,7 @@ fn reg_user32() {
     api(u, "GetWindowDC", 1, fn (): unsigned long { return dc_of_window(arg(0)); });
     api(u, "ReleaseDC", 2, fn (): unsigned long {
         if (DCS.has(arg(1)) && DCS[arg(1)].bitmap == 0) DCS.remove(arg(1));
-        DISPLAY_DIRTY = true;
+        if (D3D_PRES == 0 && arg(0) != 0) DISPLAY_DIRTY = true;
         return 1;
     });
     api(u, "WindowFromDC", 1, fn (): unsigned long { return DCS.has(arg(0)) ? DCS[arg(0)].hwnd : (unsigned long)0; });

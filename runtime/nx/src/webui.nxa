@@ -243,16 +243,17 @@ EM_JS(void, nx_wasm_run, (int id, int R, int io, int mem, int blo, int bhi, int 
     try {
         var fn = Module.__nxjit[id];
         var map = Module.__nxmap;
+        var u32 = HEAPU32;
         var io32 = io >>> 2;
-        for (var k = 0; k < 256; k++) {
-            var bsl = HEAPU32[io32 + 4], bsh = HEAPU32[io32 + 5];
+        for (var k = 0; k < 2048; k++) {
+            var bsl = u32[io32 + 4], bsh = u32[io32 + 5];
             fn(R, io, mem, blo, bhi, slo, shi);
-            var sl = HEAPU32[io32 + 4], sh = HEAPU32[io32 + 5];
+            var sl = u32[io32 + 4], sh = u32[io32 + 5];
             if (sl === bsl && sh === bsh) break;
-            var ll = HEAPU32[io32 + 6], lh = HEAPU32[io32 + 7];
+            var ll = u32[io32 + 6], lh = u32[io32 + 7];
             if (sh > lh || (sh === lh && sl >= ll)) break;
-            if (!map || HEAPU32[io32 + 1] !== 0) break;
-            fn = map.get(HEAPU32[io32]);
+            if (!map || u32[io32 + 1] !== 0) break;
+            fn = map.get(u32[io32]);
             if (!fn) break;
         }
     } catch (e) {
@@ -326,8 +327,9 @@ static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
     // Block-ending call/ret/jmp are fine. Do not inline leaves into the caller.
     if (loop) {
         if (lastk == K_CALL || lastk == K_RET) return 0;
-    } else if ((int)ins.size() < 2) {
-        return 0;
+    } else {
+        int transfer = lastk == K_JMP || lastk == K_JCC || lastk == K_CALL || lastk == K_RET;
+        if ((int)ins.size() < (transfer ? 3 : 4)) return 0;
     }
     for (auto& it : ins) {
         if (w_uses(it, 10) || w_uses(it, 11)) return 0;
@@ -898,7 +900,160 @@ static bool w_ins(W& w, const Ins& ins) {
         }
         return true;
     }
+    if (ins.kind == K_XCHG) {
+        int vd = vreg(ins.rd), vs = vreg(ins.rs);
+        if (vd < 0 || vs < 0) return false;
+        if (vd != vs) {
+            w.get(vd); w.set(V_TMP);
+            w.get(vs); w.set(vd);
+            w.get(V_TMP); w.set(vs);
+        }
+        return true;
+    }
+    if (ins.kind == K_MOV16) {
+        if (W64) return false;
+        if (ins.imm) {
+            uint64_t v16 = ins.val & 0xffffULL;
+            if (ins.memdst) {
+                if (!w_addr(w, ins.ea, 2, ins.ip)) return false;
+                w.get(V_ACC); w.i64c((int64_t)v16); w.memop(0x3d); // i64.store16
+                return true;
+            }
+            int vd = vreg(ins.rd);
+            if (vd < 0) return false;
+            w.get(vd); w.i64c((int64_t)0xffff0000ULL); w.u8(0x83);
+            w.i64c((int64_t)v16); w.u8(0x84);
+            w.set(vd);
+            return true;
+        }
+        if (ins.memdst) {
+            int vs = vreg(ins.rs);
+            if (vs < 0) return false;
+            if (!w_addr(w, ins.ea, 2, ins.ip)) return false;
+            w.get(V_ACC); w.get(vs); w.memop(0x3d); // i64.store16
+            return true;
+        }
+        int vd = vreg(ins.rd);
+        if (vd < 0) return false;
+        if (ins.memsrc) {
+            if (!w_addr(w, ins.ea, 2, ins.ip)) return false;
+            w.get(V_ACC); w.memop(0x2f); w.u8(0xad); // i32.load16_u -> i64
+            w.set(V_RES);
+        } else {
+            int vs = vreg(ins.rs);
+            if (vs < 0) return false;
+            w.get(vs); w.i64c(0xffff); w.u8(0x83);
+            w.set(V_RES);
+        }
+        w.get(vd); w.i64c((int64_t)0xffff0000ULL); w.u8(0x83);
+        w.get(V_RES); w.u8(0x84);
+        w.set(vd);
+        return true;
+    }
     if (ins.kind == K_TEST || ins.kind == K_ALU) {
+        if (ins.kind == K_ALU && !W64 && ins.alu >= 13 && ins.alu <= 16) {
+            // 32-bit one-operand MUL (13), IMUL (14), DIV (15), IDIV (16)
+            if (!w_read(w, V_TMP2, ins.rd, ins.memdst, ins.ea, 4, ins.ip, false)) return false;
+            int va = vreg(0), vdx = vreg(2);
+            if (ins.alu == 13 || ins.alu == 14) {
+                w.get(va);
+                if (ins.alu == 14) { w.u8(0xa7); w.u8(0xac); }
+                else w_low32(w);
+                w.get(V_TMP2);
+                if (ins.alu == 14) { w.u8(0xa7); w.u8(0xac); }
+                else w_low32(w);
+                w.u8(0x7e); // i64.mul
+                w.set(V_RES);
+                w.get(V_RES); w_low32(w); w.set(va);
+                w.get(V_RES); w.i64c(32); w.u8(0x88); w_low32(w); w.set(vdx);
+                w.i32c(0); w.set(V_ACC);
+                if (ins.alu == 13) {
+                    w.get(vdx); w.u8(0x50); w.u8(0x45); // edx != 0
+                } else {
+                    w.get(V_RES); w.get(V_RES); w.u8(0xa7); w.u8(0xac); w.u8(0x52); // prod != sext32(prod)
+                }
+                w.u8(0x04); w.u8(0x40);
+                w.i32c(0x801); w.set(V_ACC);
+                w.u8(0x0b);
+                w_merge(w, 0x801);
+                return true;
+            }
+            // DIV (15) / IDIV (16): guard div-by-zero and overflow via w_fault_if.
+            w.get(V_TMP2); w_low32(w); w.set(V_TMP2);
+            w.get(V_TMP2); w.u8(0x50); w_fault_if(w, ins.ip);
+            w.get(vdx); w_low32(w); w.i64c(32); w.u8(0x86);
+            w.get(va); w_low32(w); w.u8(0x84);
+            w.set(V_TMP); // 64-bit numerator EDX:EAX
+            if (ins.alu == 15) {
+                w.get(V_TMP); w.get(V_TMP2); w.u8(0x80); // i64.div_u
+                w.set(V_RES);
+                w.get(V_RES); w.i64c(32); w.u8(0x88); w.u8(0x50); w.u8(0x45);
+                w_fault_if(w, ins.ip);
+                w.get(V_TMP); w.get(V_TMP2); w.u8(0x82); // i64.rem_u
+                w_low32(w); w.set(vdx);
+                w.get(V_RES); w_low32(w); w.set(va);
+            } else {
+                w.get(V_TMP2); w.u8(0xa7); w.u8(0xac); w.set(V_TMP2);
+                w.get(V_TMP); w.i64c((int64_t)0x8000000000000000ULL); w.u8(0x51);
+                w.get(V_TMP2); w.i64c(-1); w.u8(0x51);
+                w.u8(0x71); w_fault_if(w, ins.ip);
+                w.get(V_TMP); w.get(V_TMP2); w.u8(0x7f); // i64.div_s
+                w.set(V_RES);
+                w.get(V_RES); w.get(V_RES); w.u8(0xa7); w.u8(0xac); w.u8(0x52);
+                w_fault_if(w, ins.ip);
+                w.get(V_TMP); w.get(V_TMP2); w.u8(0x81); // i64.rem_s
+                w_low32(w); w.set(vdx);
+                w.get(V_RES); w_low32(w); w.set(va);
+            }
+            return true;
+        }
+        if (ins.kind == K_ALU && !W64 && (ins.alu == 2 || ins.alu == 3)) {
+            // 32-bit ADC (2) / SBB (3)
+            if (ins.imm && ins.memdst) {
+                if (!w_read(w, V_TMP, 0, 1, ins.ea, 4, ins.ip, true)) return false;
+                w.i64c((int64_t)(uint32_t)ins.val); w.set(V_TMP2);
+            } else if (ins.imm) {
+                if (!w_read(w, V_TMP, ins.rd, 0, ins.ea, 4, ins.ip, true)) return false;
+                w.i64c((int64_t)(uint32_t)ins.val); w.set(V_TMP2);
+            } else if (ins.memdst) {
+                if (!w_read(w, V_TMP, 0, 1, ins.ea, 4, ins.ip, true)) return false;
+                if (!w_read(w, V_TMP2, ins.rs, 0, ins.ea, 4, ins.ip, true)) return false;
+            } else if (ins.memsrc) {
+                if (!w_read(w, V_TMP, ins.rd, 0, ins.ea, 4, ins.ip, true)) return false;
+                if (!w_read(w, V_TMP2, 0, 1, ins.ea, 4, ins.ip, false)) return false;
+            } else {
+                if (!w_read(w, V_TMP, ins.rd, 0, ins.ea, 4, ins.ip, true)) return false;
+                if (!w_read(w, V_TMP2, ins.rs, 0, ins.ea, 4, ins.ip, true)) return false;
+            }
+            w.get(V_TMP); w_low32(w); w.set(V_TMP);
+            w.get(V_TMP2); w_low32(w); w.set(V_TMP2);
+            w.get(V_FLAGS); w.i32c(1); w.u8(0x71); w.u8(0xad); w.set(V_OFF); // cf as i64
+            if (ins.alu == 2) {
+                w.get(V_TMP); w.get(V_TMP2); w.u8(0x7c); w.get(V_OFF); w.u8(0x7c); w.set(V_ADDR);
+                w.get(V_ADDR); w_low32(w); w.set(V_RES);
+            } else {
+                w.get(V_TMP2); w.get(V_OFF); w.u8(0x7c); w.set(V_ADDR);
+                w.get(V_TMP); w.get(V_ADDR); w.u8(0x7d); w_low32(w); w.set(V_RES);
+            }
+            if (ins.memdst) w_store_addr(w, 4);
+            else w_write_reg(w, ins.rd, 4);
+            w.i32c(0); w.set(V_ACC);
+            if (ins.alu == 2) {
+                w.get(V_ADDR); w.i64c(32); w.u8(0x88); w.u8(0xa7); w_or_bit(w, 1);
+            } else {
+                w.get(V_TMP); w.get(V_ADDR); w.u8(0x54); w_or_bit(w, 1);
+            }
+            w.get(V_RES); w.u8(0x50); w_or_bit(w, 0x40);
+            w.get(V_RES); w.i64c(31); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x80);
+            w.get(V_RES); w.u8(0xa7); w.i32c(0xff); w.u8(0x71); w.u8(0x69); w.i32c(1); w.u8(0x71); w.u8(0x45); w_or_bit(w, 4);
+            w.get(V_TMP); w.get(V_TMP2); w.u8(0x85);
+            if (ins.alu == 2) { w.i64c(-1); w.u8(0x85); }
+            w.get(V_TMP); w.get(V_RES); w.u8(0x85);
+            w.u8(0x83); w.i64c(31); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71);
+            w_or_bit(w, 0x800);
+            w_merge(w, 0x8d5);
+            return true;
+        }
         if (ins.kind == K_ALU && ins.alu != 0 && ins.alu != 1 && ins.alu != 4 && ins.alu != 5 && ins.alu != 6 && ins.alu != 7 && ins.alu != 8 && ins.alu != 12) return false;
         int logic = ins.kind == K_TEST || (ins.kind == K_ALU && (ins.alu == 1 || ins.alu == 4 || ins.alu == 6));
         int sub = ins.kind == K_ALU && (ins.alu == 5 || ins.alu == 7);
@@ -1224,7 +1379,7 @@ extern "C" int nx_jit_exec(unsigned long long* R, unsigned long long* io, uint8_
     if (e->rip == 0) { e->rip = rip; e->hits = 0; e->never = 0; e->fn = -1; }
     if (e->never) return 0;
     if (e->fn < 0) {
-        if (e->hits < 4) { e->hits++; return 0; }
+        if (e->hits < 12) { e->hits++; return 0; }
         int id = compile_wasm(mem, mem_base, mem_size, rip, is64);
         if (id < 0) {
             e->never = 1;
