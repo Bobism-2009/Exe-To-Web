@@ -825,15 +825,90 @@ fn reg_winmm() {
         ret_tstr(arg(1), arg32(2), "No MCI device is available.", true);
         return 1;
     });
-    api(w, "timeSetEvent", 5, fn (): unsigned long { return 0; });
-    api(w, "timeKillEvent", 1, fn (): unsigned long { return 0; });
+    api(w, "timeSetEvent", 5, fn (): unsigned long {
+        let delay = (int)arg32(0);
+        let proc = arg(2);
+        let user = arg(3);
+        let flags = arg32(4);
+        if (proc == 0) return 0;
+        let id = MM_TIMER_SEQ;
+        MM_TIMER_SEQ += 1;
+        let tm: MMTimer;
+        tm.id = id;
+        tm.proc = proc;
+        tm.user = user;
+        tm.flags = flags;
+        tm.ms = delay < 1 ? 1.0 : (float)delay;
+        tm.due = now_ms() + tm.ms;
+        MM_TIMERS.push(tm);
+        return id;
+    });
+    api(w, "timeKillEvent", 1, fn (): unsigned long {
+        let id = arg32(0);
+        for (i, tm in MM_TIMERS) {
+            if (tm.id == id) {
+                MM_TIMERS.remove(i);
+                return 0;
+            }
+        }
+        return 165;
+    });
 }
 
 // ------------------------------------------------------------ the rest
 
+struct MMTimer {
+    id: unsigned long;
+    proc: unsigned long;
+    user: unsigned long;
+    flags: unsigned long;
+    ms: float;
+    due: float;
+}
+
+let MM_TIMERS: []MMTimer;
+let MM_TIMER_SEQ: unsigned long = 1;
+let MM_TIMER_IN: bool = false;
+
+fn mm_timer_reset() {
+    MM_TIMERS.clear();
+    MM_TIMER_SEQ = 1;
+    MM_TIMER_IN = false;
+}
+
+fn mm_timer_tick() {
+    if (MM_TIMER_IN || len(MM_TIMERS) == 0) return;
+    MM_TIMER_IN = true;
+    let t = now_ms();
+    let i = 0;
+    while (i < len(MM_TIMERS)) {
+        let tm = MM_TIMERS[i];
+        if (tm.due > t) {
+            i += 1;
+            continue;
+        }
+        let periodic = (tm.flags & 1) != 0;
+        let cb_type = tm.flags & 0x30;
+        if (periodic) {
+            MM_TIMERS[i].due = t + (tm.ms < 1.0 ? 1.0 : tm.ms);
+            i += 1;
+        } else {
+            MM_TIMERS.remove(i);
+        }
+        if (cb_type == 0x10 || cb_type == 0x20) {
+            if (KOBJ.has(tm.proc)) KOBJ[tm.proc].signaled = true;
+        } else if (tm.proc != 0) {
+            let args: []unsigned long = [tm.id, 0, tm.user, 0, 0];
+            call_guest(tm.proc, args);
+        }
+    }
+    MM_TIMER_IN = false;
+}
+
 fn reg_misc() {
     reg_reset();
     snd_reset();
+    mm_timer_reset();
     reg_advapi();
     reg_ole32();
     reg_shell32();

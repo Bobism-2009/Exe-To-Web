@@ -1264,6 +1264,7 @@ fn next_message(p: unsigned long, hwnd: unsigned long, lo: unsigned long, hi: un
         }
     }
     if (lo == 0 && hi == 0 || (lo <= 0x113 && hi >= 0x113)) {
+        mm_timer_tick();
         let t = now_ms();
         for (i, tm in TIMERS) {
             if (tm.due > t) continue;

@@ -1390,9 +1390,20 @@ fn ds_method(): unsigned long {
             let n = (unsigned long)rd32(p);
             if (n < 8 || n > 0x100) n = 96;
             mem_fill(p + 4, 0, n - 4);
-            wr32(p + 4, 0x0f);
+            wr32(p + 4, 0x0f0f);
             wr32(p + 8, 100);
             wr32(p + 12, 100000);
+            if (n >= 20) wr32(p + 16, 1);
+            if (n >= 32) {
+                wr32(p + 20, 32);
+                wr32(p + 24, 32);
+                wr32(p + 28, 32);
+            }
+            if (n >= 44) {
+                wr32(p + 32, 32);
+                wr32(p + 36, 32);
+                wr32(p + 40, 32);
+            }
         }
         return 0;
     }
