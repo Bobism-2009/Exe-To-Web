@@ -616,6 +616,10 @@ static bool decode_one(Dec d0, Ins& ins) {
                 ins.alu = 1; ins.sz = op == 0xdb ? 4 : 2; ins.memsrc = 1;
                 return finish();
             }
+            if ((op == 0xdb && regf == 3) || (op == 0xdf && regf == 7)) {
+                ins.alu = 17; ins.sz = op == 0xdb ? 4 : 8; ins.memdst = 1; // FISTP m32/m64
+                return finish();
+            }
             return false;
         }
         // Register-form x87

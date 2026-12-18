@@ -1072,6 +1072,20 @@ static bool w_ins(W& w, const Ins& ins) {
             if (ins.imm) fpu_pop();
             return true;
         }
+        if (op == 17) { // FISTP m32 / m64
+            fpu_load_st(0); w.set(V_FTMP);
+            if (!w_addr(w, ins.ea, ins.sz, ins.ip)) return false;
+            w.get(V_ACC); w.get(V_FTMP);
+            if (ins.sz == 4) {
+                w.u8(0xfc); w.u8(0x02); // i32.trunc_sat_f64_s
+                w.memop(0x36);          // i32.store
+            } else {
+                w.u8(0xfc); w.u8(0x06); // i64.trunc_sat_f64_s
+                w.memop(0x37);          // i64.store
+            }
+            fpu_pop();
+            return true;
+        }
         if (op == 16) { // FNSTSW AX
             w.get(V_FSW); w.i32c(~0x3800); w.u8(0x71);
             w.get(V_FTOP); w.i32c(7); w.u8(0x71); w.i32c(11); w.u8(0x74);

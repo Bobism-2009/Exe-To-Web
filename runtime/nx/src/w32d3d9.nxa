@@ -832,14 +832,29 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
                         int x = (int)(curU >> 16);
                         uint32_t wx = (uint32_t)((curU >> 8) & 255u);
                         if (wy == 0) {
-                            uint32_t p0 = r0[x];
                             if (kind == 1) {
-                                for (int i = i0; i < i1; i++) {
+                                int i = i0;
+#if defined(__wasm_simd128__)
+                                if (wx != 0) {
+                                    v128_t vw = wasm_i16x8_splat((int16_t)wx);
+                                    v128_t viw = wasm_i16x8_splat((int16_t)(256u - wx));
+                                    v128_t vor = wasm_i32x4_splat((int)orr);
+                                    for (; i + 1 < i1; i += 2, x += 2) {
+                                        v128_t a = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(r0 + x));
+                                        v128_t b = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(r0 + x + 1));
+                                        v128_t r = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(a, viw), wasm_i16x8_mul(b, vw)), 8);
+                                        wasm_v128_store64_lane(dst + i, wasm_v128_or(wasm_u8x16_narrow_i16x8(r, r), vor), 0);
+                                    }
+                                }
+#endif
+                                uint32_t p0 = r0[x];
+                                for (; i < i1; i++) {
                                     uint32_t n0 = r0[++x];
                                     dst[i] = (wx == 0 ? p0 : d9k_lerp_1d(p0, n0, wx)) | orr;
                                     p0 = n0;
                                 }
                             } else {
+                                uint32_t p0 = r0[x];
                                 for (int i = i0; i < i1; i++) {
                                     uint32_t n0 = r0[++x];
                                     uint32_t t = wx == 0 ? p0 : d9k_lerp_1d(p0, n0, wx);
@@ -851,7 +866,19 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
                             }
                         } else if (wx == 0) {
                             if (kind == 1) {
-                                for (int i = i0; i < i1; i++, x++) {
+                                int i = i0;
+#if defined(__wasm_simd128__)
+                                v128_t vw = wasm_i16x8_splat((int16_t)wy);
+                                v128_t viw = wasm_i16x8_splat((int16_t)(256u - wy));
+                                v128_t vor = wasm_i32x4_splat((int)orr);
+                                for (; i + 1 < i1; i += 2, x += 2) {
+                                    v128_t a = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(r0 + x));
+                                    v128_t b = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(r1 + x));
+                                    v128_t r = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(a, viw), wasm_i16x8_mul(b, vw)), 8);
+                                    wasm_v128_store64_lane(dst + i, wasm_v128_or(wasm_u8x16_narrow_i16x8(r, r), vor), 0);
+                                }
+#endif
+                                for (; i < i1; i++, x++) {
                                     dst[i] = d9k_lerp_1d(r0[x], r1[x], wy) | orr;
                                 }
                             } else {
@@ -863,16 +890,49 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
                                 }
                             }
                         } else if (wx == 128u && wy == 128u) {
-                            uint32_t p0 = r0[x], p1 = r1[x];
                             if (kind == 1) {
-                                for (int i = i0; i < i1; i++) {
+                                int i = i0;
+#if defined(__wasm_simd128__)
+                                v128_t vor = wasm_i32x4_splat((int)orr);
+                                for (; i + 4 <= i1; i += 4, x += 4) {
+                                    v128_t h0 = wasm_u8x16_avgr(wasm_v128_load(r0 + x), wasm_v128_load(r0 + x + 1));
+                                    v128_t h1 = wasm_u8x16_avgr(wasm_v128_load(r1 + x), wasm_v128_load(r1 + x + 1));
+                                    wasm_v128_store(dst + i, wasm_v128_or(wasm_u8x16_avgr(h0, h1), vor));
+                                }
+#endif
+                                uint32_t p0 = r0[x], p1 = r1[x];
+                                for (; i < i1; i++) {
                                     ++x;
                                     uint32_t n0 = r0[x], n1 = r1[x];
                                     dst[i] = d9k_lerp_2d_half(p0, n0, p1, n1) | orr;
                                     p0 = n0; p1 = n1;
                                 }
                             } else {
-                                for (int i = i0; i < i1; i++) {
+                                int i = i0;
+#if defined(__wasm_simd128__)
+                                v128_t amask = wasm_i32x4_splat((int)0xff000000u);
+                                for (; i + 4 <= i1; i += 4, x += 4) {
+                                    v128_t h0 = wasm_u8x16_avgr(wasm_v128_load(r0 + x), wasm_v128_load(r0 + x + 1));
+                                    v128_t h1 = wasm_u8x16_avgr(wasm_v128_load(r1 + x), wasm_v128_load(r1 + x + 1));
+                                    v128_t t4 = wasm_u8x16_avgr(h0, h1);
+                                    v128_t a4 = wasm_v128_and(t4, amask);
+                                    if (!wasm_v128_any_true(a4)) continue;
+                                    if (wasm_i32x4_all_true(wasm_i32x4_eq(a4, amask))) {
+                                        wasm_v128_store(dst + i, t4);
+                                        continue;
+                                    }
+                                    uint32_t tmp[4];
+                                    wasm_v128_store(tmp, t4);
+                                    for (int k = 0; k < 4; k++) {
+                                        uint32_t t = tmp[k];
+                                        if (t < 0x01000000u) continue;
+                                        if (t >= 0xff000000u) { dst[i + k] = t; continue; }
+                                        dst[i + k] = d9k_blend_k2_t(dst[i + k], t, t >> 24, opaque);
+                                    }
+                                }
+#endif
+                                uint32_t p0 = r0[x], p1 = r1[x];
+                                for (; i < i1; i++) {
                                     ++x;
                                     uint32_t n0 = r0[x], n1 = r1[x];
                                     if ((p0 | n0 | p1 | n1) < 0x01000000u) { p0 = n0; p1 = n1; continue; }
@@ -971,8 +1031,28 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
                                 dst[i] = d9k_blend_k2_t(dst[i], t, sa, opaque);
                             }
                         } else if (wx == 128u && wy == 128u) {
+                            int i = i0;
+#if defined(__wasm_simd128__)
+                            v128_t amask = wasm_i32x4_splat((int)0xff000000u);
+                            for (; i + 4 <= i1; i += 4, x += 4) {
+                                v128_t h0 = wasm_u8x16_avgr(wasm_v128_load(r0 + x), wasm_v128_load(r0 + x + 1));
+                                v128_t h1 = wasm_u8x16_avgr(wasm_v128_load(r1 + x), wasm_v128_load(r1 + x + 1));
+                                v128_t t4 = wasm_u8x16_avgr(h0, h1);
+                                if (!wasm_v128_any_true(wasm_v128_and(t4, amask))) continue;
+                                uint32_t tmp[4];
+                                wasm_v128_store(tmp, t4);
+                                for (int k = 0; k < 4; k++) {
+                                    uint32_t t = tmp[k];
+                                    if (t < 0x01000000u) continue;
+                                    uint32_t sa = ((t >> 24) * va) >> 8;
+                                    if (sa == 0) continue;
+                                    if (sa == 255) { dst[i + k] = 0xff000000u | (t & 0x00ffffffu); continue; }
+                                    dst[i + k] = d9k_blend_k2_t(dst[i + k], t, sa, opaque);
+                                }
+                            }
+#endif
                             uint32_t p0 = r0[x], p1 = r1[x];
-                            for (int i = i0; i < i1; i++) {
+                            for (; i < i1; i++) {
                                 ++x;
                                 uint32_t n0 = r0[x], n1 = r1[x];
                                 if ((p0 | n0 | p1 | n1) < 0x01000000u) { p0 = n0; p1 = n1; continue; }
