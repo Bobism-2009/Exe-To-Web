@@ -1150,31 +1150,32 @@ static WEnt* wslot(uint64_t rip) {
 
 extern "C" int nx_jit_exec(unsigned long long* R, unsigned long long* io, uint8_t* mem, unsigned long long mem_base, unsigned long long mem_size, int is64) {
     if (!R || !io || !mem || mem_size < 16) return 0;
-    unsigned long long rip = io[0];
-    if (rip < mem_base || rip - mem_base >= mem_size) return 0;
-    if (io[2] >= io[3]) return 0;
-    WEnt* e = wslot(rip);
-    if (!e) return 0;
-    if (e->rip == 0) { e->rip = rip; e->hits = 0; e->never = 0; e->fn = -1; }
-    if (e->never) return 0;
-    if (e->fn < 0) {
-        if (e->hits < 4) { e->hits++; return 0; }
-        int id = compile_wasm(mem, mem_base, mem_size, rip, is64);
-        if (id < 0) {
-            // Soft fail: retry after more interpreter hits; blacklist only after
-            // many failed compiles (hits counts attempts past the warm-up).
-            e->hits++;
-            if (e->hits > 40) e->never = 1;
-            else e->hits = 0;
-            return 0;
+    unsigned long long start_steps = io[2];
+    for (int chain = 0; chain < 256; chain++) {
+        unsigned long long rip = io[0];
+        if (rip < mem_base || rip - mem_base >= mem_size) break;
+        if (io[2] >= io[3]) break;
+        WEnt* e = wslot(rip);
+        if (!e) break;
+        if (e->rip == 0) { e->rip = rip; e->hits = 0; e->never = 0; e->fn = -1; }
+        if (e->never) break;
+        if (e->fn < 0) {
+            if (chain > 0) break;
+            if (e->hits < 4) { e->hits++; break; }
+            int id = compile_wasm(mem, mem_base, mem_size, rip, is64);
+            if (id < 0) {
+                e->never = 1;
+                break;
+            }
+            e->fn = id;
         }
-        e->fn = id;
+        unsigned long long before = io[2];
+        nx_wasm_run(e->fn, (int)(uintptr_t)R, (int)(uintptr_t)io, (int)(uintptr_t)mem,
+            (int)(uint32_t)mem_base, (int)(uint32_t)(mem_base >> 32),
+            (int)(uint32_t)mem_size, (int)(uint32_t)(mem_size >> 32));
+        if (io[2] == before) break;
     }
-    unsigned long long before = io[2];
-    nx_wasm_run(e->fn, (int)(uintptr_t)R, (int)(uintptr_t)io, (int)(uintptr_t)mem,
-        (int)(uint32_t)mem_base, (int)(uint32_t)(mem_base >> 32),
-        (int)(uint32_t)mem_size, (int)(uint32_t)(mem_size >> 32));
-    return io[2] != before;
+    return io[2] != start_steps;
 }
 
 extern "C" void nx_jit_reset() {
