@@ -1818,6 +1818,9 @@ fn ui_heartbeat() {
     nx_hb("[hb] " + where + " api=" + API_FN + " read=" + (string)(long)READ_N + " dstp=" + (string)(long)dsteps + " pres=" + (string)D3D_PRES + " skip=" + (string)D9_SKIPPED + " stop=" + (string)CPU_STOP + " " + thr);
 }
 
+let UI_LAST_CHROME: float = 0.0;
+let UI_CHROME_READY: bool = false;
+
 fn ui_frame() {
     ui_heartbeat();
     if (UI_IN_FRAME) return;
@@ -1844,13 +1847,39 @@ fn ui_frame() {
         UI_IN_FRAME = false;
         return;
     }
-    UI_LAST_FRAME = now_ms();
-    UI_CURSOR_ON = ((int)(now_ms() / 500.0)) % 2 == 0;
+    let t_now = now_ms();
+    UI_LAST_FRAME = t_now;
     gfx.poll();
     if (gfx.closed() == 1) {
         UI_CLOSED = true;
         HOST_STOP = true;
     }
+    // Fast guest-only present path: avoid redrawing toolbar/console at 60 Hz
+    // when only the guest framebuffer changed.
+    if (RUN_ACTIVE && UI_GW > 0 && UI_CHROME_READY && t_now - UI_LAST_CHROME < 250.0 && gfx.mouse_y() > UI_BAR) {
+        let fw = 0;
+        let fh = 0;
+        if (disp_guest_size(&fw, &fh) && fw == DISP_W && fh == DISP_H) {
+            let fimg = DISP_SCALE == 1.0 ? disp_image() : disp_image_fit(UI_GW, UI_GH);
+            if (fimg != 0) gfx.blit(UI_GX, UI_GY, fimg);
+            let mx = gfx.mouse_x();
+            let my = gfx.mouse_y();
+            let inside = mx >= UI_GX && my >= UI_GY && mx < UI_GX + UI_GW && my < UI_GY + UI_GH;
+            if (gfx.mouse("left") == 1 || gfx.mouse("right") == 1) {
+                if (inside && !UI_GUEST_FOCUS) UI_GUEST_FOCUS = true;
+                else if (!inside && my > UI_BAR && UI_GUEST_FOCUS) UI_GUEST_FOCUS = false;
+            }
+            ui_replay_mouse(UI_GX, UI_GY, DISP_SCALE, UI_GW, UI_GH);
+            disp_feed_input(UI_GX, UI_GY, UI_GUEST_FOCUS, inside || CAPTURE_HWND != 0);
+            nx_js_yield();
+            gfx.present();
+            UI_IN_FRAME = false;
+            return;
+        }
+    }
+    UI_LAST_CHROME = t_now;
+    UI_CHROME_READY = true;
+    UI_CURSOR_ON = ((int)(t_now / 500.0)) % 2 == 0;
     ui.background();
     // toolbar
     gfx.fill(0, 0, UI_W, UI_BAR, 32, 36, 44);
@@ -1922,9 +1951,12 @@ fn ui_frame() {
 }
 
 fn ui_idle(ms: int) {
+    let t0 = now_ms();
     ui_frame();
-    if (ms < 4) nx_js_yield();
-    else time.sleep(ms > 16 ? 16 : ms);
+    let rem = ms - (int)(now_ms() - t0);
+    if (rem <= 0) return;
+    if (rem < 5) nx_js_yield();
+    else time.sleep(rem > 12 ? 12 : rem - 2);
 }
 
 fn ui_main(): int {

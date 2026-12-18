@@ -502,7 +502,26 @@ extern "C" void d9k_fast_point(uint32_t* px, int base, int n,
                 if (at_pack == 0 && kind == 2) {
                     if (dU == 65536) {
                         uint32_t* s = srow + ix0;
-                        for (int i = 0; i < n; i++) {
+                        int i = 0;
+#if defined(__wasm_simd128__)
+                        v128_t amask = wasm_i32x4_splat((int)0xff000000u);
+                        for (; i + 4 <= n; i += 4) {
+                            v128_t px4 = wasm_v128_load(s + i);
+                            v128_t a4 = wasm_v128_and(px4, amask);
+                            if (!wasm_v128_any_true(a4)) continue;
+                            if (wasm_i32x4_all_true(wasm_i32x4_eq(a4, amask))) {
+                                wasm_v128_store(dst + i, px4);
+                                continue;
+                            }
+                            for (int k = 0; k < 4; k++) {
+                                uint32_t t = s[i + k];
+                                if (t < 0x01000000u) continue;
+                                if (t >= 0xff000000u) { dst[i + k] = t; continue; }
+                                dst[i + k] = d9k_blend_k2_t(dst[i + k], t, t >> 24, opaque);
+                            }
+                        }
+#endif
+                        for (; i < n; i++) {
                             uint32_t t = s[i];
                             if (t < 0x01000000u) continue;
                             if (t >= 0xff000000u) { dst[i] = t; continue; }
@@ -856,6 +875,7 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
                                 for (int i = i0; i < i1; i++) {
                                     ++x;
                                     uint32_t n0 = r0[x], n1 = r1[x];
+                                    if ((p0 | n0 | p1 | n1) < 0x01000000u) { p0 = n0; p1 = n1; continue; }
                                     uint32_t t = d9k_lerp_2d_half(p0, n0, p1, n1);
                                     p0 = n0; p1 = n1;
                                     if (t < 0x01000000u) continue;
@@ -876,6 +896,7 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
                                 for (int i = i0; i < i1; i++) {
                                     ++x;
                                     uint32_t n0 = r0[x], n1 = r1[x];
+                                    if ((p0 | n0 | p1 | n1) < 0x01000000u) { p0 = n0; p1 = n1; continue; }
                                     uint32_t t = d9k_lerp_2d(p0, n0, p1, n1, wx, wy);
                                     p0 = n0; p1 = n1;
                                     if (t < 0x01000000u) continue;
@@ -925,7 +946,61 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
                         }
                     }
                 } else if (alpha_only && kind == 2) {
-                    if (wy == 0) {
+                    if (dU == 65536) {
+                        int x = (int)(curU >> 16);
+                        uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                        if (wy == 0) {
+                            uint32_t p0 = r0[x];
+                            for (int i = i0; i < i1; i++) {
+                                uint32_t n0 = r0[++x];
+                                uint32_t t = wx == 0 ? p0 : d9k_lerp_1d(p0, n0, wx);
+                                p0 = n0;
+                                if (t < 0x01000000u) continue;
+                                uint32_t sa = ((t >> 24) * va) >> 8;
+                                if (sa == 0) continue;
+                                if (sa == 255) { dst[i] = 0xff000000u | (t & 0x00ffffffu); continue; }
+                                dst[i] = d9k_blend_k2_t(dst[i], t, sa, opaque);
+                            }
+                        } else if (wx == 0) {
+                            for (int i = i0; i < i1; i++, x++) {
+                                uint32_t t = d9k_lerp_1d(r0[x], r1[x], wy);
+                                if (t < 0x01000000u) continue;
+                                uint32_t sa = ((t >> 24) * va) >> 8;
+                                if (sa == 0) continue;
+                                if (sa == 255) { dst[i] = 0xff000000u | (t & 0x00ffffffu); continue; }
+                                dst[i] = d9k_blend_k2_t(dst[i], t, sa, opaque);
+                            }
+                        } else if (wx == 128u && wy == 128u) {
+                            uint32_t p0 = r0[x], p1 = r1[x];
+                            for (int i = i0; i < i1; i++) {
+                                ++x;
+                                uint32_t n0 = r0[x], n1 = r1[x];
+                                if ((p0 | n0 | p1 | n1) < 0x01000000u) { p0 = n0; p1 = n1; continue; }
+                                uint32_t t = d9k_lerp_2d_half(p0, n0, p1, n1);
+                                p0 = n0; p1 = n1;
+                                if (t < 0x01000000u) continue;
+                                uint32_t sa = ((t >> 24) * va) >> 8;
+                                if (sa == 0) continue;
+                                if (sa == 255) { dst[i] = 0xff000000u | (t & 0x00ffffffu); continue; }
+                                dst[i] = d9k_blend_k2_t(dst[i], t, sa, opaque);
+                            }
+                        } else {
+                            uint32_t p0 = r0[x], p1 = r1[x];
+                            for (int i = i0; i < i1; i++) {
+                                ++x;
+                                uint32_t n0 = r0[x], n1 = r1[x];
+                                if ((p0 | n0 | p1 | n1) < 0x01000000u) { p0 = n0; p1 = n1; continue; }
+                                uint32_t t = d9k_lerp_2d(p0, n0, p1, n1, wx, wy);
+                                p0 = n0; p1 = n1;
+                                if (t < 0x01000000u) continue;
+                                uint32_t sa = ((t >> 24) * va) >> 8;
+                                if (sa == 0) continue;
+                                if (sa == 255) { dst[i] = 0xff000000u | (t & 0x00ffffffu); continue; }
+                                dst[i] = d9k_blend_k2_t(dst[i], t, sa, opaque);
+                            }
+                        }
+                        curU += (long long)(i1 - i0) * 65536LL;
+                    } else if (wy == 0) {
                         for (int i = i0; i < i1; i++) {
                             int x0 = (int)(curU >> 16);
                             uint32_t wx = (uint32_t)((curU >> 8) & 255u);
