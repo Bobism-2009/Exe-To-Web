@@ -99,6 +99,10 @@ fn lset(o: int, i: int, es: int, v: unsigned long) {
 }
 
 fn vmem_load(a: unsigned long, o: int, n: int) {
+    if (in_mem(a, (unsigned long)n)) {
+        memcpy(&V[o], &MEM[a - MEM_BASE], n);
+        return;
+    }
     for (i, n) V[o + i] = (unsigned char)rd8(a + (unsigned long)i);
 }
 

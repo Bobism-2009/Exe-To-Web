@@ -176,7 +176,7 @@ EM_JS(void, nx_wa_play_static_js, (uint32_t id, const uint8_t* ptr, int bytes, i
     v.src = src;
 });
 
-EM_JS(void, nx_wa_stream_push_js, (uint32_t id, const uint8_t* ptr, int bytes, int rate, int chans, int bits, float gain), {
+EM_JS(void, nx_wa_stream_push_js, (uint32_t id, unsigned char* ptr, int bytes, int rate, int chans, int bits, double gain), {
     var wa = Module.__nxwa;
     if (!wa) return;
     var ctx = wa.ctx;

@@ -667,6 +667,11 @@ fn wave_pcm_wav(o: WaveDev, pcm: string): string {
     return out + pcm;
 }
 
+#if defined(__wasm__)
+extern fn nx_wa_init_js(): void;
+extern fn nx_wa_stream_push_js(id: unsigned int, ptr: *unsigned char, bytes: int, rate: int, chans: int, bits: int, gain: float): void;
+#endif
+
 fn wave_write(): unsigned long {
     let h = arg(0);
     let hdr = arg(1);
@@ -674,10 +679,18 @@ fn wave_write(): unsigned long {
     let n = (int)rd32(hdr + ptr_size());
     if (n < 0) n = 0;
     if (n > 0x400000) n = 0x400000;
-    let pcm = n == 0 ? "" : mem_read_str(rdptr(hdr), (unsigned long)n);
+    let p = rdptr(hdr);
+#if defined(__wasm__)
+    if (n > 0 && in_mem(p, (unsigned long)n)) {
+        nx_wa_init_js();
+        nx_wa_stream_push_js((unsigned int)h, &MEM[p - MEM_BASE], n, WAVE[h].rate, WAVE[h].chans, WAVE[h].bits, (float)WAVE[h].volume / 255.0);
+    }
+#else
+    let pcm = n == 0 ? "" : mem_read_str(p, (unsigned long)n);
     let mark = len(pcm) > 0 ? (string)b8(pcm, 0) : "0";
     let id = snd_load("wave:" + hex(h) + ":" + (string)n + ":" + mark, wave_pcm_wav(WAVE[h], pcm));
     if (id != 0) snd_play(id, false, WAVE[h].volume);
+#endif
     let f = wave_hdr_flags(hdr);
     wr32(f, rd32(f) | 1);
     return 0;
