@@ -734,6 +734,26 @@ static bool w_ins(W& w, const Ins& ins) {
         } else {
             w.i64c((int64_t)(ins.val & (uint64_t)mask)); w.set(V_TMP2);
         }
+        if (!W64 && (ins.alu == 0 || ins.alu == 1)) {
+            // 32-bit ROL (0) / ROR (1)
+            w.get(V_TMP2); w.u8(0x50); w.u8(0x45);
+            w.u8(0x04); w.u8(0x40);
+            w.get(V_TMP); w.u8(0xa7); w.get(V_TMP2); w.u8(0xa7);
+            w.u8(ins.alu == 0 ? 0x77 : 0x78); // i32.rotl / i32.rotr
+            w.u8(0xad); w.set(V_RES);
+            w_write_reg(w, ins.rd, 4);
+            w.i32c(0); w.set(V_ACC);
+            if (ins.alu == 0) {
+                w.get(V_RES); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 1);
+                w.get(V_RES); w.i64c(31); w.u8(0x88); w.get(V_RES); w.u8(0x85); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x800);
+            } else {
+                w.get(V_RES); w.i64c(31); w.u8(0x88); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 1);
+                w.get(V_RES); w.i64c(31); w.u8(0x88); w.get(V_RES); w.i64c(30); w.u8(0x88); w.u8(0x85); w.u8(0xa7); w.i32c(1); w.u8(0x71); w_or_bit(w, 0x800);
+            }
+            w_merge(w, 0x801);
+            w.u8(0x0b);
+            return true;
+        }
         w.get(V_TMP2); w.u8(0x50);
         w.u8(0x04); w.u8(0x40);
         w.u8(0x0b);
@@ -862,8 +882,9 @@ static bool w_ins(W& w, const Ins& ins) {
         w.u8(0x0b);
         return true;
     }
-    // 8-bit TEST (K_TEST) and 8-bit CMP (K_ALU, alu == 7): read-only + flags.
-    if ((ins.kind == K_TEST || (ins.kind == K_ALU && ins.alu == 7)) && ins.sz == 1) {
+    // 8-bit TEST (K_TEST) and 8-bit ALU (K_ALU, sz == 1: ADD/OR/AND/SUB/XOR/CMP).
+    if ((ins.kind == K_TEST || ins.kind == K_ALU) && ins.sz == 1) {
+        if (ins.kind == K_ALU && ins.alu != 0 && ins.alu != 1 && ins.alu != 4 && ins.alu != 5 && ins.alu != 6 && ins.alu != 7) return false;
         auto load8 = [&](int dst, int greg, int mem) -> bool {
             if (mem) {
                 if (!w_addr(w, ins.ea, 1, ins.ip)) return false;
@@ -888,16 +909,96 @@ static bool w_ins(W& w, const Ins& ins) {
             if (!load8(V_TMP, ins.rd, 0)) return false;
             if (!load8(V_TMP2, ins.rs, 0)) return false;
         }
-        if (ins.kind == K_TEST) {
-            w.get(V_TMP); w.get(V_TMP2); w.u8(0x83); // i64.and
-            w.set(V_RES);
-            w_logic_flags(w, 1);
-        } else {
-            w.get(V_TMP); w.get(V_TMP2); w.u8(0x7d); // i64.sub
-            w.i64c(0xff); w.u8(0x83);                // & 0xff
-            w.set(V_RES);
-            w_arith_flags(w, 1, 1, 0);
+        int logic = ins.kind == K_TEST || (ins.alu == 1 || ins.alu == 4 || ins.alu == 6);
+        int sub = ins.kind == K_ALU && (ins.alu == 5 || ins.alu == 7);
+        w.get(V_TMP); w.get(V_TMP2);
+        if (ins.kind == K_TEST || ins.alu == 4) w.u8(0x83);      // and
+        else if (ins.alu == 0) w.u8(0x7c);                       // add
+        else if (ins.alu == 1) w.u8(0x84);                       // or
+        else if (ins.alu == 6) w.u8(0x85);                       // xor
+        else w.u8(0x7d);                                         // sub / cmp
+        w.i64c(0xff); w.u8(0x83);
+        w.set(V_RES);
+        if (ins.kind == K_ALU && ins.alu != 7) {
+            if (ins.memdst) {
+                w.get(V_ACC); w.get(V_RES); w.memop(0x3c); // i64.store8
+            } else {
+                int vd = vreg(ins.rd & 3);
+                if (vd < 0) return false;
+                if (ins.rd < 4) {
+                    w.get(vd); w.i64c((int64_t)0xffffff00ULL); w.u8(0x83);
+                    w.get(V_RES); w.u8(0x84);
+                    w.set(vd);
+                } else {
+                    w.get(vd); w.i64c((int64_t)0xffff00ffULL); w.u8(0x83);
+                    w.get(V_RES); w.i64c(8); w.u8(0x86); w.u8(0x84);
+                    w.set(vd);
+                }
+            }
         }
+        if (logic) w_logic_flags(w, 1);
+        else w_arith_flags(w, 1, sub, 0);
+        return true;
+    }
+    if (ins.kind == K_REP) {
+        if (W64) return false;
+        // Bail to interpreter if DF == 1.
+        w.get(V_FLAGS); w.i32c(0x400); w.u8(0x71); w_fault_if(w, ins.ip);
+        int va = vreg(0), vc = vreg(1), vsi = vreg(6), vdi = vreg(7);
+        w.get(vc); w_low32(w); w.set(V_TMP); // count = ecx
+        w.get(V_TMP); w.u8(0x50); w.u8(0x45); // if (count != 0)
+        w.u8(0x04); w.u8(0x40);
+        auto bail3 = [&]() {
+            w.u8(0x04); w.u8(0x40);
+            w.i64c((int64_t)ins.ip); w.set(V_RIP);
+            w.u8(0x0c); w.leb(3);
+            w.u8(0x0b);
+        };
+        if (ins.sz == 4) {
+            w.get(V_TMP); w.i64c(2); w.u8(0x86); w.set(V_TMP2); // bytes = count * 4
+        } else {
+            w.get(V_TMP); w.set(V_TMP2); // bytes = count
+        }
+        // Check dst [edi, edi + bytes) in [V_BASE, V_BASE + V_SIZE).
+        w.get(vdi); w_low32(w); w.get(V_BASE); w.u8(0x7d); w.set(V_OFF);
+        w.get(vdi); w_low32(w); w.get(V_BASE); w.u8(0x54); bail3();
+        w.get(V_OFF); w.get(V_TMP2); w.u8(0x7c); w.get(V_SIZE); w.u8(0x56); bail3();
+        w.get(P_MEM); w.get(V_OFF); w.u8(0xa7); w.u8(0x6a); w.set(V_ACC); // host dst ptr (i32)
+        if (ins.alu == 0) {
+            // rep movsb / movsd: check src [esi, esi + bytes) and non-overlapping forward.
+            w.get(vsi); w_low32(w); w.get(V_BASE); w.u8(0x7d); w.set(V_ADDR);
+            w.get(vsi); w_low32(w); w.get(V_BASE); w.u8(0x54); bail3();
+            w.get(V_ADDR); w.get(V_TMP2); w.u8(0x7c); w.get(V_SIZE); w.u8(0x56); bail3();
+            // If dst > src && dst < src + bytes, bail so interpreter repeats pattern.
+            w.get(V_OFF); w.get(V_ADDR); w.u8(0x56);
+            w.get(V_OFF); w.get(V_ADDR); w.get(V_TMP2); w.u8(0x7c); w.u8(0x54);
+            w.u8(0x71); bail3();
+            // memory.copy(dst, src, bytes)
+            w.get(V_ACC);
+            w.get(P_MEM); w.get(V_ADDR); w.u8(0xa7); w.u8(0x6a);
+            w.get(V_TMP2); w.u8(0xa7);
+            w.u8(0xfc); w.u8(0x0a); w.u8(0x00); w.u8(0x00);
+            w.get(vsi); w.get(V_TMP2); w.u8(0x7c); w_low32(w); w.set(vsi);
+        } else if (ins.sz == 1) {
+            // rep stosb: memory.fill(dst, al, bytes)
+            w.get(V_ACC);
+            w.get(va); w.u8(0xa7);
+            w.get(V_TMP2); w.u8(0xa7);
+            w.u8(0xfc); w.u8(0x0b); w.u8(0x00);
+        } else {
+            // rep stosd: tight i32.store loop
+            w.get(V_TMP); w.set(V_ADDR); // rem = count
+            w.u8(0x03); w.u8(0x40); // loop
+            w.get(V_ACC); w.get(va); w.u8(0xa7); w.memop(0x36); // i32.store
+            w.get(V_ACC); w.i32c(4); w.u8(0x6a); w.set(V_ACC);
+            w.get(V_ADDR); w.i64c(1); w.u8(0x7d); w.set(V_ADDR);
+            w.get(V_ADDR); w.u8(0x50); w.u8(0x45);
+            w.u8(0x0d); w.leb(0); // br_if 0
+            w.u8(0x0b); // end loop
+        }
+        w.get(vdi); w.get(V_TMP2); w.u8(0x7c); w_low32(w); w.set(vdi);
+        w.i64c(0); w.set(vc);
+        w.u8(0x0b); // end if (count != 0)
         return true;
     }
     if (ins.kind == K_XCHG) {

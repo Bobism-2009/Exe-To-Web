@@ -53,7 +53,7 @@ struct Ins {
     uint64_t target;
 };
 
-enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX, K_MOV8, K_SETCC, K_LEAVE, K_CMOV, K_MOV16, K_XCHG };
+enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX, K_MOV8, K_SETCC, K_LEAVE, K_CMOV, K_MOV16, K_XCHG, K_REP };
 
 static bool read_ea(Dec& d, EA& ea, int& regf, int& rmreg, int& ismem) {
     uint8_t modrm = d.fetch();
@@ -117,7 +117,15 @@ static bool decode_one(Dec d0, Ins& ins) {
     ins.sz = sz;
     ins.rd = -1; ins.rs = -1;
     auto finish = [&]() { ins.next = d.ip; return d.ok; };
-    if (f3 && op != 0xc3 && op != 0xc2) return false;
+    if (f3) {
+        if (!d.is64 && !p66 && (op == 0xa4 || op == 0xa5 || op == 0xaa || op == 0xab)) {
+            ins.kind = K_REP;
+            ins.alu = (op == 0xaa || op == 0xab) ? 1 : 0; // 0=movs, 1=stos
+            ins.sz = (op == 0xa4 || op == 0xaa) ? 1 : 4;
+            return finish();
+        }
+        if (op != 0xc3 && op != 0xc2) return false;
+    }
     if (p66) {
         if (op == 0x90) { ins.kind = K_NOP; return finish(); }
         if (op == 0x89 || op == 0x8b) {
@@ -194,12 +202,12 @@ static bool decode_one(Dec d0, Ins& ins) {
         ins.sz = (d.rex & 8) ? 8 : 4;
         return finish();
     }
-    // test al, imm8 / test eax, imm32 / cmp al, imm8
-    if (!d.is64 && (op == 0xa8 || op == 0x3c)) {
+    // test al, imm8 / alu al, imm8 (04/0C/24/2C/34/3C)
+    if (!d.is64 && (op == 0xa8 || op == 0x04 || op == 0x0c || op == 0x24 || op == 0x2c || op == 0x34 || op == 0x3c)) {
         uint8_t b = d.fetch();
         if (!d.ok) return false;
         ins.kind = op == 0xa8 ? K_TEST : K_ALU;
-        ins.alu = op == 0xa8 ? 0 : 7;
+        ins.alu = op == 0xa8 ? 0 : (op == 0x04 ? 0 : op == 0x0c ? 1 : op == 0x24 ? 4 : op == 0x2c ? 5 : op == 0x34 ? 6 : 7);
         ins.imm = 1;
         ins.rd = 0;
         ins.val = b;
@@ -378,15 +386,15 @@ static bool decode_one(Dec d0, Ins& ins) {
         }
         return finish();
     }
-    // 8-bit TEST (84) and CMP (38/3A) — read-only + flags, safe for all 8-bit regs.
-    if (!d.is64 && (op == 0x84 || op == 0x38 || op == 0x3a)) {
+    // 8-bit TEST (84) and 8-bit ALU (00/02, 08/0A, 20/22, 28/2A, 30/32, 38/3A)
+    if (!d.is64 && (op == 0x84 || op == 0x00 || op == 0x02 || op == 0x08 || op == 0x0a || op == 0x20 || op == 0x22 || op == 0x28 || op == 0x2a || op == 0x30 || op == 0x32 || op == 0x38 || op == 0x3a)) {
         EA ea; int regf = 0, rmreg = 0, ismem = 0;
         if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
         ins.kind = op == 0x84 ? K_TEST : K_ALU;
-        ins.alu = op == 0x84 ? 0 : 7;
+        ins.alu = op == 0x84 ? 0 : ((op >> 3) & 7);
         ins.sz = 1;
         ins.ea = ea;
-        if (op == 0x3a) {
+        if ((op & 2) != 0 && op != 0x84) {
             ins.rd = regf;
             if (ismem) ins.memsrc = 1; else ins.rs = rmreg;
         } else {
@@ -395,16 +403,16 @@ static bool decode_one(Dec d0, Ins& ins) {
         }
         return finish();
     }
-    // 8-bit TEST r/m8, imm8 (F6 /0) and CMP r/m8, imm8 (80 /7)
+    // 8-bit TEST r/m8, imm8 (F6 /0) and 8-bit ALU r/m8, imm8 (80 /0,/1,/4,/5,/6,/7)
     if (!d.is64 && (op == 0xf6 || op == 0x80)) {
         EA ea; int regf = 0, rmreg = 0, ismem = 0;
         if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
         if (op == 0xf6 && regf != 0) return false;
-        if (op == 0x80 && regf != 7) return false;
+        if (op == 0x80 && (regf == 2 || regf == 3)) return false;
         uint8_t b = d.fetch();
         if (!d.ok) return false;
         ins.kind = op == 0xf6 ? K_TEST : K_ALU;
-        ins.alu = op == 0xf6 ? 0 : 7;
+        ins.alu = op == 0xf6 ? 0 : regf;
         ins.imm = 1;
         ins.val = b;
         ins.sz = 1;
@@ -576,7 +584,8 @@ static bool decode_one(Dec d0, Ins& ins) {
     if (op == 0xc1 || op == 0xd1 || op == 0xd3) {
         EA ea; int regf = 0, rmreg = 0, ismem = 0;
         if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
-        if (ismem || (regf != 4 && regf != 5 && regf != 7)) return false;
+        bool ok_rot = !d.is64 && (regf == 0 || regf == 1);
+        if (ismem || (!ok_rot && regf != 4 && regf != 5 && regf != 7)) return false;
         ins.kind = K_SHIFT; ins.alu = regf; ins.rd = rmreg;
         if (op == 0xd1) ins.val = 1;
         else if (op == 0xd3) ins.val = 0x100;

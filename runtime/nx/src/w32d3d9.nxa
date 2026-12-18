@@ -11,6 +11,9 @@
 
 inline_cpp! {
 #include <vector>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 // resize then fill through a raw pointer: assign(n, v) fills element by element
 template <class T> static void nx_vfill_t(std::vector<T>* v, long long n, T fill) {
     size_t k = (size_t)(n < 0 ? 0 : n);
@@ -586,6 +589,18 @@ extern "C" void d9k_fast_point(uint32_t* px, int base, int n,
 
 static inline uint32_t d9k_lerp_2d(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t wx, uint32_t wy) {
     if (c00 == c10 && c00 == c01 && c00 == c11) return c00;
+#if defined(__wasm_simd128__)
+    uint16_t iwx = (uint16_t)(256u - wx);
+    uint16_t iwy = (uint16_t)(256u - wy);
+    v128_t a = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make((int)c00, (int)c01, 0, 0));
+    v128_t b = wasm_u16x8_extend_low_u8x16(wasm_i32x4_make((int)c10, (int)c11, 0, 0));
+    v128_t h = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(a, wasm_i16x8_splat((int16_t)iwx)),
+                                             wasm_i16x8_mul(b, wasm_i16x8_splat((int16_t)wx))), 8);
+    v128_t h1 = wasm_i64x2_shuffle(h, h, 1, 1);
+    v128_t v = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(h, wasm_i16x8_splat((int16_t)iwy)),
+                                             wasm_i16x8_mul(h1, wasm_i16x8_splat((int16_t)wy))), 8);
+    return (uint32_t)wasm_i32x4_extract_lane(wasm_u8x16_narrow_i16x8(v, v), 0);
+#else
     uint32_t iwx = 256u - wx;
     uint32_t iwy = 256u - wy;
     uint32_t rb0 = ((c00 & 0xff00ffu) * iwx + (c10 & 0xff00ffu) * wx) >> 8;
@@ -595,6 +610,7 @@ static inline uint32_t d9k_lerp_2d(uint32_t c00, uint32_t c10, uint32_t c01, uin
     uint32_t ag1 = (((c01 >> 8) & 0xff00ffu) * iwx + ((c11 >> 8) & 0xff00ffu) * wx) >> 8;
     uint32_t ag = (((ag0 & 0xff00ffu) * iwy + (ag1 & 0xff00ffu) * wy) >> 8) & 0xff00ffu;
     return rbv | (ag << 8);
+#endif
 }
 
 static inline uint32_t d9k_lerp_1d(uint32_t c0, uint32_t c1, uint32_t wx) {
@@ -1324,7 +1340,20 @@ extern "C" void d9k_stretch_lin(uint32_t* dst, int dw, int dh,
             if (y0 == y1 || wy == 0) {
                 d9k_blit_row(drow + x_lo, r0 + sx0 + x_lo, x_hi - x_lo, orr);
             } else {
-                for (int x = x_lo; x < x_hi; x++) {
+                int x = x_lo;
+#if defined(__wasm_simd128__)
+                v128_t vw = wasm_i16x8_splat((int16_t)wy);
+                v128_t viw = wasm_i16x8_splat((int16_t)(256u - wy));
+                v128_t vor = wasm_i32x4_splat((int)orr);
+                for (; x + 1 < x_hi; x += 2) {
+                    v128_t a = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(r0 + sx0 + x));
+                    v128_t b = wasm_u16x8_extend_low_u8x16(wasm_v128_load64_zero(r1 + sx0 + x));
+                    v128_t r = wasm_u16x8_shr(wasm_i16x8_add(wasm_i16x8_mul(a, viw), wasm_i16x8_mul(b, vw)), 8);
+                    v128_t p = wasm_v128_or(wasm_u8x16_narrow_i16x8(r, r), vor);
+                    wasm_v128_store64_lane(drow + x, p, 0);
+                }
+#endif
+                for (; x < x_hi; x++) {
                     drow[x] = d9k_lerp_1d(r0[sx0 + x], r1[sx0 + x], wy) | orr;
                 }
             }
