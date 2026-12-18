@@ -1363,6 +1363,7 @@ fn ds_method(): unsigned long {
         ds_set_format(b, d != 0 ? rdptr(d + 16) : (unsigned long)0);
         wrptr(arg(2), b);
 #if defined(__wasm__)
+        if (GUI_STATS) con_log("[dsound] CreateSoundBuffer primary=" + (string)(primary ? 1 : 0) + " size=" + (string)size + " rate=" + (string)DX[b].rate + " ch=" + (string)DX[b].chans + " bits=" + (string)DX[b].bits);
         dx_log_once("dsbuf", "[dsound] sound buffers active via Web Audio / AudioWorklet");
 #else
         dx_log_once("dsbuf", "[dsound] sound buffers are emulated; static buffers play, streams are silent");
@@ -1409,6 +1410,10 @@ fn dsbuf_method(): unsigned long {
     let s = dx_self();
     if (!DX.has(s)) return 0x80070057;
     if (m == "QueryInterface") {
+        let iid = arg(1);
+        let d0 = iid != 0 ? (unsigned long)rd32(iid) : (unsigned long)0;
+        // Accept IUnknown (0x00000000), IDirectSoundBuffer (0x279afa85), IDirectSoundBuffer8 (0x6825a449).
+        if (d0 != 0x00000000 && d0 != 0x279afa85 && d0 != 0x6825a449) return 0x80004002;
         DX[s].ref += 1;
         wrptr(arg(2), s);
         return 0;
@@ -1489,6 +1494,7 @@ fn dsbuf_method(): unsigned long {
         DX[s].looping = looping;
         DX[s].play_ms = now_ms() - (float)DX[s].stop_pos / ds_byte_rate(DX[s]) * 1000.0;
 #if defined(__wasm__)
+        if (GUI_STATS) con_log("[dsound] Play primary=" + (string)(DX[s].primary ? 1 : 0) + " loop=" + (string)(looping ? 1 : 0) + " bytes=" + (string)DX[s].bytes + " gen=" + (string)DX[s].gen);
         if (!DX[s].primary && DX[s].pixels != 0 && DX[s].bytes > 0 && in_mem(DX[s].pixels, (unsigned long)DX[s].bytes)) {
             nx_wa_init_js();
             let g = (float)DX[s].volume / 255.0;
