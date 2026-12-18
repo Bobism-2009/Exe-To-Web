@@ -53,7 +53,7 @@ struct Ins {
     uint64_t target;
 };
 
-enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX, K_MOV8, K_SETCC, K_LEAVE, K_CMOV, K_MOV16, K_XCHG, K_REP };
+enum { K_ALU = 1, K_MOVI, K_LEA, K_INC, K_DEC, K_PUSH, K_POP, K_JCC, K_JMP, K_TEST, K_SHIFT, K_NOP, K_CALL, K_RET, K_MOVZX, K_MOVSX, K_MOV8, K_SETCC, K_LEAVE, K_CMOV, K_MOV16, K_XCHG, K_REP, K_FPU };
 
 static bool read_ea(Dec& d, EA& ea, int& regf, int& rmreg, int& ismem) {
     uint8_t modrm = d.fetch();
@@ -592,14 +592,81 @@ static bool decode_one(Dec d0, Ins& ins) {
         else { uint8_t b = d.fetch(); if (!d.ok) return false; ins.val = b & (sz == 8 ? 63 : 31); }
         return finish();
     }
+    // 32-bit x87 FPU (D8..DF)
+    if (!d.is64 && op >= 0xd8 && op <= 0xdf) {
+        EA ea; int regf = 0, rmreg = 0, ismem = 0;
+        if (!read_ea(d, ea, regf, rmreg, ismem)) return false;
+        ins.kind = K_FPU;
+        if (ismem) {
+            ins.ea = ea;
+            if (op == 0xd8 || op == 0xdc) {
+                ins.sz = op == 0xd8 ? 4 : 8;
+                ins.memsrc = 1;
+                if (regf == 2 || regf == 3) { ins.alu = 15; ins.imm = regf == 3 ? 1 : 0; return finish(); }
+                ins.alu = regf == 0 ? 4 : regf == 1 ? 5 : regf == 4 ? 6 : regf == 5 ? 7 : regf == 6 ? 8 : 9;
+                return finish();
+            }
+            if (op == 0xd9 || op == 0xdd) {
+                ins.sz = op == 0xd9 ? 4 : 8;
+                if (regf == 0) { ins.alu = 0; ins.memsrc = 1; return finish(); }
+                if (regf == 2 || regf == 3) { ins.alu = regf; ins.memdst = 1; return finish(); }
+                return false;
+            }
+            if ((op == 0xdb || op == 0xdf) && regf == 0) {
+                ins.alu = 1; ins.sz = op == 0xdb ? 4 : 2; ins.memsrc = 1;
+                return finish();
+            }
+            return false;
+        }
+        // Register-form x87
+        if (op == 0xd8) {
+            if (regf == 2 || regf == 3) { ins.alu = 15; ins.rs = rmreg; ins.imm = regf == 3 ? 1 : 0; return finish(); }
+            ins.alu = regf == 0 ? 4 : regf == 1 ? 5 : regf == 4 ? 6 : regf == 5 ? 7 : regf == 6 ? 8 : 9;
+            ins.rd = 0; ins.rs = rmreg; ins.imm = 0;
+            return finish();
+        }
+        if (op == 0xd9) {
+            if (regf == 0) { ins.alu = 0; ins.rs = rmreg; return finish(); } // FLD ST(i)
+            if (regf == 1) { ins.alu = 14; ins.rs = rmreg; return finish(); } // FXCH ST(i)
+            if (regf == 4 && rmreg == 0) { ins.alu = 10; return finish(); } // FCHS
+            if (regf == 4 && rmreg == 1) { ins.alu = 11; return finish(); } // FABS
+            if (regf == 5 && rmreg == 0) { ins.alu = 12; return finish(); } // FLD1
+            if (regf == 5 && rmreg == 6) { ins.alu = 13; return finish(); } // FLDZ
+            return false;
+        }
+        if (op == 0xdc) {
+            if (regf == 2 || regf == 3) return false;
+            // DC C0..FF: ST(i) = ST(i) op ST(0); note DC E0..EF is FSUBR/FSUB swapped vs D8
+            ins.alu = regf == 0 ? 4 : regf == 1 ? 5 : regf == 4 ? 7 : regf == 5 ? 6 : regf == 6 ? 9 : 8;
+            ins.rd = rmreg; ins.rs = 0; ins.imm = 0;
+            return finish();
+        }
+        if (op == 0xdd) {
+            if (regf == 2 || regf == 3) { ins.alu = regf; ins.rd = rmreg; return finish(); } // FST/FSTP ST(i)
+            return false;
+        }
+        if (op == 0xde) {
+            if (regf == 2 || regf == 3) return false;
+            // DE C0..FF: FADDP/FMULP/FSUBRP/FSUBP/FDIVRP/FDIVP ST(i), ST(0) + pop
+            ins.alu = regf == 0 ? 4 : regf == 1 ? 5 : regf == 4 ? 7 : regf == 5 ? 6 : regf == 6 ? 9 : 8;
+            ins.rd = rmreg; ins.rs = 0; ins.imm = 1;
+            return finish();
+        }
+        if (op == 0xdf && regf == 4 && rmreg == 0) {
+            ins.alu = 16; // FNSTSW AX
+            return finish();
+        }
+        return false;
+    }
     return false;
 }
 
+static unsigned long long nx_fpu_ptr(double* p) { return (unsigned long long)(uintptr_t)p; }
 extern "C" int nx_jit_exec(unsigned long long* R, unsigned long long* io, uint8_t* mem, unsigned long long mem_base, unsigned long long mem_size, int is64);
 extern "C" void nx_jit_reset();
 }
 
-let JIT_IO: unsigned long[4];
+let JIT_IO: unsigned long[6];
 
 fn jit_reset() {
     nx_jit_reset();
@@ -610,14 +677,19 @@ fn jit_exec(limit: long): int {
 #if !defined(__wasm__)
     if (!X64) return 0;
 #endif
+    if (FPU_R == null) fpu_reset();
     JIT_IO[0] = RIP;
     JIT_IO[1] = (unsigned long)FL;
     JIT_IO[2] = (unsigned long)STEPS;
     JIT_IO[3] = (unsigned long)limit;
+    JIT_IO[4] = nx_fpu_ptr(FPU_R);
+    JIT_IO[5] = (unsigned long)(FPU_TOP & 7) | ((unsigned long)(FPU_SW & 0xffff) << 16);
     let n = nx_jit_exec(&R[0], &JIT_IO[0], MEM, MEM_BASE, MEM_SIZE, X64 ? 1 : 0);
     if (n == 0) return 0;
     RIP = JIT_IO[0] & AMASK;
     FL = (unsigned int)JIT_IO[1];
     STEPS = (long)JIT_IO[2];
+    FPU_TOP = (int)(JIT_IO[5] & 7);
+    FPU_SW = (int)((JIT_IO[5] >> 16) & 0xffff);
     return 1;
 }

@@ -270,7 +270,8 @@ enum {
     P_R = 0, P_IO = 1, P_MEM = 2, P_BLO = 3, P_BHI = 4, P_SLO = 5, P_SHI = 6,
     V_RAX = 7, V_RCX, V_RDX, V_RBX, V_RSP, V_RBP, V_RSI, V_RDI, V_R8, V_R9, V_R12, V_R13, V_R14, V_R15,
     V_STEPS, V_LIMIT, V_TMP, V_TMP2, V_RES, V_BASE, V_SIZE, V_RIP, V_ADDR, V_OFF,
-    V_FLAGS, V_ACC
+    V_FLAGS, V_ACC, V_FPTR, V_FTOP, V_FSW,
+    V_FTMP, V_FTMP2
 };
 
 struct W {
@@ -355,6 +356,16 @@ static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
                 if (it.ea.base >= 0 && vreg(it.ea.base) < 0) return 0;
                 if (it.ea.index >= 0 && vreg(it.ea.index) < 0) return 0;
             } else if (it.imm && it.rs >= 0 && vreg(it.rs) < 0) return 0;
+            continue;
+        }
+        if (it.kind == K_FPU) {
+            if (W64) return 0;
+            if (it.memsrc || it.memdst) {
+                if (it.ea.rip == 1) return 0;
+                if (it.ea.rip != 2 && it.ea.base < 0 && it.ea.index < 0) return 0;
+                if (it.ea.base >= 0 && vreg(it.ea.base) < 0) return 0;
+                if (it.ea.index >= 0 && vreg(it.ea.index) < 0) return 0;
+            }
             continue;
         }
         if (it.kind == K_MOV8 || it.kind == K_SETCC || it.sz == 1) {
@@ -940,6 +951,140 @@ static bool w_ins(W& w, const Ins& ins) {
         else w_arith_flags(w, 1, sub, 0);
         return true;
     }
+    if (ins.kind == K_FPU) {
+        if (W64) return false;
+        auto fpu_addr = [&](int slot) {
+            // V_FPTR + (((V_FTOP + slot) & 7) << 3)
+            w.get(V_FPTR);
+            w.get(V_FTOP);
+            if (slot != 0) { w.i32c(slot); w.u8(0x6a); }
+            w.i32c(7); w.u8(0x71);
+            w.i32c(3); w.u8(0x74);
+            w.u8(0x6a);
+        };
+        auto fpu_load_st = [&](int slot) { fpu_addr(slot); w.memop(0x2b); }; // f64.load
+        auto fpu_push = [&]() {
+            // Assumes f64 value is in V_FTMP.
+            w.get(V_FTOP); w.i32c(1); w.u8(0x6b); w.i32c(7); w.u8(0x71); w.set(V_FTOP);
+            fpu_addr(0); w.get(V_FTMP); w.memop(0x39); // f64.store
+        };
+        auto fpu_pop = [&]() {
+            w.get(V_FTOP); w.i32c(1); w.u8(0x6a); w.i32c(7); w.u8(0x71); w.set(V_FTOP);
+        };
+        auto fpu_const = [&](double d) {
+            uint8_t b[8];
+            memcpy(b, &d, 8);
+            w.u8(0x44);
+            for (int k = 0; k < 8; k++) w.u8(b[k]);
+        };
+        auto load_fmem = [&](int s) -> bool {
+            if (!w_addr(w, ins.ea, s, ins.ip)) return false;
+            w.get(V_ACC);
+            if (s == 4) { w.memop(0x2a); w.u8(0xbb); } // f32.load -> f64.promote_f32
+            else { w.memop(0x2b); }                     // f64.load
+            return true;
+        };
+        int op = ins.alu;
+        if (op == 0) { // FLD
+            if (ins.memsrc) { if (!load_fmem(ins.sz)) return false; }
+            else fpu_load_st(ins.rs);
+            w.set(V_FTMP);
+            fpu_push();
+            return true;
+        }
+        if (op == 1) { // FILD
+            if (!w_addr(w, ins.ea, ins.sz, ins.ip)) return false;
+            w.get(V_ACC);
+            if (ins.sz == 2) w.memop(0x2e); // i32.load16_s
+            else w.memop(0x28);             // i32.load
+            w.u8(0xb7); // f64.convert_i32_s
+            w.set(V_FTMP);
+            fpu_push();
+            return true;
+        }
+        if (op == 2 || op == 3) { // FST / FSTP
+            fpu_load_st(0); w.set(V_FTMP);
+            if (ins.memdst) {
+                if (!w_addr(w, ins.ea, ins.sz, ins.ip)) return false;
+                w.get(V_ACC); w.get(V_FTMP);
+                if (ins.sz == 4) { w.u8(0xb6); w.memop(0x38); } // f32.demote_f64 + f32.store
+                else { w.memop(0x39); }                          // f64.store
+            } else {
+                fpu_addr(ins.rd); w.get(V_FTMP); w.memop(0x39);
+            }
+            if (op == 3) fpu_pop();
+            return true;
+        }
+        if (op >= 4 && op <= 9) { // FADD/FMUL/FSUB/FSUBR/FDIV/FDIVR
+            int dst_slot = ins.memsrc ? 0 : ins.rd;
+            fpu_load_st(dst_slot); w.set(V_FTMP);
+            if (ins.memsrc) {
+                if (!load_fmem(ins.sz)) return false;
+                w.set(V_FTMP2);
+            } else {
+                fpu_load_st(ins.rs); w.set(V_FTMP2);
+            }
+            fpu_addr(dst_slot);
+            if (op == 7 || op == 9) { w.get(V_FTMP2); w.get(V_FTMP); }
+            else { w.get(V_FTMP); w.get(V_FTMP2); }
+            w.u8(op == 4 ? 0xa0 : op == 5 ? 0xa2 : (op == 6 || op == 7) ? 0xa1 : 0xa3);
+            w.memop(0x39);
+            if (!ins.memsrc && ins.imm) fpu_pop();
+            return true;
+        }
+        if (op == 10 || op == 11) { // FCHS / FABS
+            fpu_addr(0); fpu_load_st(0);
+            w.u8(op == 10 ? 0x9a : 0x99); // f64.neg / f64.abs
+            w.memop(0x39);
+            return true;
+        }
+        if (op == 12 || op == 13) { // FLD1 / FLDZ
+            fpu_const(op == 12 ? 1.0 : 0.0);
+            w.set(V_FTMP);
+            fpu_push();
+            return true;
+        }
+        if (op == 14) { // FXCH ST(i)
+            fpu_load_st(0); w.set(V_FTMP);
+            fpu_load_st(ins.rs); w.set(V_FTMP2);
+            fpu_addr(0); w.get(V_FTMP2); w.memop(0x39);
+            fpu_addr(ins.rs); w.get(V_FTMP); w.memop(0x39);
+            return true;
+        }
+        if (op == 15) { // FCOM / FCOMP
+            fpu_load_st(0); w.set(V_FTMP);
+            if (ins.memsrc) {
+                if (!load_fmem(ins.sz)) return false;
+                w.set(V_FTMP2);
+            } else {
+                fpu_load_st(ins.rs); w.set(V_FTMP2);
+            }
+            // Default NaN (0x4500), then override for >, <, ==
+            w.i32c(0x4500); w.set(V_ACC);
+            w.get(V_FTMP); w.get(V_FTMP2); w.u8(0x64); // f64.gt
+            w.u8(0x04); w.u8(0x40); w.i32c(0); w.set(V_ACC); w.u8(0x0b);
+            w.get(V_FTMP); w.get(V_FTMP2); w.u8(0x63); // f64.lt
+            w.u8(0x04); w.u8(0x40); w.i32c(0x0100); w.set(V_ACC); w.u8(0x0b);
+            w.get(V_FTMP); w.get(V_FTMP2); w.u8(0x61); // f64.eq
+            w.u8(0x04); w.u8(0x40); w.i32c(0x4000); w.set(V_ACC); w.u8(0x0b);
+            w.get(V_FSW); w.i32c(~0x4500); w.u8(0x71);
+            w.get(V_ACC); w.u8(0x72); w.set(V_FSW);
+            if (ins.imm) fpu_pop();
+            return true;
+        }
+        if (op == 16) { // FNSTSW AX
+            w.get(V_FSW); w.i32c(~0x3800); w.u8(0x71);
+            w.get(V_FTOP); w.i32c(7); w.u8(0x71); w.i32c(11); w.u8(0x74);
+            w.u8(0x72); w.i32c(0xffff); w.u8(0x71); w.u8(0xad); // i64 sw
+            w.set(V_RES);
+            int va = vreg(0);
+            w.get(va); w.i64c((int64_t)0xffff0000ULL); w.u8(0x83);
+            w.get(V_RES); w.u8(0x84);
+            w.set(va);
+            return true;
+        }
+        return false;
+    }
     if (ins.kind == K_REP) {
         if (W64) return false;
         // Bail to interpreter if DF == 1.
@@ -1322,6 +1467,14 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
     for (int i = 0; i < 14; i++) {
         w.get(P_R); w.i32c(guests[i] * 8); w.u8(0x6a); w.memop(0x29); w.set(locs[i]);
     }
+    bool has_fpu = false;
+    for (auto& it : ins) if (it.kind == K_FPU) { has_fpu = true; break; }
+    if (has_fpu) {
+        w.get(P_IO); w.u8(0x28); w.leb(0); w.leb(32); w.set(V_FPTR);
+        w.get(P_IO); w.u8(0x28); w.leb(0); w.leb(40); w.set(V_ACC);
+        w.get(V_ACC); w.i32c(7); w.u8(0x71); w.set(V_FTOP);
+        w.get(V_ACC); w.i32c(16); w.u8(0x76); w.i32c(0xffff); w.u8(0x71); w.set(V_FSW);
+    }
     w.u8(0x03); w.u8(0x40);
     if (kind == 1) {
         for (size_t i = 0; i + 1 < ins.size(); i++) if (!w_ins(w, ins[i])) return -1;
@@ -1431,15 +1584,23 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
         w.get(P_R); w.i32c(guest * 8); w.u8(0x6a); w.get(loc); w.u8(0x37); w.leb(0); w.leb(0);
     };
     for (int i = 0; i < 14; i++) store_reg(guests[i], locs[i]);
+    if (has_fpu) {
+        w.get(P_IO);
+        w.get(V_FTOP); w.i32c(7); w.u8(0x71);
+        w.get(V_FSW); w.i32c(16); w.u8(0x74);
+        w.u8(0x72); w.u8(0xad);
+        w.u8(0x37); w.leb(0); w.leb(40);
+    }
     w.get(P_IO); w.get(V_FLAGS); w.u8(0xad); w.u8(0x37); w.leb(0); w.leb(8);
     w.get(P_IO); w.get(V_STEPS); w.u8(0x37); w.leb(0); w.leb(16);
     w.get(P_IO); w.get(V_RIP); w.u8(0x37); w.leb(0); w.leb(0);
     w.i32c(1);
     w.u8(0x0b);
     std::vector<uint8_t> body;
-    body.push_back(2);
+    body.push_back(3);
     body.push_back(24); body.push_back(0x7e);
-    body.push_back(2); body.push_back(0x7f);
+    body.push_back(5); body.push_back(0x7f);
+    body.push_back(2); body.push_back(0x7c);
     body.insert(body.end(), w.c.begin(), w.c.end());
     std::vector<uint8_t> code;
     code.push_back(1);
