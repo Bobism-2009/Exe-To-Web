@@ -3479,6 +3479,7 @@ struct D9Shader {
     dcl: []int;
     samp: []int;
     ok: bool = true;
+    trivial: bool = false;
 }
 
 let D9SH: map[unsigned long]D9Shader;
@@ -3632,6 +3633,26 @@ fn d9_sh_decode(sh: *D9Shader) {
             for (k in rec) sh->code.push(k);
         }
         i = next;
+    }
+    // Detect trivial pass-through ps_2_0 shaders (Clickteam's default tex*diffuse)
+    // so DR_FAST only skips trivial shaders and NEVER skips real custom effects!
+    if (sh->ps && sh->ok) {
+        let ni = len(sh->code) / D9_IREC;
+        let triv = ni > 0 && ni <= 3 && len(sh->defr) == 0;
+        let pc = 0;
+        while (triv && pc < len(sh->code)) {
+            let op = sh->code[pc];
+            if (op != 1 && op != 5 && op != 66) { triv = false; break; }
+            if (op == 66 && sh->code[pc + 11] != 0) { triv = false; break; }
+            let ns = sh->code[pc + 6];
+            for (si, ns) {
+                if (op == 66 && si == 1) continue;
+                let rb = sh->code[pc + 7 + si * 4];
+                if (rb >= D9R_CONST * 4 && rb < D9R_TEX * 4) { triv = false; break; }
+            }
+            pc += D9_IREC;
+        }
+        sh->trivial = triv;
     }
 }
 
@@ -5800,40 +5821,42 @@ fn d9_raster_setup(d: *D9Dev): bool {
     DR_PSOBJ = d->ps;
     DR_FAST = 0;
     let want_ps = d->ps != 0 && D9SH.has(d->ps) && D9SH[d->ps].ok && D9SH[d->ps].ps;
-    // Fixed-function stages first. Many 2D engines (Clickteam) leave a default
-    // ps_2_0 bound while TSS still describes tex*diffuse + alpha blend. Taking
-    // the PS interpreter there skips the integer fast span and tanks FPS.
-    d9_argb_f(d->rs[60], &DF_TF, 0);
-    DF_N = 0;
-    d9_add_attr(4, 4);
-    if (DR_SPEC) d9_add_attr(8, 4);
-    for (st, D9_STAGES) {
-        let b = st * D9_TSS_N;
-        let cop = (int)d->tss[b + 1];
-        if (cop <= 1) break;
-        DF_COP[st] = cop;
-        DF_CA[st * 3] = (int)d->tss[b + 2];
-        DF_CA[st * 3 + 1] = (int)d->tss[b + 3];
-        DF_CA[st * 3 + 2] = (int)d->tss[b + 26];
-        DF_AOP[st] = (int)d->tss[b + 4];
-        DF_AA[st * 3] = (int)d->tss[b + 5];
-        DF_AA[st * 3 + 1] = (int)d->tss[b + 6];
-        DF_AA[st * 3 + 2] = (int)d->tss[b + 27];
-        DF_RES[st] = (int)(d->tss[b + 28] & 7) == 5 ? 5 : 1;
-        DF_TC[st] = (int)(d->tss[b + 11] & 7);
-        d9_argb_f(d->tss[b + 32], &DF_CONST, st * 4);
-        let uses = false;
-        for (k, 3) {
-            if (d9_stage_uses(DF_CA[st * 3 + k], 2) || d9_stage_uses(DF_AA[st * 3 + k], 2)) uses = true;
+    let real_ps = want_ps && !D9SH[d->ps].trivial;
+    // Fixed-function stages first when no real custom pixel shader is bound.
+    // Clickteam leaves a trivial default ps_2_0 bound while TSS describes tex*diffuse.
+    if (!real_ps) {
+        d9_argb_f(d->rs[60], &DF_TF, 0);
+        DF_N = 0;
+        d9_add_attr(4, 4);
+        if (DR_SPEC) d9_add_attr(8, 4);
+        for (st, D9_STAGES) {
+            let b = st * D9_TSS_N;
+            let cop = (int)d->tss[b + 1];
+            if (cop <= 1) break;
+            DF_COP[st] = cop;
+            DF_CA[st * 3] = (int)d->tss[b + 2];
+            DF_CA[st * 3 + 1] = (int)d->tss[b + 3];
+            DF_CA[st * 3 + 2] = (int)d->tss[b + 26];
+            DF_AOP[st] = (int)d->tss[b + 4];
+            DF_AA[st * 3] = (int)d->tss[b + 5];
+            DF_AA[st * 3 + 1] = (int)d->tss[b + 6];
+            DF_AA[st * 3 + 2] = (int)d->tss[b + 27];
+            DF_RES[st] = (int)(d->tss[b + 28] & 7) == 5 ? 5 : 1;
+            DF_TC[st] = (int)(d->tss[b + 11] & 7);
+            d9_argb_f(d->tss[b + 32], &DF_CONST, st * 4);
+            let uses = false;
+            for (k, 3) {
+                if (d9_stage_uses(DF_CA[st * 3 + k], 2) || d9_stage_uses(DF_AA[st * 3 + k], 2)) uses = true;
+            }
+            if (cop == 13 || cop == 15 || DF_AOP[st] == 13 || DF_AOP[st] == 15) uses = true;
+            DF_TEX[st] = uses && DS_IMG[st] != 0;
+            if (DF_TEX[st]) d9_add_attr(12 + DF_TC[st] * 4, 2);
+            DF_N = st + 1;
         }
-        if (cop == 13 || cop == 15 || DF_AOP[st] == 13 || DF_AOP[st] == 15) uses = true;
-        DF_TEX[st] = uses && DS_IMG[st] != 0;
-        if (DF_TEX[st]) d9_add_attr(12 + DF_TC[st] * 4, 2);
-        DF_N = st + 1;
+        d9_fast_setup();
+        if (DR_FAST != 0) return true;
+        if (!want_ps) return true;
     }
-    d9_fast_setup();
-    if (DR_FAST != 0) return true;
-    if (!want_ps) return true;
     // Real pixel work: rebuild attributes for the shader and run it.
     DR_ATTR.clear();
     DR_PSIN.clear();
@@ -6479,6 +6502,54 @@ fn d9_tri(buf: *[]float, a0: int, b0: int, c0: int) {
     if (!(area > 0.0) && !(area < 0.0)) return;
     if (DR_CULL == 2 && area > 0.0) return;
     if (DR_CULL == 3 && area < 0.0) return;
+    if (wgpu_ready() && DR_PS && !DR_STEN && !DR_ZEN && DR_CW == 15) {
+        let wkind = 0;
+        if (!DR_AB) wkind = 1;
+        else if (DR_BOP == 1) {
+            if (DR_SB == 5 && DR_DB == 6) wkind = 2;
+            else if (DR_SB == 2 && DR_DB == 6) wkind = 3;
+            else if (DR_SB == 2 && DR_DB == 2) wkind = 4;
+            else if (DR_SB == 2 && DR_DB == 1) wkind = 1;
+            else if (DR_SB == 5 && DR_DB == 2) wkind = 5;
+            else if ((DR_SB == 9 && DR_DB == 1) || (DR_SB == 1 && DR_DB == 3)) wkind = 6;
+        } else if (DR_BOP == 3 && DR_SB == 5 && DR_DB == 2) {
+            wkind = 7;
+        }
+        if (wkind >= 1 && wkind <= 7) {
+            let at_pack = 0;
+            if (DR_AT) {
+                if (DR_AF == 1) return;
+                if (DR_AF >= 2 && DR_AF <= 7) at_pack = (DR_AF << 8) | (DR_AREF & 255);
+            }
+            let sh = &D9SH[DR_PSOBJ];
+            let psId = (int)(DR_PSOBJ & 0x7fffffff);
+            let major = (int)((sh->ver >> 8) & 255);
+            if (len(sh->code) > 0 && nx_wgpu_ps_compile(psId, &sh->code[0], len(sh->code), major) != 0) {
+                d9_wgpu_sync(DR_RT);
+                let t0 = DS_IMG[0] > 0 ? DS_IMG[0] : -1;
+                let t1 = DS_IMG[1] > 0 ? DS_IMG[1] : -1;
+                let t2 = DS_IMG[2] > 0 ? DS_IMG[2] : -1;
+                let t3 = DS_IMG[3] > 0 ? DS_IMG[3] : -1;
+                if (t0 >= 0) d9_wgpu_sync(t0);
+                if (t1 >= 0) d9_wgpu_sync(t1);
+                if (t2 >= 0) d9_wgpu_sync(t2);
+                if (t3 >= 0) d9_wgpu_sync(t3);
+                let s0 = (DS_LIN[0] ? 1 : 0) | ((DS_AU[0] & 7) << 1) | ((DS_AV[0] & 7) << 4);
+                let s1 = (DS_LIN[1] ? 1 : 0) | ((DS_AU[1] & 7) << 1) | ((DS_AV[1] & 7) << 4);
+                let s2 = (DS_LIN[2] ? 1 : 0) | ((DS_AU[2] & 7) << 1) | ((DS_AV[2] & 7) << 4);
+                let s3 = (DS_LIN[3] ? 1 : 0) | ((DS_AU[3] & 7) << 1) | ((DS_AV[3] & 7) << 4);
+                let cbuf: []float32;
+                cbuf.resize(128);
+                for (ci, 128) cbuf[ci] = (float32)D9R[D9R_CONST * 4 + ci];
+                nx_wgpu_ps_tri(DR_RT, D9I[DR_RT].w, D9I[DR_RT].h, psId, wkind,
+                    t0, t1, t2, t3, s0, s1, s2, s3, &cbuf[0], at_pack,
+                    (float32)x0, (float32)y0, (float32)(*buf)[a + 12], (float32)(*buf)[a + 13], (float32)(*buf)[a + 4], (float32)(*buf)[a + 5], (float32)(*buf)[a + 6], (float32)(*buf)[a + 7],
+                    (float32)x1, (float32)y1, (float32)(*buf)[b + 12], (float32)(*buf)[b + 13], (float32)(*buf)[b + 4], (float32)(*buf)[b + 5], (float32)(*buf)[b + 6], (float32)(*buf)[b + 7],
+                    (float32)x2, (float32)y2, (float32)(*buf)[c + 12], (float32)(*buf)[c + 13], (float32)(*buf)[c + 4], (float32)(*buf)[c + 5], (float32)(*buf)[c + 6], (float32)(*buf)[c + 7]);
+                return;
+            }
+        }
+    }
     if (wgpu_ready() && !DR_PS && !DR_SPEC && !DR_STEN && !DR_ZEN && DR_CW == 15) {
         let wkind = DR_FAST;
         let wcol = DR_FCOL;

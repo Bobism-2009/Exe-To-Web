@@ -21,6 +21,12 @@ EM_JS(void, nx_wgpu_init_js, (), {
         // Track whether scratch already holds a snapshot of self-stretch surface `id`
         selfId: -1,
         whiteTex: null,
+        whiteView: null,
+        psBindLayout: null,
+        psPipeLayout: null,
+        psMods: {},
+        psPipes: {},
+        ubuf: null, ucap: 0, udata: new Float32Array(256 * 192), ulen: 0,
         dead: [],
         used: {},
         placeKey: "",
@@ -88,7 +94,22 @@ EM_JS(void, nx_wgpu_init_js, (), {
             size: [1, 1], format: 'bgra8unorm',
             usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
         });
+        g.whiteView = g.whiteTex.createView();
         dev.queue.writeTexture({ texture: g.whiteTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1]);
+        g.psBindLayout = dev.createBindGroupLayout({
+            entries: [
+                { binding: 0, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+                { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+                { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+                { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+                { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+                { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+                { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+                { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+                { binding: 8, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 528 } }
+            ]
+        });
+        g.psPipeLayout = dev.createPipelineLayout({ bindGroupLayouts: [g.psBindLayout] });
         var addrMode = function(a) { return a === 1 ? 'repeat' : a === 2 ? 'mirror-repeat' : 'clamp-to-edge'; };
         g.getSampler = function(sk) {
             if (g.samplers[sk]) return g.samplers[sk];
@@ -101,33 +122,49 @@ EM_JS(void, nx_wgpu_init_js, (), {
             g.samplers[sk] = s;
             return s;
         };
+        g.makeBlend = function(kind) {
+            // kind: 1=none, 2=srcAlpha/invSrcAlpha, 3=one/invSrcAlpha (premul), 4=one/one, 5=srcAlpha/one, 6=dst/zero (mul), 7=revSub
+            if (kind === 2) return { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
+            if (kind === 3) return { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
+            if (kind === 4) return { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
+            if (kind === 5) return { color: { srcFactor: 'src-alpha', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } };
+            if (kind === 6) return { color: { srcFactor: 'dst', dstFactor: 'zero', operation: 'add' }, alpha: { srcFactor: 'dst-alpha', dstFactor: 'zero', operation: 'add' } };
+            if (kind === 7) return { color: { srcFactor: 'src-alpha', dstFactor: 'one', operation: 'reverse-subtract' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } };
+            return undefined;
+        };
+        g.vtxLayout = [{
+            arrayStride: 36,
+            attributes: [
+                { shaderLocation: 0, offset: 0, format: 'float32x2' },
+                { shaderLocation: 1, offset: 8, format: 'float32x2' },
+                { shaderLocation: 2, offset: 16, format: 'float32x4' },
+                { shaderLocation: 3, offset: 32, format: 'float32' }
+            ]
+        }];
         g.getPipe = function(kind, fmt) {
             var key = kind + ':' + fmt;
             if (g.pipes[key]) return g.pipes[key];
-            var blend = undefined;
-            // kind: 1=none, 2=srcAlpha/invSrcAlpha, 3=one/invSrcAlpha (premul), 4=one/one, 5=srcAlpha/one
-            if (kind === 2) blend = { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
-            else if (kind === 3) blend = { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
-            else if (kind === 4) blend = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
-            else if (kind === 5) blend = { color: { srcFactor: 'src-alpha', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } };
             var p = dev.createRenderPipeline({
                 layout: g.pipeLayout,
-                vertex: {
-                    module: g.shader, entryPoint: 'vs',
-                    buffers: [{
-                        arrayStride: 36,
-                        attributes: [
-                            { shaderLocation: 0, offset: 0, format: 'float32x2' },
-                            { shaderLocation: 1, offset: 8, format: 'float32x2' },
-                            { shaderLocation: 2, offset: 16, format: 'float32x4' },
-                            { shaderLocation: 3, offset: 32, format: 'float32' }
-                        ]
-                    }]
-                },
-                fragment: { module: g.shader, entryPoint: 'fs', targets: [{ format: fmt, blend: blend }] },
+                vertex: { module: g.shader, entryPoint: 'vs', buffers: g.vtxLayout },
+                fragment: { module: g.shader, entryPoint: 'fs', targets: [{ format: fmt, blend: g.makeBlend(kind) }] },
                 primitive: { topology: 'triangle-list' }
             });
             g.pipes[key] = p;
+            return p;
+        };
+        g.getPsPipe = function(psId, kind, fmt) {
+            var key = psId + ':' + kind + ':' + fmt;
+            if (g.psPipes[key]) return g.psPipes[key];
+            var mod = g.psMods[psId];
+            if (!mod) return null;
+            var p = dev.createRenderPipeline({
+                layout: g.psPipeLayout,
+                vertex: { module: mod, entryPoint: 'vs', buffers: g.vtxLayout },
+                fragment: { module: mod, entryPoint: 'fs', targets: [{ format: fmt, blend: g.makeBlend(kind) }] },
+                primitive: { topology: 'triangle-list' }
+            });
+            g.psPipes[key] = p;
             return p;
         };
         g.flush = function(presentBb) {
@@ -156,6 +193,15 @@ EM_JS(void, nx_wgpu_init_js, (), {
                     g.vbuf = dev.createBuffer({ size: g.vcap, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
                 }
                 dev.queue.writeBuffer(g.vbuf, 0, g.vdata.buffer, 0, byteLen);
+            }
+            if (g.ulen > 0) {
+                var uByteLen = g.ulen * 4;
+                if (!g.ubuf || g.ucap < uByteLen) {
+                    if (g.ubuf) g.dead.push(g.ubuf);
+                    g.ucap = Math.max(uByteLen, 256 * 768);
+                    g.ubuf = dev.createBuffer({ size: g.ucap, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+                }
+                dev.queue.writeBuffer(g.ubuf, 0, g.udata.buffer, 0, uByteLen);
             }
             var enc = dev.createCommandEncoder();
             var cmds = g.cmds;
@@ -195,6 +241,33 @@ EM_JS(void, nx_wgpu_init_js, (), {
                     pass.setVertexBuffer(0, g.vbuf);
                     while (i < cmds.length && cmds[i].op === 'draw' && cmds[i].rti === rti) {
                         var dc = cmds[i];
+                        if (dc.psId >= 0) {
+                            var pp = g.getPsPipe(dc.psId, dc.kind, 'bgra8unorm');
+                            if (!pp || !g.ubuf) { i++; continue; }
+                            var v0 = (dc.t0 >= 0 && g.tex[dc.t0]) ? g.tex[dc.t0].view : g.whiteView;
+                            var v1 = (dc.t1 >= 0 && g.tex[dc.t1]) ? g.tex[dc.t1].view : g.whiteView;
+                            var v2 = (dc.t2 >= 0 && g.tex[dc.t2]) ? g.tex[dc.t2].view : g.whiteView;
+                            var v3 = (dc.t3 >= 0 && g.tex[dc.t3]) ? g.tex[dc.t3].view : g.whiteView;
+                            var psBg = dev.createBindGroup({
+                                layout: g.psBindLayout,
+                                entries: [
+                                    { binding: 0, resource: g.getSampler(dc.s0) },
+                                    { binding: 1, resource: g.getSampler(dc.s1) },
+                                    { binding: 2, resource: g.getSampler(dc.s2) },
+                                    { binding: 3, resource: g.getSampler(dc.s3) },
+                                    { binding: 4, resource: v0 },
+                                    { binding: 5, resource: v1 },
+                                    { binding: 6, resource: v2 },
+                                    { binding: 7, resource: v3 },
+                                    { binding: 8, resource: { buffer: g.ubuf, offset: 0, size: 528 } }
+                                ]
+                            });
+                            pass.setPipeline(pp);
+                            pass.setBindGroup(0, psBg, [dc.uoff]);
+                            pass.draw(dc.count, 1, dc.start, 0);
+                            i++;
+                            continue;
+                        }
                         pass.setPipeline(g.getPipe(dc.kind, 'bgra8unorm'));
                         var bg;
                         if (dc.ti === -2) {
@@ -206,7 +279,7 @@ EM_JS(void, nx_wgpu_init_js, (), {
                         } else if (dc.ti === -1) {
                             if (!g.whiteBg) g.whiteBg = dev.createBindGroup({
                                 layout: g.bindLayout,
-                                entries: [{ binding: 0, resource: g.getSampler(0) }, { binding: 1, resource: g.whiteTex.createView() }]
+                                entries: [{ binding: 0, resource: g.getSampler(0) }, { binding: 1, resource: g.whiteView }]
                             });
                             bg = g.whiteBg;
                         } else {
@@ -248,6 +321,7 @@ EM_JS(void, nx_wgpu_init_js, (), {
             dev.queue.submit([enc.finish()]);
             g.cmds.length = 0;
             g.vlen = 0;
+            g.ulen = 0;
             g.cur = null;
             g.selfId = -1;
             g.used = {};
@@ -499,6 +573,218 @@ EM_JS(void, nx_wgpu_present_js, (int bb, int w, int h), {
     }
     g.flush(bb);
 });
+
+EM_JS(int, nx_wgpu_ps_compile_js, (int psId, int codePtr, int codeLen, int major), {
+    var g = Module.__wgpu;
+    if (!g || !g.ready) return 0;
+    if (g.psMods[psId]) return 1;
+    var base = codePtr >>> 2;
+    var ch = ['x', 'y', 'z', 'w'];
+    var regR = function(b) {
+        if (b >= 0 && b < 128) return 'r[' + (b >> 2) + ']';
+        if (b >= 128 && b < 136) return 'v[' + ((b - 128) >> 2) + ']';
+        if (b >= 192 && b < 320) return 'U.c[' + ((b - 192) >> 2) + ']';
+        if (b >= 1216 && b < 1248) return 't[' + ((b - 1216) >> 2) + ']';
+        if (b >= 1376 && b < 1380) return 'oC0';
+        return 'vec4<f32>(0.0)';
+    };
+    var regW = function(b) {
+        if (b >= 0 && b < 128) return 'r[' + (b >> 2) + ']';
+        if (b >= 1376 && b < 1380) return 'oC0';
+        return null;
+    };
+    var srcE = function(pc, o) {
+        var b = HEAP32[base + pc + o];
+        var swz = HEAP32[base + pc + o + 1];
+        var md = HEAP32[base + pc + o + 2];
+        var sw = ch[swz & 3] + ch[(swz >> 2) & 3] + ch[(swz >> 4) & 3] + ch[(swz >> 6) & 3];
+        var e = '(' + regR(b) + ').' + sw;
+        if (md === 1) e = '(-(' + e + '))';
+        else if (md === 2) e = '((' + e + ') - vec4<f32>(0.5))';
+        else if (md === 3) e = '(vec4<f32>(0.5) - (' + e + '))';
+        else if (md === 4) e = '((' + e + ') * 2.0 - vec4<f32>(1.0))';
+        else if (md === 5) e = '(vec4<f32>(1.0) - (' + e + ') * 2.0)';
+        else if (md === 6) e = '(vec4<f32>(1.0) - (' + e + '))';
+        else if (md === 7) e = '((' + e + ') * 2.0)';
+        else if (md === 8) e = '((' + e + ') * -2.0)';
+        else if (md === 11) e = 'abs(' + e + ')';
+        else if (md === 12) e = '(-abs(' + e + '))';
+        else if (md === 13) e = 'select(vec4<f32>(1.0), vec4<f32>(0.0), (' + e + ') != vec4<f32>(0.0))';
+        return e;
+    };
+    var body = [];
+    for (var pc = 0; pc + 20 <= codeLen; pc += 20) {
+        var op = HEAP32[base + pc];
+        var ctrl = HEAP32[base + pc + 1];
+        var dstB = HEAP32[base + pc + 2];
+        var mask = HEAP32[base + pc + 3];
+        var sat = HEAP32[base + pc + 4];
+        var shift = HEAP32[base + pc + 5];
+        var ns = HEAP32[base + pc + 6];
+        var expr = null;
+        if (op === 1) expr = srcE(pc, 7);
+        else if (op === 2) expr = '(' + srcE(pc, 7) + ' + ' + srcE(pc, 11) + ')';
+        else if (op === 3) expr = '(' + srcE(pc, 7) + ' - ' + srcE(pc, 11) + ')';
+        else if (op === 4) expr = '(' + srcE(pc, 7) + ' * ' + srcE(pc, 11) + ' + ' + srcE(pc, 15) + ')';
+        else if (op === 5) expr = '(' + srcE(pc, 7) + ' * ' + srcE(pc, 11) + ')';
+        else if (op === 6) {
+            body.push('{ let x0 = (' + srcE(pc, 7) + ').x; res = vec4<f32>(select(1.0 / x0, 3.0e38, x0 == 0.0)); }');
+        } else if (op === 7) {
+            body.push('{ let x0 = abs((' + srcE(pc, 7) + ').x); res = vec4<f32>(select(inverseSqrt(x0), 3.0e38, x0 == 0.0)); }');
+        } else if (op === 8) expr = 'vec4<f32>(dot((' + srcE(pc, 7) + ').xyz, (' + srcE(pc, 11) + ').xyz))';
+        else if (op === 9) expr = 'vec4<f32>(dot(' + srcE(pc, 7) + ', ' + srcE(pc, 11) + '))';
+        else if (op === 10) expr = 'min(' + srcE(pc, 7) + ', ' + srcE(pc, 11) + ')';
+        else if (op === 11) expr = 'max(' + srcE(pc, 7) + ', ' + srcE(pc, 11) + ')';
+        else if (op === 12) expr = 'select(vec4<f32>(0.0), vec4<f32>(1.0), ' + srcE(pc, 7) + ' < ' + srcE(pc, 11) + ')';
+        else if (op === 13) expr = 'select(vec4<f32>(0.0), vec4<f32>(1.0), ' + srcE(pc, 7) + ' >= ' + srcE(pc, 11) + ')';
+        else if (op === 14 || op === 78) expr = 'vec4<f32>(exp2((' + srcE(pc, 7) + ').x))';
+        else if (op === 15 || op === 79) expr = 'vec4<f32>(log2(max(abs((' + srcE(pc, 7) + ').x), 1e-30)))';
+        else if (op === 18) expr = 'mix(' + srcE(pc, 15) + ', ' + srcE(pc, 11) + ', ' + srcE(pc, 7) + ')';
+        else if (op === 19) expr = 'fract(' + srcE(pc, 7) + ')';
+        else if (op === 32) expr = 'vec4<f32>(pow(max(abs((' + srcE(pc, 7) + ').x), 1e-30), (' + srcE(pc, 11) + ').x))';
+        else if (op === 33) expr = 'vec4<f32>(cross((' + srcE(pc, 7) + ').xyz, (' + srcE(pc, 11) + ').xyz), 0.0)';
+        else if (op === 34) expr = 'sign(' + srcE(pc, 7) + ')';
+        else if (op === 35) expr = 'abs(' + srcE(pc, 7) + ')';
+        else if (op === 36) expr = 'normalize(' + srcE(pc, 7) + ')';
+        else if (op === 37) {
+            body.push('{ let a0 = (' + srcE(pc, 7) + ').x; res = vec4<f32>(cos(a0), sin(a0), 0.0, 0.0); }');
+        } else if (op === 46) expr = 'round(' + srcE(pc, 7) + ')';
+        else if (op === 65) {
+            body.push('{ let tk = ' + regR(dstB) + '; if (tk.x < 0.0 || tk.y < 0.0 || tk.z < 0.0) { discard; } }');
+            continue;
+        } else if (op === 66 || op === 95) {
+            var u = HEAP32[base + pc + 11] & 3;
+            var tc = srcE(pc, 7);
+            if (op === 66 && (ctrl & 1)) {
+                body.push('{ let uv4 = ' + tc + '; let dv = select(uv4.w, 1.0, uv4.w == 0.0); res = textureSampleLevel(tex' + u + ', s' + u + ', uv4.xy / dv, 0.0); }');
+            } else {
+                expr = 'textureSampleLevel(tex' + u + ', s' + u + ', (' + tc + ').xy, 0.0)';
+            }
+        } else if (op === 64) {
+            var u2 = ((dstB >> 2) - 304) & 3;
+            expr = 'textureSampleLevel(tex' + u2 + ', s' + u2 + ', (' + regR(dstB) + ').xy, 0.0)';
+        } else if (op === 80) expr = 'select(' + srcE(pc, 15) + ', ' + srcE(pc, 11) + ', ' + srcE(pc, 7) + ' > vec4<f32>(0.5))';
+        else if (op === 88) expr = 'select(' + srcE(pc, 15) + ', ' + srcE(pc, 11) + ', ' + srcE(pc, 7) + ' >= vec4<f32>(0.0))';
+        else if (op === 90) {
+            body.push('{ let a0 = ' + srcE(pc, 7) + '; let b0 = ' + srcE(pc, 11) + '; let c0 = ' + srcE(pc, 15) + '; res = vec4<f32>(a0.x * b0.x + a0.y * b0.y + c0.x); }');
+        } else if (op === 91 || op === 92) expr = 'vec4<f32>(0.0)';
+        else continue;
+        if (expr !== null) body.push('res = ' + expr + ';');
+        if (shift !== 0) {
+            var sc = shift < 8 ? (1 << shift) : (1.0 / (1 << (16 - shift)));
+            body.push('res = res * ' + sc.toFixed(6) + ';');
+        }
+        if (sat) body.push('res = clamp(res, vec4<f32>(0.0), vec4<f32>(1.0));');
+        var dw = regW(dstB);
+        if (dw && mask) {
+            if (mask === 15) body.push(dw + ' = res;');
+            else {
+                for (var k = 0; k < 4; k++) if (mask & (1 << k)) body.push(dw + '.' + ch[k] + ' = res.' + ch[k] + ';');
+            }
+        }
+    }
+    var outReg = major < 2 ? 'r[0]' : 'oC0';
+    var wgsl = [
+        'struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) col: vec4<f32> };',
+        '@vertex fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) col: vec4<f32>, @location(3) mode: f32) -> VOut {',
+        '  var o: VOut; o.pos = vec4<f32>(pos, 0.0, 1.0); o.uv = uv; o.col = col; return o;',
+        '}',
+        'struct PSUni { c: array<vec4<f32>, 32>, uinfo: vec4<f32> };',
+        '@group(0) @binding(0) var s0: sampler;',
+        '@group(0) @binding(1) var s1: sampler;',
+        '@group(0) @binding(2) var s2: sampler;',
+        '@group(0) @binding(3) var s3: sampler;',
+        '@group(0) @binding(4) var tex0: texture_2d<f32>;',
+        '@group(0) @binding(5) var tex1: texture_2d<f32>;',
+        '@group(0) @binding(6) var tex2: texture_2d<f32>;',
+        '@group(0) @binding(7) var tex3: texture_2d<f32>;',
+        '@group(0) @binding(8) var<uniform> U: PSUni;',
+        '@fragment fn fs(inp: VOut) -> @location(0) vec4<f32> {',
+        '  var r: array<vec4<f32>, 32>;',
+        '  var v: array<vec4<f32>, 2>;',
+        '  v[0] = inp.col; v[1] = vec4<f32>(0.0, 0.0, 0.0, 1.0);',
+        '  var t: array<vec4<f32>, 8>;',
+        '  let uv4 = vec4<f32>(inp.uv, 0.0, 1.0);',
+        '  t[0] = uv4; t[1] = uv4; t[2] = uv4; t[3] = uv4; t[4] = uv4; t[5] = uv4; t[6] = uv4; t[7] = uv4;',
+        '  var oC0: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 1.0);',
+        '  var res: vec4<f32> = vec4<f32>(0.0);',
+        body.join('\n  '),
+        '  let outc = ' + outReg + ';',
+        '  let af = u32(U.uinfo.x + 0.5);',
+        '  if (af != 0u) {',
+        '    let a = outc.a; let aref = U.uinfo.y;',
+        '    var ok = true;',
+        '    if (af == 2u) { ok = a < aref; }',
+        '    else if (af == 3u) { ok = abs(a - aref) < 0.002; }',
+        '    else if (af == 4u) { ok = a <= aref; }',
+        '    else if (af == 5u) { ok = a > aref; }',
+        '    else if (af == 6u) { ok = abs(a - aref) >= 0.002; }',
+        '    else if (af == 7u) { ok = a >= aref; }',
+        '    if (!ok) { discard; }',
+        '  }',
+        '  return outc;',
+        '}'
+    ].join('\n');
+    g.psMods[psId] = g.dev.createShaderModule({ code: wgsl });
+    return 1;
+});
+
+EM_JS(void, nx_wgpu_ps_tri_js, (int rti, int rtw, int rth, int psId, int kind,
+        int t0, int t1, int t2, int t3, int s0, int s1, int s2, int s3,
+        int constsPtr, int at_pack,
+        float x0, float y0, float u0, float v0, float r0, float g0, float b0, float a0,
+        float x1, float y1, float u1, float v1, float r1, float g1, float b1, float a1,
+        float x2, float y2, float u2, float v2, float r2, float g2, float b2, float a2), {
+    var g = Module.__wgpu;
+    if (!g || !g.ready || !g.tex[rti] || !g.psMods[psId]) return;
+    g.used[rti] = 1;
+    if (t0 >= 0) g.used[t0] = 1;
+    if (t1 >= 0) g.used[t1] = 1;
+    if (t2 >= 0) g.used[t2] = 1;
+    if (t3 >= 0) g.used[t3] = 1;
+    g.selfId = -1;
+    if (g.vlen + 27 > g.vdata.length) {
+        var nd = new Float32Array(g.vdata.length * 2); nd.set(g.vdata); g.vdata = nd;
+    }
+    var nx0 = (x0 / rtw) * 2.0 - 1.0, ny0 = 1.0 - (y0 / rth) * 2.0;
+    var nx1 = (x1 / rtw) * 2.0 - 1.0, ny1 = 1.0 - (y1 / rth) * 2.0;
+    var nx2 = (x2 / rtw) * 2.0 - 1.0, ny2 = 1.0 - (y2 / rth) * 2.0;
+    var start = g.vlen / 9;
+    var v = g.vdata, p = g.vlen;
+    v[p++]=nx0; v[p++]=ny0; v[p++]=u0; v[p++]=v0; v[p++]=r0; v[p++]=g0; v[p++]=b0; v[p++]=a0; v[p++]=0;
+    v[p++]=nx1; v[p++]=ny1; v[p++]=u1; v[p++]=v1; v[p++]=r1; v[p++]=g1; v[p++]=b1; v[p++]=a1; v[p++]=0;
+    v[p++]=nx2; v[p++]=ny2; v[p++]=u2; v[p++]=v2; v[p++]=r2; v[p++]=g2; v[p++]=b2; v[p++]=a2; v[p++]=0;
+    g.vlen = p;
+    var c = g.cur;
+    var sameC = false;
+    var cf = constsPtr >>> 2;
+    if (c && c.op === 'draw' && c.psId === psId && c.rti === rti && c.kind === kind &&
+        c.t0 === t0 && c.t1 === t1 && c.t2 === t2 && c.t3 === t3 &&
+        c.s0 === s0 && c.s1 === s1 && c.s2 === s2 && c.s3 === s3 && c.at === at_pack) {
+        sameC = true;
+        var u0i = c.uoff >>> 2;
+        for (var ck = 0; ck < 128; ck++) {
+            if (g.udata[u0i + ck] !== HEAPF32[cf + ck]) { sameC = false; break; }
+        }
+    }
+    if (sameC) {
+        c.count += 3;
+        return;
+    }
+    if (g.ulen + 192 > g.udata.length) {
+        var nu = new Float32Array(g.udata.length * 2); nu.set(g.udata); g.udata = nu;
+    }
+    var uoff = g.ulen * 4;
+    for (var k = 0; k < 128; k++) g.udata[g.ulen + k] = HEAPF32[cf + k];
+    g.udata[g.ulen + 128] = (at_pack >> 8) & 7;
+    g.udata[g.ulen + 129] = (at_pack & 255) / 255.0;
+    g.udata[g.ulen + 130] = 0;
+    g.udata[g.ulen + 131] = 0;
+    g.ulen += 192; // 768 bytes (256-byte aligned)
+    c = { op: 'draw', rti: rti, psId: psId, kind: kind, t0: t0, t1: t1, t2: t2, t3: t3, s0: s0, s1: s1, s2: s2, s3: s3, uoff: uoff, at: at_pack, start: start, count: 3 };
+    g.cmds.push(c);
+    g.cur = c;
+});
 #else
 static void nx_wgpu_init_js() {}
 static int nx_wgpu_ready_js() { return 0; }
@@ -510,9 +796,23 @@ static void nx_wgpu_rect_js(int, int, int, int, int, int, float, float, float, f
 static void nx_wgpu_tri_js(int, int, int, int, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, int, int, int, int, int, int, int) {}
 static void nx_wgpu_stretch_js(int, int, int, int, int, int, int, int, int, int, int, int, int, int, int) {}
 static void nx_wgpu_present_js(int, int, int) {}
+static int nx_wgpu_ps_compile_js(int, int, int, int) { return 0; }
+static void nx_wgpu_ps_tri_js(int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float) {}
 #endif
 extern "C" void nx_wgpu_tex_sync(int id, unsigned int* px, int w, int h, int dirty) {
     nx_wgpu_tex_sync_js(id, (int)(uintptr_t)px, w, h, dirty);
+}
+extern "C" int nx_wgpu_ps_compile(int psId, int* code, int codeLen, int major) {
+    return nx_wgpu_ps_compile_js(psId, (int)(uintptr_t)code, codeLen, major);
+}
+extern "C" void nx_wgpu_ps_tri(int rti, int rtw, int rth, int psId, int kind,
+        int t0, int t1, int t2, int t3, int s0, int s1, int s2, int s3,
+        float* consts, int at_pack,
+        float x0, float y0, float u0, float v0, float r0, float g0, float b0, float a0,
+        float x1, float y1, float u1, float v1, float r1, float g1, float b1, float a1,
+        float x2, float y2, float u2, float v2, float r2, float g2, float b2, float a2) {
+    nx_wgpu_ps_tri_js(rti, rtw, rth, psId, kind, t0, t1, t2, t3, s0, s1, s2, s3, (int)(uintptr_t)consts, at_pack,
+        x0, y0, u0, v0, r0, g0, b0, a0, x1, y1, u1, v1, r1, g1, b1, a1, x2, y2, u2, v2, r2, g2, b2, a2);
 }
 }
 
@@ -526,6 +826,8 @@ extern fn nx_wgpu_rect_js(rti: int, rtw: int, rth: int, ti: int, tw: int, th: in
 extern fn nx_wgpu_tri_js(rti: int, rtw: int, rth: int, ti: int, x0: float32, y0: float32, u0: float32, v0: float32, r0: float32, g0: float32, b0: float32, a0: float32, x1: float32, y1: float32, u1: float32, v1: float32, r1: float32, g1: float32, b1: float32, a1: float32, x2: float32, y2: float32, u2: float32, v2: float32, r2: float32, g2: float32, b2: float32, a2: float32, col: int, alp: int, kind: int, lin: int, au: int, av: int, at_pack: int): void;
 extern fn nx_wgpu_stretch_js(si: int, sw: int, sh: int, sx0: int, sy0: int, sx1: int, sy1: int, di: int, dw: int, dh: int, dx0: int, dy0: int, dx1: int, dy1: int, lin: int): void;
 extern fn nx_wgpu_present_js(bb: int, w: int, h: int): void;
+extern fn nx_wgpu_ps_compile(psId: int, code: *int, codeLen: int, major: int): int;
+extern fn nx_wgpu_ps_tri(rti: int, rtw: int, rth: int, psId: int, kind: int, t0: int, t1: int, t2: int, t3: int, s0: int, s1: int, s2: int, s3: int, consts: *float32, at_pack: int, x0: float32, y0: float32, u0: float32, v0: float32, r0: float32, g0: float32, b0: float32, a0: float32, x1: float32, y1: float32, u1: float32, v1: float32, r1: float32, g1: float32, b1: float32, a1: float32, x2: float32, y2: float32, u2: float32, v2: float32, r2: float32, g2: float32, b2: float32, a2: float32): void;
 
 fn wgpu_ready(): bool {
     return nx_wgpu_ready_js() != 0;
