@@ -20,7 +20,13 @@ EM_JS(void, nx_wgpu_init_js, (), {
         cur: null,
         // Track whether scratch already holds a snapshot of self-stretch surface `id`
         selfId: -1,
-        whiteTex: null
+        whiteTex: null,
+        dead: [],
+        used: {},
+        placeKey: "",
+        placeT: 0,
+        rect: null,
+        flush: null
     };
     if (typeof navigator === 'undefined' || !navigator.gpu) { g.failed = 1; return; }
     navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).then(function(ad) {
@@ -83,6 +89,174 @@ EM_JS(void, nx_wgpu_init_js, (), {
             usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
         });
         dev.queue.writeTexture({ texture: g.whiteTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1]);
+        var addrMode = function(a) { return a === 1 ? 'repeat' : a === 2 ? 'mirror-repeat' : 'clamp-to-edge'; };
+        g.getSampler = function(sk) {
+            if (g.samplers[sk]) return g.samplers[sk];
+            var f = (sk & 1) ? 'linear' : 'nearest';
+            var s = dev.createSampler({
+                magFilter: f, minFilter: f,
+                addressModeU: addrMode((sk >> 1) & 7),
+                addressModeV: addrMode((sk >> 4) & 7)
+            });
+            g.samplers[sk] = s;
+            return s;
+        };
+        g.getPipe = function(kind, fmt) {
+            var key = kind + ':' + fmt;
+            if (g.pipes[key]) return g.pipes[key];
+            var blend = undefined;
+            // kind: 1=none, 2=srcAlpha/invSrcAlpha, 3=one/invSrcAlpha (premul), 4=one/one, 5=srcAlpha/one
+            if (kind === 2) blend = { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
+            else if (kind === 3) blend = { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
+            else if (kind === 4) blend = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
+            else if (kind === 5) blend = { color: { srcFactor: 'src-alpha', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } };
+            var p = dev.createRenderPipeline({
+                layout: g.pipeLayout,
+                vertex: {
+                    module: g.shader, entryPoint: 'vs',
+                    buffers: [{
+                        arrayStride: 36,
+                        attributes: [
+                            { shaderLocation: 0, offset: 0, format: 'float32x2' },
+                            { shaderLocation: 1, offset: 8, format: 'float32x2' },
+                            { shaderLocation: 2, offset: 16, format: 'float32x4' },
+                            { shaderLocation: 3, offset: 32, format: 'float32' }
+                        ]
+                    }]
+                },
+                fragment: { module: g.shader, entryPoint: 'fs', targets: [{ format: fmt, blend: blend }] },
+                primitive: { topology: 'triangle-list' }
+            });
+            g.pipes[key] = p;
+            return p;
+        };
+        g.flush = function(presentBb) {
+            var hasPresent = presentBb >= 0 && !!g.tex[presentBb];
+            if (!hasPresent && g.cmds.length === 0) return;
+            var pStart = 0;
+            if (hasPresent) {
+                if (g.vlen + 54 > g.vdata.length) {
+                    var nd = new Float32Array(g.vdata.length * 2); nd.set(g.vdata); g.vdata = nd;
+                }
+                pStart = g.vlen / 9;
+                var v = g.vdata, p = g.vlen, pm = 1 | (1 << 2);
+                v[p++]=-1; v[p++]= 1; v[p++]=0; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
+                v[p++]= 1; v[p++]= 1; v[p++]=1; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
+                v[p++]=-1; v[p++]=-1; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
+                v[p++]= 1; v[p++]= 1; v[p++]=1; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
+                v[p++]= 1; v[p++]=-1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
+                v[p++]=-1; v[p++]=-1; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
+                g.vlen = p;
+            }
+            if (g.vlen > 0) {
+                var byteLen = g.vlen * 4;
+                if (!g.vbuf || g.vcap < byteLen) {
+                    if (g.vbuf) g.vbuf.destroy();
+                    g.vcap = Math.max(byteLen, 1024 * 1024);
+                    g.vbuf = dev.createBuffer({ size: g.vcap, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+                }
+                dev.queue.writeBuffer(g.vbuf, 0, g.vdata.buffer, 0, byteLen);
+            }
+            var enc = dev.createCommandEncoder();
+            var cmds = g.cmds;
+            var i = 0;
+            while (i < cmds.length) {
+                var c = cmds[i];
+                if (c.op === 'snap') {
+                    if (!g.scratch || g.sw !== c.w || g.sh !== c.h) {
+                        if (g.scratch) g.dead.push(g.scratch);
+                        g.scratch = dev.createTexture({
+                            size: [c.w, c.h], format: 'bgra8unorm',
+                            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+                        });
+                        g.scratchView = g.scratch.createView();
+                        g.scratchBgs = {};
+                        g.sw = c.w; g.sh = c.h;
+                    }
+                    var srcT = g.tex[c.id];
+                    if (srcT) enc.copyTextureToTexture({ texture: srcT.tex }, { texture: g.scratch }, [c.w, c.h]);
+                    i++;
+                } else if (c.op === 'clear') {
+                    var rt = g.tex[c.rti];
+                    if (rt) {
+                        var rp = enc.beginRenderPass({
+                            colorAttachments: [{ view: rt.view, loadOp: 'clear', storeOp: 'store', clearValue: { r: c.r, g: c.g, b: c.b, a: c.a } }]
+                        });
+                        rp.end();
+                    }
+                    i++;
+                } else if (c.op === 'draw') {
+                    var rti = c.rti;
+                    var rt2 = g.tex[rti];
+                    if (!rt2) { i++; continue; }
+                    var pass = enc.beginRenderPass({
+                        colorAttachments: [{ view: rt2.view, loadOp: 'load', storeOp: 'store' }]
+                    });
+                    pass.setVertexBuffer(0, g.vbuf);
+                    while (i < cmds.length && cmds[i].op === 'draw' && cmds[i].rti === rti) {
+                        var dc = cmds[i];
+                        pass.setPipeline(g.getPipe(dc.kind, 'bgra8unorm'));
+                        var bg;
+                        if (dc.ti === -2) {
+                            bg = g.scratchBgs[dc.sk];
+                            if (!bg) bg = g.scratchBgs[dc.sk] = dev.createBindGroup({
+                                layout: g.bindLayout,
+                                entries: [{ binding: 0, resource: g.getSampler(dc.sk) }, { binding: 1, resource: g.scratchView }]
+                            });
+                        } else if (dc.ti === -1) {
+                            if (!g.whiteBg) g.whiteBg = dev.createBindGroup({
+                                layout: g.bindLayout,
+                                entries: [{ binding: 0, resource: g.getSampler(0) }, { binding: 1, resource: g.whiteTex.createView() }]
+                            });
+                            bg = g.whiteBg;
+                        } else {
+                            var tt = g.tex[dc.ti];
+                            if (!tt) { i++; continue; }
+                            bg = tt.bgs[dc.sk];
+                            if (!bg) bg = tt.bgs[dc.sk] = dev.createBindGroup({
+                                layout: g.bindLayout,
+                                entries: [{ binding: 0, resource: g.getSampler(dc.sk) }, { binding: 1, resource: tt.view }]
+                            });
+                        }
+                        pass.setBindGroup(0, bg);
+                        pass.draw(dc.count, 1, dc.start, 0);
+                        i++;
+                    }
+                    pass.end();
+                } else {
+                    i++;
+                }
+            }
+            if (hasPresent) {
+                var bbt = g.tex[presentBb];
+                var curTex = g.ctx.getCurrentTexture();
+                var ppass = enc.beginRenderPass({
+                    colorAttachments: [{ view: curTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }]
+                });
+                ppass.setVertexBuffer(0, g.vbuf);
+                ppass.setPipeline(g.getPipe(1, g.fmt));
+                var psk = 0 | (3 << 1) | (3 << 4);
+                var pbg = bbt.bgs[psk];
+                if (!pbg) pbg = bbt.bgs[psk] = dev.createBindGroup({
+                    layout: g.bindLayout,
+                    entries: [{ binding: 0, resource: g.getSampler(psk) }, { binding: 1, resource: bbt.view }]
+                });
+                ppass.setBindGroup(0, pbg);
+                ppass.draw(6, 1, pStart, 0);
+                ppass.end();
+            }
+            dev.queue.submit([enc.finish()]);
+            g.cmds.length = 0;
+            g.vlen = 0;
+            g.cur = null;
+            g.selfId = -1;
+            g.used = {};
+            if (g.dead.length > 0) {
+                for (var di = 0; di < g.dead.length; di++) g.dead[di].destroy();
+                g.dead.length = 0;
+            }
+        };
+        window.addEventListener('resize', function() { g.placeT = 0; g.placeKey = ""; });
         g.ready = 1;
         console.log('[wgpu] initialized (' + g.fmt + ')');
     }).catch(function(e) {
@@ -100,10 +274,21 @@ EM_JS(void, nx_wgpu_place_js, (int x, int y, int w, int h, int vis), {
     if (!g || !g.ready || !g.canvas) return;
     var mc = Module.canvas;
     if (!vis || !mc || w <= 0 || h <= 0) {
-        g.canvas.style.display = 'none';
+        if (g.placeKey !== 'none') {
+            g.canvas.style.display = 'none';
+            g.placeKey = 'none';
+        }
         return;
     }
-    var r = mc.getBoundingClientRect();
+    var now = performance.now();
+    if (!g.rect || now - g.placeT > 500) {
+        g.rect = mc.getBoundingClientRect();
+        g.placeT = now;
+    }
+    var r = g.rect;
+    var key = x + ',' + y + ',' + w + ',' + h + ',' + r.left + ',' + r.top + ',' + r.width + ',' + r.height + ',' + mc.width + ',' + mc.height;
+    if (key === g.placeKey) return;
+    g.placeKey = key;
     var sx = r.width / (mc.width || 1);
     var sy = r.height / (mc.height || 1);
     g.canvas.style.display = 'block';
@@ -118,7 +303,7 @@ EM_JS(void, nx_wgpu_tex_sync_js, (int id, int px, int w, int h, int dirty), {
     if (!g || !g.ready || w <= 0 || h <= 0) return;
     var t = g.tex[id];
     if (!t || t.w !== w || t.h !== h) {
-        if (t && t.tex) t.tex.destroy();
+        if (t && t.tex) g.dead.push(t.tex);
         var tex = g.dev.createTexture({
             size: [w, h], format: 'bgra8unorm',
             usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST
@@ -127,6 +312,7 @@ EM_JS(void, nx_wgpu_tex_sync_js, (int id, int px, int w, int h, int dirty), {
         dirty = 1;
     }
     if (dirty && px) {
+        if (g.cmds.length > 0 && g.used[id]) g.flush(-1);
         g.dev.queue.writeTexture(
             { texture: t.tex },
             HEAPU8.subarray(px >>> 0, (px >>> 0) + w * h * 4),
@@ -140,7 +326,10 @@ EM_JS(void, nx_wgpu_tex_free_js, (int id), {
     var g = Module.__wgpu;
     if (!g || !g.tex) return;
     var t = g.tex[id];
-    if (t && t.tex) t.tex.destroy();
+    if (t && t.tex) {
+        if (g.cmds.length > 0 && g.used[id]) g.dead.push(t.tex);
+        else t.tex.destroy();
+    }
     delete g.tex[id];
 });
 
@@ -149,6 +338,7 @@ EM_JS(void, nx_wgpu_clear_js, (int rti, int rtw, int rth, int x0, int y0, int x1
     if (!g || !g.ready) return;
     var rt = g.tex[rti];
     if (!rt) return;
+    g.used[rti] = 1;
     g.cur = null;
     g.selfId = -1;
     var a = ((argb >>> 24) & 255) / 255.0;
@@ -186,6 +376,8 @@ EM_JS(void, nx_wgpu_rect_js, (int rti, int rtw, int rth, int ti, int tw, int th,
     var g = Module.__wgpu;
     if (!g || !g.ready) return;
     if (!g.tex[rti] || (ti >= 0 && !g.tex[ti])) return;
+    g.used[rti] = 1;
+    if (ti >= 0) g.used[ti] = 1;
     g.selfId = -1;
     if (g.vlen + 54 > g.vdata.length) {
         var nd = new Float32Array(g.vdata.length * 2); nd.set(g.vdata); g.vdata = nd;
@@ -222,7 +414,9 @@ EM_JS(void, nx_wgpu_tri_js, (int rti, int rtw, int rth, int ti,
         int col, int alp, int kind, int lin, int au, int av, int at_pack), {
     var g = Module.__wgpu;
     if (!g || !g.ready) return;
-    if (!g.tex[rti]) return;
+    if (!g.tex[rti] || (ti >= 0 && !g.tex[ti])) return;
+    g.used[rti] = 1;
+    if (ti >= 0) g.used[ti] = 1;
     g.selfId = -1;
     if (g.vlen + 27 > g.vdata.length) {
         var nd = new Float32Array(g.vdata.length * 2); nd.set(g.vdata); g.vdata = nd;
@@ -255,6 +449,8 @@ EM_JS(void, nx_wgpu_stretch_js, (int si, int sw, int sh, int sx0, int sy0, int s
     var g = Module.__wgpu;
     if (!g || !g.ready) return;
     if (!g.tex[si] || !g.tex[di]) return;
+    g.used[si] = 1;
+    g.used[di] = 1;
     var useTi = si;
     if (si === di) {
         if (g.selfId !== si) {
@@ -296,167 +492,12 @@ EM_JS(void, nx_wgpu_stretch_js, (int si, int sw, int sh, int sx0, int sy0, int s
 EM_JS(void, nx_wgpu_present_js, (int bb, int w, int h), {
     var g = Module.__wgpu;
     if (!g || !g.ready || !g.tex[bb]) return;
-    var dev = g.dev;
     if (g.canvas.width !== w || g.canvas.height !== h) {
         g.canvas.width = w;
         g.canvas.height = h;
-        g.ctx.configure({ device: dev, format: g.fmt, alphaMode: 'opaque' });
+        g.ctx.configure({ device: g.dev, format: g.fmt, alphaMode: 'opaque' });
     }
-    var getPipe = function(kind, fmt) {
-        var key = kind + ':' + fmt;
-        if (g.pipes[key]) return g.pipes[key];
-        var blend = undefined;
-        if (kind === 2) blend = { color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } };
-        else if (kind === 3) blend = { color: { srcFactor: 'src-alpha', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'zero', dstFactor: 'one', operation: 'add' } };
-        else if (kind === 4) blend = { color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' }, alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' } };
-        else if (kind === 5) blend = { color: { srcFactor: 'dst', dstFactor: 'zero', operation: 'add' }, alpha: { srcFactor: 'dst-alpha', dstFactor: 'zero', operation: 'add' } };
-        var p = dev.createRenderPipeline({
-            layout: g.pipeLayout,
-            vertex: {
-                module: g.shader, entryPoint: 'vs',
-                buffers: [{
-                    arrayStride: 36,
-                    attributes: [
-                        { shaderLocation: 0, offset: 0, format: 'float32x2' },
-                        { shaderLocation: 1, offset: 8, format: 'float32x2' },
-                        { shaderLocation: 2, offset: 16, format: 'float32x4' },
-                        { shaderLocation: 3, offset: 32, format: 'float32' }
-                    ]
-                }]
-            },
-            fragment: { module: g.shader, entryPoint: 'fs', targets: [{ format: fmt, blend: blend }] },
-            primitive: { topology: 'triangle-list' }
-        });
-        g.pipes[key] = p;
-        return p;
-    };
-    var addrMode = function(a) { return a === 1 ? 'repeat' : a === 2 ? 'mirror-repeat' : 'clamp-to-edge'; };
-    var getSampler = function(sk) {
-        if (g.samplers[sk]) return g.samplers[sk];
-        var f = (sk & 1) ? 'linear' : 'nearest';
-        var s = dev.createSampler({
-            magFilter: f, minFilter: f,
-            addressModeU: addrMode((sk >> 1) & 7),
-            addressModeV: addrMode((sk >> 4) & 7)
-        });
-        g.samplers[sk] = s;
-        return s;
-    };
-    // Append fullscreen present quad
-    if (g.vlen + 54 > g.vdata.length) {
-        var nd = new Float32Array(g.vdata.length * 2); nd.set(g.vdata); g.vdata = nd;
-    }
-    var pStart = g.vlen / 9;
-    var v = g.vdata, p = g.vlen, pm = 1 | (1 << 2);
-    v[p++]=-1; v[p++]= 1; v[p++]=0; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
-    v[p++]= 1; v[p++]= 1; v[p++]=1; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
-    v[p++]=-1; v[p++]=-1; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
-    v[p++]= 1; v[p++]= 1; v[p++]=1; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
-    v[p++]= 1; v[p++]=-1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
-    v[p++]=-1; v[p++]=-1; v[p++]=0; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=1; v[p++]=pm;
-    g.vlen = p;
-
-    var byteLen = g.vlen * 4;
-    if (!g.vbuf || g.vcap < byteLen) {
-        if (g.vbuf) g.vbuf.destroy();
-        g.vcap = Math.max(byteLen, 1024 * 1024);
-        g.vbuf = dev.createBuffer({ size: g.vcap, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
-    }
-    dev.queue.writeBuffer(g.vbuf, 0, g.vdata.buffer, 0, byteLen);
-
-    var enc = dev.createCommandEncoder();
-    var cmds = g.cmds;
-    var i = 0;
-    while (i < cmds.length) {
-        var c = cmds[i];
-        if (c.op === 'snap') {
-            if (!g.scratch || g.sw !== c.w || g.sh !== c.h) {
-                if (g.scratch) g.scratch.destroy();
-                g.scratch = dev.createTexture({
-                    size: [c.w, c.h], format: 'bgra8unorm',
-                    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
-                });
-                g.scratchView = g.scratch.createView();
-                g.scratchBgs = {};
-                g.sw = c.w; g.sh = c.h;
-            }
-            var srcT = g.tex[c.id];
-            if (srcT) enc.copyTextureToTexture({ texture: srcT.tex }, { texture: g.scratch }, [c.w, c.h]);
-            i++;
-        } else if (c.op === 'clear') {
-            var rt = g.tex[c.rti];
-            if (rt) {
-                var rp = enc.beginRenderPass({
-                    colorAttachments: [{ view: rt.view, loadOp: 'clear', storeOp: 'store', clearValue: { r: c.r, g: c.g, b: c.b, a: c.a } }]
-                });
-                rp.end();
-            }
-            i++;
-        } else if (c.op === 'draw') {
-            var rti = c.rti;
-            var rt2 = g.tex[rti];
-            if (!rt2) { i++; continue; }
-            var pass = enc.beginRenderPass({
-                colorAttachments: [{ view: rt2.view, loadOp: 'load', storeOp: 'store' }]
-            });
-            pass.setVertexBuffer(0, g.vbuf);
-            while (i < cmds.length && cmds[i].op === 'draw' && cmds[i].rti === rti) {
-                var dc = cmds[i];
-                pass.setPipeline(getPipe(dc.kind, 'bgra8unorm'));
-                var bg;
-                if (dc.ti === -2) {
-                    bg = g.scratchBgs[dc.sk];
-                    if (!bg) bg = g.scratchBgs[dc.sk] = dev.createBindGroup({
-                        layout: g.bindLayout,
-                        entries: [{ binding: 0, resource: getSampler(dc.sk) }, { binding: 1, resource: g.scratchView }]
-                    });
-                } else if (dc.ti === -1) {
-                    if (!g.whiteBg) g.whiteBg = dev.createBindGroup({
-                        layout: g.bindLayout,
-                        entries: [{ binding: 0, resource: getSampler(0) }, { binding: 1, resource: g.whiteTex.createView() }]
-                    });
-                    bg = g.whiteBg;
-                } else {
-                    var tt = g.tex[dc.ti];
-                    if (!tt) { i++; continue; }
-                    bg = tt.bgs[dc.sk];
-                    if (!bg) bg = tt.bgs[dc.sk] = dev.createBindGroup({
-                        layout: g.bindLayout,
-                        entries: [{ binding: 0, resource: getSampler(dc.sk) }, { binding: 1, resource: tt.view }]
-                    });
-                }
-                pass.setBindGroup(0, bg);
-                pass.draw(dc.count, 1, dc.start, 0);
-                i++;
-            }
-            pass.end();
-        } else {
-            i++;
-        }
-    }
-    // Blit backbuffer to WebGPU swapchain canvas
-    var bbt = g.tex[bb];
-    var curTex = g.ctx.getCurrentTexture();
-    var ppass = enc.beginRenderPass({
-        colorAttachments: [{ view: curTex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }]
-    });
-    ppass.setVertexBuffer(0, g.vbuf);
-    ppass.setPipeline(getPipe(1, g.fmt));
-    var psk = 0 | (3 << 1) | (3 << 4);
-    var pbg = bbt.bgs[psk];
-    if (!pbg) pbg = bbt.bgs[psk] = dev.createBindGroup({
-        layout: g.bindLayout,
-        entries: [{ binding: 0, resource: getSampler(psk) }, { binding: 1, resource: bbt.view }]
-    });
-    ppass.setBindGroup(0, pbg);
-    ppass.draw(6, 1, pStart, 0);
-    ppass.end();
-
-    dev.queue.submit([enc.finish()]);
-    g.cmds.length = 0;
-    g.vlen = 0;
-    g.cur = null;
-    g.selfId = -1;
+    g.flush(bb);
 });
 #else
 static void nx_wgpu_init_js() {}

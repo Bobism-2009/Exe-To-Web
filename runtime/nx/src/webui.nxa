@@ -2221,8 +2221,7 @@ fn ui_main(): int {
     }
     if (nx_query("nojit") == "1") JIT_OFF = true;
     if (nx_query("stats") == "1") GUI_STATS = true;
-    // WebGPU is opt-in (?wgpu=1) until CPU/GPU surface coherence is fixed.
-    if (nx_query("wgpu") == "1") nx_wgpu_init_js();
+    if (nx_query("nowgpu") != "1") nx_wgpu_init_js();
     if (nx_query("nofameskip") == "1" || nx_query("noframeskip") == "1") D9_FRAMESKIP = false;
     let q_args: string = nx_query("args");
     if (len(q_args) > 0) UI_ARGS = q_args;

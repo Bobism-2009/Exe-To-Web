@@ -4207,6 +4207,11 @@ fn d9_opaque_fmt(fmt: int): bool {
 fn d9_fill(img: int, x0: int, y0: int, x1: int, y1: int, c: unsigned int) {
     if (!d9_img_ok(img)) return;
     if (d9_opaque_fmt(D9I[img].fmt)) c = c | 0xff000000;
+    if (wgpu_ready()) {
+        d9_wgpu_sync(img);
+        nx_wgpu_clear_js(img, D9I[img].w, D9I[img].h, x0, y0, x1, y1, c);
+        return;
+    }
     d9k_fill_rect(&D9I[img].px[0], D9I[img].w, D9I[img].h, x0, y0, x1, y1, c);
 }
 
@@ -6474,22 +6479,50 @@ fn d9_tri(buf: *[]float, a0: int, b0: int, c0: int) {
     if (!(area > 0.0) && !(area < 0.0)) return;
     if (DR_CULL == 2 && area > 0.0) return;
     if (DR_CULL == 3 && area < 0.0) return;
-    if (wgpu_ready() && !DR_PS && DR_FAST >= 1 && DR_FAST <= 5 && DR_FCOL >= 1 && DR_FCOL <= 3 && DR_FALP >= 1 && DR_FALP <= 3) {
-        let img = DS_IMG[0];
-        let at_pack = 0;
-        if (DR_AT) {
-            if (DR_AF == 1) return;
-            if (DR_AF >= 2 && DR_AF <= 7) at_pack = (DR_AF << 8) | (DR_AREF & 255);
+    if (wgpu_ready() && !DR_PS && !DR_SPEC && !DR_STEN && !DR_ZEN && DR_CW == 15) {
+        let wkind = DR_FAST;
+        let wcol = DR_FCOL;
+        let walp = DR_FALP;
+        let img = -1;
+        let tb = 12;
+        if (wkind >= 1 && wkind <= 5 && wcol >= 1 && wcol <= 3 && walp >= 1 && walp <= 3) {
+            img = DS_IMG[0];
+            tb = 12 + DF_TC[0] * 4;
+        } else if (DF_N == 0 || !DF_TEX[0]) {
+            wkind = 0;
+            if (!DR_AB) wkind = 1;
+            else if (DR_BOP == 1 && DR_BOPA == 1) {
+                if (DR_SB == 5 && DR_DB == 6) wkind = 2;
+                else if (DR_SB == 2 && DR_DB == 6) wkind = 3;
+                else if (DR_SB == 2 && DR_DB == 2) wkind = 4;
+                else if (DR_SB == 2 && DR_DB == 1) wkind = 1;
+                else if (DR_SB == 5 && DR_DB == 2) wkind = 5;
+            }
+            wcol = 2;
+            walp = 2;
+            img = -1;
         }
-        d9_wgpu_sync(DR_RT);
-        d9_wgpu_sync(img);
-        let kd = DR_KD;
-        nx_wgpu_tri_js(DR_RT, D9I[DR_RT].w, D9I[DR_RT].h, img,
-            (float32)x0, (float32)y0, (float32)(*buf)[a + DR_KU], (float32)(*buf)[a + DR_KV], (float32)(*buf)[a + kd], (float32)(*buf)[a + kd + 1], (float32)(*buf)[a + kd + 2], (float32)(*buf)[a + kd + 3],
-            (float32)x1, (float32)y1, (float32)(*buf)[b + DR_KU], (float32)(*buf)[b + DR_KV], (float32)(*buf)[b + kd], (float32)(*buf)[b + kd + 1], (float32)(*buf)[b + kd + 2], (float32)(*buf)[b + kd + 3],
-            (float32)x2, (float32)y2, (float32)(*buf)[c + DR_KU], (float32)(*buf)[c + DR_KV], (float32)(*buf)[c + kd], (float32)(*buf)[c + kd + 1], (float32)(*buf)[c + kd + 2], (float32)(*buf)[c + kd + 3],
-            DR_FCOL, DR_FALP, DR_FAST, DS_LIN[0] ? 1 : 0, DS_AU[0], DS_AV[0], at_pack);
-        return;
+        if (wkind >= 1 && wkind <= 5) {
+            let at_pack = 0;
+            if (DR_AT) {
+                if (DR_AF == 1) return;
+                if (DR_AF >= 2 && DR_AF <= 7) at_pack = (DR_AF << 8) | (DR_AREF & 255);
+            }
+            d9_wgpu_sync(DR_RT);
+            if (img >= 0) d9_wgpu_sync(img);
+            let u0 = img >= 0 ? (float32)(*buf)[a + tb] : (float32)0.0;
+            let v0 = img >= 0 ? (float32)(*buf)[a + tb + 1] : (float32)0.0;
+            let u1 = img >= 0 ? (float32)(*buf)[b + tb] : (float32)0.0;
+            let v1 = img >= 0 ? (float32)(*buf)[b + tb + 1] : (float32)0.0;
+            let u2 = img >= 0 ? (float32)(*buf)[c + tb] : (float32)0.0;
+            let v2 = img >= 0 ? (float32)(*buf)[c + tb + 1] : (float32)0.0;
+            nx_wgpu_tri_js(DR_RT, D9I[DR_RT].w, D9I[DR_RT].h, img,
+                (float32)x0, (float32)y0, u0, v0, (float32)(*buf)[a + 4], (float32)(*buf)[a + 5], (float32)(*buf)[a + 6], (float32)(*buf)[a + 7],
+                (float32)x1, (float32)y1, u1, v1, (float32)(*buf)[b + 4], (float32)(*buf)[b + 5], (float32)(*buf)[b + 6], (float32)(*buf)[b + 7],
+                (float32)x2, (float32)y2, u2, v2, (float32)(*buf)[c + 4], (float32)(*buf)[c + 5], (float32)(*buf)[c + 6], (float32)(*buf)[c + 7],
+                wcol, walp, wkind, img >= 0 && DS_LIN[0] ? 1 : 0, img >= 0 ? DS_AU[0] : 3, img >= 0 ? DS_AV[0] : 3, at_pack);
+            return;
+        }
     }
     let first = a;
     if (area < 0.0) {
@@ -7417,6 +7450,7 @@ fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int, diag_mode: int): bool {
         let dVy: long = (long)(DA_Y[DR_KV] * fth * 65536.0);
         let op = DR_OPAQUE ? 1 : 0;
         if (wgpu_ready()) {
+            if (dRx != 0 || dGx != 0 || dBx != 0 || dAx != 0 || dRy != 0 || dGy != 0 || dBy != 0 || dAy != 0) return false;
             d9_wgpu_sync(DR_RT);
             d9_wgpu_sync(img);
             let gx0 = (float)bx0;
