@@ -245,7 +245,7 @@ EM_JS(void, nx_wasm_run, (int id, int R, int io, int mem, int blo, int bhi, int 
         var map = Module.__nxmap;
         var u32 = HEAPU32;
         var io32 = io >>> 2;
-        for (var k = 0; k < 2048; k++) {
+        for (var k = 0; k < 8192; k++) {
             var bsl = u32[io32 + 4], bsh = u32[io32 + 5];
             fn(R, io, mem, blo, bhi, slo, shi);
             var sl = u32[io32 + 4], sh = u32[io32 + 5];
@@ -330,7 +330,7 @@ static int w_fast_ok(const std::vector<Ins>& ins, uint64_t entry) {
         if (lastk == K_CALL || lastk == K_RET) return 0;
     } else {
         int transfer = lastk == K_JMP || lastk == K_JCC || lastk == K_CALL || lastk == K_RET;
-        if ((int)ins.size() < (transfer ? 2 : 4)) return 0;
+        if ((int)ins.size() < (transfer ? 1 : 2)) return 0;
     }
     for (auto& it : ins) {
         if (w_uses(it, 10) || w_uses(it, 11)) return 0;
@@ -1042,9 +1042,9 @@ static bool w_ins(W& w, const Ins& ins) {
             if (!ins.memsrc && ins.imm) fpu_pop();
             return true;
         }
-        if (op == 10 || op == 11) { // FCHS / FABS
+        if (op == 10 || op == 11 || op == 21) { // FCHS / FABS / FSQRT
             fpu_addr(0); fpu_load_st(0);
-            w.u8(op == 10 ? 0x9a : 0x99); // f64.neg / f64.abs
+            w.u8(op == 10 ? 0x9a : op == 11 ? 0x99 : 0x9f); // f64.neg / f64.abs / f64.sqrt
             w.memop(0x39);
             return true;
         }
@@ -1515,19 +1515,14 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
         Dec cur = d; cur.ip = ip;
         Ins one;
         if (!decode_one(cur, one)) break;
-        // Mid-block call/ret/indirect-jmp end the scan; keep the terminator.
         int term = one.kind == K_CALL || one.kind == K_RET || (one.kind == K_JMP && one.imm);
-        if (term && !ins.empty()) {
-            ins.push_back(one);
-            break;
-        }
         if (term) break;
         ins.push_back(one);
         ip = one.next;
         if (one.kind == K_JMP || one.kind == K_JCC) break;
     }
     int kind = w_fast_ok(ins, entry);
-    if (!kind) return -1;
+    if (kind != 1) return -1;
     W w;
     w.u8(0x02); w.u8(0x40);
     auto pair = [&](int lo, int hi, int dst) {
@@ -1696,14 +1691,19 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
 }
 
 struct WEnt { uint64_t rip; int fn; uint8_t hits; uint8_t never; };
-static WEnt wtab[16384];
+static const uint32_t WTAB_N = 65536u;
+static const uint32_t WTAB_M = WTAB_N - 1u;
+static WEnt wtab[WTAB_N];
 
 static WEnt* wslot(uint64_t rip) {
-    uint32_t i = (uint32_t)((rip >> 2) & 16383u);
-    for (int n = 0; n < 8; n++) {
-        WEnt* e = &wtab[(i + n) & 16383u];
+    uint32_t i = (((uint32_t)rip) * 2654435761u) >> 16;
+    WEnt* cold = nullptr;
+    for (uint32_t n = 0; n < 16u; n++) {
+        WEnt* e = &wtab[(i + n) & WTAB_M];
         if (e->rip == rip || e->rip == 0) return e;
+        if (!cold && e->fn < 0 && !e->never && e->hits < 3) cold = e;
     }
+    if (cold) { cold->rip = 0; return cold; }
     return nullptr;
 }
 
@@ -1717,12 +1717,9 @@ extern "C" int nx_jit_exec(unsigned long long* R, unsigned long long* io, uint8_
     if (e->rip == 0) { e->rip = rip; e->hits = 0; e->never = 0; e->fn = -1; }
     if (e->never) return 0;
     if (e->fn < 0) {
-        if (e->hits < 12) { e->hits++; return 0; }
+        if (e->hits < 4) { e->hits++; return 0; }
         int id = compile_wasm(mem, mem_base, mem_size, rip, is64);
-        if (id < 0) {
-            e->never = 1;
-            return 0;
-        }
+        if (id < 0) { e->never = 1; return 0; }
         e->fn = id;
     }
     unsigned long long before = io[2];
@@ -1748,6 +1745,7 @@ let const CON_MAX: int = 4000;
 let CON_LINES: []string;
 let CON_PART: string = "";
 let CON_SCROLL: int = 0;
+let CON_DIRTY: bool = true;
 let UI_FILE: string = "";
 let UI_DATA: string = "";
 let UI_ARGS: string = "";
@@ -1795,7 +1793,7 @@ fn ui_asset_span(path: string, off: int, n: int): string {
 // ------------------------------------------------------------ console
 
 fn ui_console_append(s: string) {
-    if (len(s) > 0) nx_hb(s);
+    if (len(s) > 0) { nx_hb(s); CON_DIRTY = true; }
     for (c in utf8_codes(s)) {
         if (c == 10) {
             CON_LINES.push(CON_PART);
@@ -2012,6 +2010,23 @@ fn ui_frame_page() {
         if (RUN_ACTIVE) disp_feed_input(0, 0, true, true);
         return;
     }
+    if (wgpu_ready() && D3D_PRES > 0) {
+        let fw = 0;
+        let fh = 0;
+        if (disp_guest_size(&fw, &fh)) {
+            if (gfx.width() != fw || gfx.height() != fh) {
+                DISP_W = fw;
+                DISP_H = fh;
+                gfx.resize(DISP_W, DISP_H, 1);
+            }
+            nx_wgpu_place_js(0, 0, DISP_W, DISP_H, 1);
+            ui_replay_mouse(0, 0, 1.0, DISP_W, DISP_H);
+            if (RUN_ACTIVE) disp_feed_input(0, 0, true, true);
+            nx_js_yield();
+            UI_LAST_FRAME = now_ms();
+            return;
+        }
+    }
     let img = disp_image();
     if (img != 0) {
         if (gfx.width() != DISP_W || gfx.height() != DISP_H) gfx.resize(DISP_W, DISP_H, 1);
@@ -2057,6 +2072,8 @@ fn ui_heartbeat() {
 
 let UI_LAST_CHROME: float = 0.0;
 let UI_CHROME_READY: bool = false;
+let UI_LAST_MX: int = 0;
+let UI_LAST_MY: int = 0;
 
 fn ui_frame() {
     ui_heartbeat();
@@ -2093,29 +2110,41 @@ fn ui_frame() {
     }
     // Fast guest-only present path: avoid redrawing toolbar/console at 60 Hz
     // when only the guest framebuffer changed.
-    if (RUN_ACTIVE && UI_GW > 0 && UI_CHROME_READY && t_now - UI_LAST_CHROME < 250.0 && gfx.mouse_y() > UI_BAR) {
+    let wgpu_on = wgpu_ready() && D3D_PRES > 0;
+    let chrome_iv = wgpu_on ? (CON_DIRTY ? 2000.0 : 10000.0) : 250.0;
+    let cur_mx = gfx.mouse_x();
+    let cur_my = gfx.mouse_y();
+    let bar_active = (cur_my > 0 && cur_my <= UI_BAR) && (cur_mx != UI_LAST_MX || cur_my != UI_LAST_MY || gfx.mouse("left") == 1);
+    UI_LAST_MX = cur_mx;
+    UI_LAST_MY = cur_my;
+    if (RUN_ACTIVE && UI_GW > 0 && UI_CHROME_READY && t_now - UI_LAST_CHROME < chrome_iv && !bar_active) {
         let fw = 0;
         let fh = 0;
         if (disp_guest_size(&fw, &fh) && fw == DISP_W && fh == DISP_H) {
-            let fimg = DISP_SCALE == 1.0 ? disp_image() : disp_image_fit(UI_GW, UI_GH);
-            if (fimg != 0) gfx.blit(UI_GX, UI_GY, fimg);
+            if (wgpu_on) {
+                nx_wgpu_place_js(UI_GX, UI_GY, UI_GW, UI_GH, 1);
+            } else {
+                let fimg = DISP_SCALE == 1.0 ? disp_image() : disp_image_fit(UI_GW, UI_GH);
+                if (fimg != 0) gfx.blit(UI_GX, UI_GY, fimg);
+            }
             let mx = gfx.mouse_x();
             let my = gfx.mouse_y();
             let inside = mx >= UI_GX && my >= UI_GY && mx < UI_GX + UI_GW && my < UI_GY + UI_GH;
             if (gfx.mouse("left") == 1 || gfx.mouse("right") == 1) {
-                if (inside && !UI_GUEST_FOCUS) UI_GUEST_FOCUS = true;
-                else if (!inside && my > UI_BAR && UI_GUEST_FOCUS) UI_GUEST_FOCUS = false;
+                if (inside && !UI_GUEST_FOCUS) { UI_GUEST_FOCUS = true; UI_LAST_CHROME = 0.0; }
+                else if (!inside && my > UI_BAR && UI_GUEST_FOCUS) { UI_GUEST_FOCUS = false; UI_LAST_CHROME = 0.0; }
             }
             ui_replay_mouse(UI_GX, UI_GY, DISP_SCALE, UI_GW, UI_GH);
             disp_feed_input(UI_GX, UI_GY, UI_GUEST_FOCUS, inside || CAPTURE_HWND != 0);
             nx_js_yield();
-            gfx.present();
+            if (!wgpu_on) gfx.present();
             UI_IN_FRAME = false;
             return;
         }
     }
     UI_LAST_CHROME = t_now;
     UI_CHROME_READY = true;
+    CON_DIRTY = false;
     UI_CURSOR_ON = ((int)(t_now / 500.0)) % 2 == 0;
     ui.background();
     // toolbar

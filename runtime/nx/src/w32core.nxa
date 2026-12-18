@@ -242,13 +242,118 @@ fn get_last_error(): unsigned long {
 let HEAP_TOP: unsigned long = 0;
 let HEAP_SIZES: map[unsigned long]unsigned long;
 let HEAP_FREE: map[unsigned long][]unsigned long;
+let HEAP_L_A: []unsigned long;
+let HEAP_L_N: []unsigned long;
 let HEAP_USED: unsigned long = 0;
 
 fn heap_init(start: unsigned long) {
     HEAP_TOP = align_up(start, 0x10000);
     HEAP_SIZES.clear();
     HEAP_FREE.clear();
+    HEAP_L_A.clear();
+    HEAP_L_N.clear();
     HEAP_USED = 0;
+}
+
+fn heap_large_reclaim_top() {
+    let changed = true;
+    while (changed) {
+        changed = false;
+        let i = 0;
+        while (i < len(HEAP_L_A)) {
+            if (HEAP_L_A[i] + HEAP_L_N[i] == HEAP_TOP) {
+                HEAP_TOP = HEAP_L_A[i];
+                let last = len(HEAP_L_A) - 1;
+                if (i != last) {
+                    HEAP_L_A[i] = HEAP_L_A[last];
+                    HEAP_L_N[i] = HEAP_L_N[last];
+                }
+                HEAP_L_A.pop();
+                HEAP_L_N.pop();
+                changed = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn heap_large_put(a: unsigned long, n: unsigned long) {
+    if (n < 0x10000) return;
+    if (a + n == HEAP_TOP) {
+        HEAP_TOP = a;
+        heap_large_reclaim_top();
+        return;
+    }
+    // Coalesce with any adjacent free large blocks.
+    let merged = true;
+    while (merged) {
+        merged = false;
+        let i = 0;
+        while (i < len(HEAP_L_A)) {
+            let ba = HEAP_L_A[i];
+            let bn = HEAP_L_N[i];
+            if (ba + bn == a || a + n == ba) {
+                if (ba + bn == a) a = ba;
+                n += bn;
+                let last = len(HEAP_L_A) - 1;
+                if (i != last) {
+                    HEAP_L_A[i] = HEAP_L_A[last];
+                    HEAP_L_N[i] = HEAP_L_N[last];
+                }
+                HEAP_L_A.pop();
+                HEAP_L_N.pop();
+                merged = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if (a + n == HEAP_TOP) {
+        HEAP_TOP = a;
+        heap_large_reclaim_top();
+        return;
+    }
+    HEAP_L_A.push(a);
+    HEAP_L_N.push(n);
+}
+
+fn heap_large_take(n: unsigned long, align: unsigned long): unsigned long {
+    let best = -1;
+    let best_a: unsigned long = 0;
+    let best_sz: unsigned long = 0;
+    let i = 0;
+    while (i < len(HEAP_L_A)) {
+        let ba = HEAP_L_A[i];
+        let bn = HEAP_L_N[i];
+        let aa = align_up(ba, align);
+        let pad = aa - ba;
+        if (bn >= pad + n) {
+            if (best < 0 || bn < best_sz) {
+                best = i;
+                best_a = aa;
+                best_sz = bn;
+                if (pad == 0 && bn == n) break;
+            }
+        }
+        i += 1;
+    }
+    if (best < 0) return 0;
+    let ba = HEAP_L_A[best];
+    let bn = HEAP_L_N[best];
+    let last = len(HEAP_L_A) - 1;
+    if (best != last) {
+        HEAP_L_A[best] = HEAP_L_A[last];
+        HEAP_L_N[best] = HEAP_L_N[last];
+    }
+    HEAP_L_A.pop();
+    HEAP_L_N.pop();
+    let head = best_a - ba;
+    if (head >= 0x10000) heap_large_put(ba, head);
+    let tail_a = best_a + n;
+    let tail_n = (ba + bn) - tail_a;
+    if (tail_n >= 0x10000) heap_large_put(tail_a, tail_n);
+    return best_a;
 }
 
 fn heap_class(n: unsigned long): unsigned long {
@@ -265,7 +370,15 @@ fn heap_class(n: unsigned long): unsigned long {
 
 fn heap_alloc(n0: unsigned long, zero: bool): unsigned long {
     let n = heap_class(n0 == 0 ? (unsigned long)1 : n0);
-    if (HEAP_FREE.has(n) && len(HEAP_FREE[n]) > 0) {
+    if (n >= 0x10000) {
+        let reused = heap_large_take(n, 0x1000);
+        if (reused != 0) {
+            HEAP_SIZES[reused] = n;
+            HEAP_USED += n;
+            if (zero) mem_fill(reused, 0, n);
+            return reused;
+        }
+    } else if (HEAP_FREE.has(n) && len(HEAP_FREE[n]) > 0) {
         let a = HEAP_FREE[n].pop();
         HEAP_SIZES[a] = n;
         HEAP_USED += n;
@@ -287,9 +400,21 @@ fn heap_alloc(n0: unsigned long, zero: bool): unsigned long {
 
 fn heap_alloc_aligned(n: unsigned long, align: unsigned long): unsigned long {
     if (align <= 16) return heap_alloc(n, true);
+    let size = align_up(n == 0 ? (unsigned long)1 : n, align >= 0x1000 ? (unsigned long)0x1000 : (unsigned long)16);
+    if (size >= 0x10000) {
+        let reused = heap_large_take(size, align);
+        if (reused != 0) {
+            HEAP_SIZES[reused] = size;
+            HEAP_USED += size;
+            mem_fill(reused, 0, size);
+            return reused;
+        }
+    }
     let a = align_up(HEAP_TOP, align);
-    let size = align_up(n == 0 ? (unsigned long)1 : n, 16);
-    if (!mem_ensure(a + size + 0x10000)) return 0;
+    if (!mem_ensure(a + size + 0x10000)) {
+        con_log("[heap] out of guest memory allocating " + (string)size + " bytes");
+        return 0;
+    }
     HEAP_TOP = a + size;
     HEAP_SIZES[a] = size;
     HEAP_USED += size;
@@ -307,7 +432,14 @@ fn heap_free(a: unsigned long): bool {
     let n = HEAP_SIZES[a];
     HEAP_SIZES.remove(a);
     HEAP_USED -= n;
-    HEAP_FREE[n].push(a);
+    if (n >= 0x10000) {
+        heap_large_put(a, n);
+    } else if (a + n == HEAP_TOP) {
+        HEAP_TOP = a;
+        heap_large_reclaim_top();
+    } else {
+        HEAP_FREE[n].push(a);
+    }
     return true;
 }
 
@@ -652,13 +784,26 @@ let JIT_OFF: bool = false;
 // Execute up to `budget` instructions on the current thread.
 fn run_slice(budget: long) {
     let end = STEPS + budget;
-    // Windows compiles 64-bit blocks to native code. The browser also compiles
-    // 32-bit hot loops to WebAssembly.
+    // Windows compiles 64-bit blocks to native code. The browser runs the
+    // un-Asyncified batch interpreter and compiles hot 32-bit loops to WASM.
 #if defined(__wasm__)
     let jit = !JIT_OFF;
+    while (STEPS < end && CPU_STOP == STOP_NONE && !SWITCH_REQ) {
+        if (RIP >= STUB_BASE && RIP < STUB_END) {
+            if (RIP == RET_MARK) return;
+            dispatch_stub();
+            STEPS += 1;
+        } else {
+            cpu_run_batch(end, STUB_BASE, STUB_END, jit);
+            if (CPU_STOP == STOP_FAULT) cpu_check_fault();
+            else if (jit && CPU_BACK_BRANCH && CPU_STOP == STOP_NONE && STEPS < end) {
+                CPU_BACK_BRANCH = false;
+                jit_exec(end);
+            }
+        }
+    }
 #else
     let jit = X64;
-#endif
     let try_jit = jit;
     while (STEPS < end && CPU_STOP == STOP_NONE && !SWITCH_REQ) {
         if (RIP >= STUB_BASE && RIP < STUB_END) {
@@ -679,6 +824,7 @@ fn run_slice(budget: long) {
             if (CPU_BRANCHED) try_jit = jit;
         }
     }
+#endif
 }
 
 // ------------------------------------------------------------ scheduler
@@ -806,9 +952,33 @@ fn call_guest(fn_addr: unsigned long, args: []unsigned long): unsigned long {
     RIP = fn_addr;
 #if defined(__wasm__)
     let jit = !JIT_OFF;
+    let next_f = STEPS + 65536;
+    while (CPU_STOP == STOP_NONE && !HOST_STOP) {
+        if (RIP == RET_MARK) break;
+        if (RIP >= STUB_BASE && RIP < STUB_END) {
+            dispatch_stub();
+            STEPS += 1;
+            if (SWITCH_REQ) {
+                SWITCH_REQ = false;
+                if (THREADS[me].state == TH_DONE) break;
+                // blocked inside a callback: let other threads run, then retry
+                nested_yield(me);
+            }
+        } else {
+            cpu_run_batch(next_f, STUB_BASE, STUB_END, jit);
+            if (CPU_STOP == STOP_FAULT) cpu_check_fault();
+            else if (jit && CPU_BACK_BRANCH && CPU_STOP == STOP_NONE && STEPS < next_f) {
+                CPU_BACK_BRANCH = false;
+                jit_exec(next_f);
+            }
+        }
+        if (STEPS >= next_f) {
+            next_f = STEPS + 65536;
+            maybe_host_frame();
+        }
+    }
 #else
     let jit = X64;
-#endif
     let next_f = STEPS + 65536;
     let try_jit = jit;
     while (CPU_STOP == STOP_NONE && !HOST_STOP) {
@@ -840,6 +1010,7 @@ fn call_guest(fn_addr: unsigned long, args: []unsigned long): unsigned long {
             maybe_host_frame();
         }
     }
+#endif
     let rv = R[0];
     R[4] = saved_sp;
     RIP = saved_rip;
@@ -907,9 +1078,22 @@ let IN_EXCEPTION: int = 0;
 // vectored handlers, then the 32-bit SEH chain. Unhandled: stop the CPU.
 // one instruction; a memory fault becomes an access violation the guest's
 // handlers (VEH, SEH, the unhandled filter) can catch
+fn cpu_check_fault() {
+    if (CPU_STOP != STOP_FAULT) return;
+    if (CPU_PENDING_EXC != 0) {
+        let c = CPU_PENDING_EXC;
+        let at = CPU_PENDING_EXC_AT;
+        CPU_PENDING_EXC = 0;
+        CPU_STOP = STOP_NONE;
+        raise_exception(c, 0, at, 0, 0);
+    } else if (IN_EXCEPTION == 0) {
+        raise_exception(0xc0000005, 0, RIP, 0, 0);
+    }
+}
+
 fn cpu_step_guarded() {
     cpu_step();
-    if (CPU_STOP == STOP_FAULT && IN_EXCEPTION == 0) raise_exception(0xc0000005, 0, RIP, 0, 0);
+    if (CPU_STOP == STOP_FAULT) cpu_check_fault();
 }
 
 fn cpu_raise(code: unsigned long, at: unsigned long) {

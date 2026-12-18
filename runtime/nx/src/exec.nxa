@@ -9,15 +9,36 @@ __attribute__((noinline)) static void exec__exec_0f(int);
 }
 
 let CPU_BRANCHED: bool = false;
+let CPU_BACK_BRANCH: bool = false;
+let CPU_PENDING_EXC: unsigned long = 0;
+let CPU_PENDING_EXC_AT: unsigned long = 0;
+
+fn cpu_defer_exc(code: unsigned long, at: unsigned long) {
+    CPU_PENDING_EXC = code;
+    CPU_PENDING_EXC_AT = at;
+    CPU_STOP = STOP_FAULT;
+}
 
 fn branch_to(t: unsigned long) {
-    RIP = t & AMASK;
+    let dst = t & AMASK;
+    if (dst < INSN_START) CPU_BACK_BRANCH = true;
+    RIP = dst;
     CPU_BRANCHED = true;
 }
 
 fn rel_branch(disp: unsigned long) {
+    if ((long)disp < 0) CPU_BACK_BRANCH = true;
     RIP = (RIP + disp) & AMASK;
     CPU_BRANCHED = true;
+}
+
+fn cpu_run_batch(end: long, stub_base: unsigned long, stub_end: unsigned long, stop_on_back: bool) {
+    while (STEPS < end && CPU_STOP == STOP_NONE) {
+        if (RIP >= stub_base && RIP < stub_end) return;
+        CPU_BACK_BRANCH = false;
+        cpu_step();
+        if (stop_on_back && CPU_BACK_BRANCH) return;
+    }
 }
 
 fn cpu_step() {
@@ -150,6 +171,7 @@ fn fast_step(): bool {
             RIP += 6;
             let d = sx32((unsigned long)fu32(&p[2]));
             if (cond(op2 & 15)) rel_branch(d);
+            else CPU_BRANCHED = true;
             return true;
         }
         if (op2 == 0xb6 || op2 == 0xb7) {
@@ -188,6 +210,7 @@ fn fast_step(): bool {
         RIP += 2;
         let d = sx8((unsigned long)p[1]);
         if (cond(op & 15)) rel_branch(d);
+        else CPU_BRANCHED = true;
         return true;
     }
     if (op >= 0xb8 && op <= 0xbf) {
@@ -389,6 +412,7 @@ fn exec_1(op: int) {
     if (op >= 0x70 && op <= 0x7f) {
         let d = sx8(f8());
         if (cond(op & 15)) rel_branch(d);
+        else CPU_BRANCHED = true;
         return;
     }
     if (op >= 0x91 && op <= 0x97) {
@@ -767,7 +791,7 @@ fn exec_1(op: int) {
             return;
         
         case 0xcc:
-            cpu_raise(0x80000003, INSN_START);
+            cpu_defer_exc(0x80000003, INSN_START);
             return;
         
         case 0xcd:
@@ -778,7 +802,7 @@ fn exec_1(op: int) {
                 return;
             }
             if (n == 3) {
-                cpu_raise(0x80000003, INSN_START);
+                cpu_defer_exc(0x80000003, INSN_START);
                 return;
             }
             cpu_badop("int " + hex(n));
@@ -787,7 +811,7 @@ fn exec_1(op: int) {
         case 0xd4:
             let base = f8();
             if (base == 0) {
-                cpu_raise(0xc0000094, INSN_START);
+                cpu_defer_exc(0xc0000094, INSN_START);
                 return;
             }
             let al = R[0] & 0xff;
@@ -879,7 +903,7 @@ fn exec_1(op: int) {
             } else if (sub == 5) {
                 do_imul1(s, v);
             } else {
-                if (!do_div(s, v, sub == 7)) cpu_raise(v == 0 ? 0xc0000094 : 0xc0000095, INSN_START);
+                if (!do_div(s, v, sub == 7)) cpu_defer_exc(v == 0 ? 0xc0000094 : 0xc0000095, INSN_START);
             }
             return;
         
@@ -983,6 +1007,7 @@ fn exec_0f(op: int) {
     if (op >= 0x80 && op <= 0x8f) {
         let d = sx32(f32());
         if (cond(op & 15)) rel_branch(d);
+        else CPU_BRANCHED = true;
         return;
     }
     if (op >= 0x40 && op <= 0x4f) {
@@ -1023,7 +1048,7 @@ fn exec_0f(op: int) {
             return;
         
         case 0x0b:
-            cpu_raise(0xc000001d, INSN_START);
+            cpu_defer_exc(0xc000001d, INSN_START);
             return;
         
         case 0x0d:

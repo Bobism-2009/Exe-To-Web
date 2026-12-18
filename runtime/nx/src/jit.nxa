@@ -719,6 +719,7 @@ static bool decode_one(Dec d0, Ins& ins) {
             if (regf == 4 && rmreg == 1) { ins.alu = 11; return finish(); } // FABS
             if (regf == 5 && rmreg == 0) { ins.alu = 12; return finish(); } // FLD1
             if (regf == 5 && rmreg == 6) { ins.alu = 13; return finish(); } // FLDZ
+            if (regf == 7 && rmreg == 2) { ins.alu = 21; return finish(); } // FSQRT
             return false;
         }
         if (op == 0xdb) {
