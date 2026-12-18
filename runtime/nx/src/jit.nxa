@@ -764,6 +764,7 @@ extern "C" void nx_jit_reset();
 let JIT_IO: unsigned long[6];
 
 fn jit_reset() {
+    jit_never_reset();
     nx_jit_reset();
 }
 
@@ -780,7 +781,10 @@ fn jit_exec(limit: long): int {
     JIT_IO[4] = nx_fpu_ptr(FPU_R);
     JIT_IO[5] = (unsigned long)(FPU_TOP & 7) | ((unsigned long)(FPU_SW & 0xffff) << 16) | ((unsigned long)(FPU_CW & 0xffff) << 32);
     let n = nx_jit_exec(&R[0], &JIT_IO[0], MEM, MEM_BASE, MEM_SIZE, X64 ? 1 : 0);
-    if (n == 0) return 0;
+    if (n <= 0) {
+        if (n < 0) jit_mark_never(RIP);
+        return 0;
+    }
     RIP = JIT_IO[0] & AMASK;
     FL = (unsigned int)JIT_IO[1];
     STEPS = (long)JIT_IO[2];

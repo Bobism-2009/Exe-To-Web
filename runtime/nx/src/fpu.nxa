@@ -196,6 +196,10 @@ fn fpu_load_env(a: unsigned long) {
 
 fn fpu_exec(op: int) {
     modrm(0);
+    fpu_exec_decoded(op);
+}
+
+fn fpu_exec_decoded(op: int) {
     let sub = m_reg & 7;
     let rm = m_rm & 7;
     if (!m_isreg) {

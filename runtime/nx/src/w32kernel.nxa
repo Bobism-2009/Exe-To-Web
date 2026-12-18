@@ -1578,8 +1578,8 @@ fn reg_kernel() {
     });
 
     // ---- errors / debugging / exceptions
-    api(k, "GetLastError", 0, fn (): unsigned long { return get_last_error(); });
-    api(k, "SetLastError", 1, fn (): unsigned long {
+    api_fast(k, "GetLastError", 0, 0, fn (): unsigned long { return get_last_error(); });
+    api_fast(k, "SetLastError", 1, 0, fn (): unsigned long {
         set_last_error(arg32(0));
         return 0;
     });
@@ -1771,23 +1771,23 @@ fn reg_kernel() {
     });
     api(k, "HeapCreate", 3, fn (): unsigned long { return 0x50010; });
     api(k, "HeapDestroy", 1, fn (): unsigned long { return 1; });
-    api(k, "HeapAlloc", 3, fn (): unsigned long {
+    api_fast(k, "HeapAlloc", 3, 0, fn (): unsigned long {
         let p = heap_alloc(arg(2), (arg32(1) & 8) != 0);
         if (p == 0) set_last_error(8);
         return p;
     });
-    api(k, "HeapReAlloc", 4, fn (): unsigned long {
+    api_fast(k, "HeapReAlloc", 4, 0, fn (): unsigned long {
         let old = heap_size(arg(2));
         if ((arg32(1) & 0x10) != 0 && arg(3) > old) return 0;
         let p = heap_realloc(arg(2), arg(3));
         if (p != 0 && (arg32(1) & 8) != 0 && arg(3) > old) mem_fill(p + old, 0, arg(3) - old);
         return p;
     });
-    api(k, "HeapFree", 3, fn (): unsigned long {
+    api_fast(k, "HeapFree", 3, 0, fn (): unsigned long {
         heap_free(arg(2));
         return 1;
     });
-    api(k, "HeapSize", 3, fn (): unsigned long {
+    api_fast(k, "HeapSize", 3, 0, fn (): unsigned long {
         if (!HEAP_SIZES.has(arg(2))) return invalid_handle();
         return heap_size(arg(2));
     });
@@ -1914,12 +1914,12 @@ fn reg_kernel() {
     }
     api(k, "DeleteCriticalSection", 1, fn (): unsigned long { return 0; });
     api(k, "SetCriticalSectionSpinCount", 2, fn (): unsigned long { return 0; });
-    api(k, "EnterCriticalSection", 1, fn (): unsigned long {
+    api_fast(k, "EnterCriticalSection", 1, 0, fn (): unsigned long {
         if (cs_try(arg(0))) return 0;
         return api_block();
     });
-    api(k, "TryEnterCriticalSection", 1, fn (): unsigned long { return cs_try(arg(0)) ? (unsigned long)1 : (unsigned long)0; });
-    api(k, "LeaveCriticalSection", 1, fn (): unsigned long {
+    api_fast(k, "TryEnterCriticalSection", 1, 0, fn (): unsigned long { return cs_try(arg(0)) ? (unsigned long)1 : (unsigned long)0; });
+    api_fast(k, "LeaveCriticalSection", 1, 0, fn (): unsigned long {
         cs_leave(arg(0));
         return 0;
     });

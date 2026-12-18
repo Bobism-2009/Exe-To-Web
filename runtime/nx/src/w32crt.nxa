@@ -1063,13 +1063,13 @@ fn reg_crt() {
     api(c, "rename", 0, fn (): unsigned long { return fs_rename(full_path(arg_str(0)), full_path(arg_str(1))) ? (unsigned long)0 : 0xffffffff; });
 
     // ---- heap
-    api(c, "malloc", 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
-    api(c, "_malloc_base", 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
-    api(c, "_malloc_crt", 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
-    api(c, "calloc", 0, fn (): unsigned long { return heap_alloc(arg(0) * arg(1), true); });
-    api(c, "_calloc_base", 0, fn (): unsigned long { return heap_alloc(arg(0) * arg(1), true); });
-    api(c, "_calloc_crt", 0, fn (): unsigned long { return heap_alloc(arg(0) * arg(1), true); });
-    api(c, "realloc", 0, fn (): unsigned long { return heap_realloc(arg(0), arg(1)); });
+    api_fast(c, "malloc", 0, 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    api_fast(c, "_malloc_base", 0, 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    api_fast(c, "_malloc_crt", 0, 0, fn (): unsigned long { return heap_alloc(arg(0), false); });
+    api_fast(c, "calloc", 0, 0, fn (): unsigned long { return heap_alloc(arg(0) * arg(1), true); });
+    api_fast(c, "_calloc_base", 0, 0, fn (): unsigned long { return heap_alloc(arg(0) * arg(1), true); });
+    api_fast(c, "_calloc_crt", 0, 0, fn (): unsigned long { return heap_alloc(arg(0) * arg(1), true); });
+    api_fast(c, "realloc", 0, 0, fn (): unsigned long { return heap_realloc(arg(0), arg(1)); });
     api(c, "_realloc_base", 0, fn (): unsigned long { return heap_realloc(arg(0), arg(1)); });
     api(c, "_realloc_crt", 0, fn (): unsigned long { return heap_realloc(arg(0), arg(1)); });
     api(c, "_encode_pointer", 0, fn (): unsigned long { return arg(0); });
@@ -1082,7 +1082,7 @@ fn reg_crt() {
         if (p != 0 && n > old) mem_fill(p + old, 0, n - old);
         return p;
     });
-    api(c, "free", 0, fn (): unsigned long {
+    api_fast(c, "free", 0, 0, fn (): unsigned long {
         heap_free(arg(0));
         return 0;
     });
@@ -1126,11 +1126,11 @@ fn reg_crt() {
     }
 
     // ---- memory / strings
-    api(c, "memcpy", 0, fn (): unsigned long {
+    api_fast(c, "memcpy", 0, 0, fn (): unsigned long {
         mem_copy(arg(0), arg(1), arg(2));
         return arg(0);
     });
-    api(c, "memmove", 0, fn (): unsigned long {
+    api_fast(c, "memmove", 0, 0, fn (): unsigned long {
         mem_copy(arg(0), arg(1), arg(2));
         return arg(0);
     });
@@ -1144,7 +1144,7 @@ fn reg_crt() {
         mem_copy(arg(0), arg(2), arg(3));
         return 0;
     });
-    api(c, "memset", 0, fn (): unsigned long {
+    api_fast(c, "memset", 0, 0, fn (): unsigned long {
         mem_fill(arg(0), (int)(arg(1) & 0xff), arg(2));
         return arg(0);
     });
@@ -2428,10 +2428,10 @@ fn reg_crt() {
     api(c, "_mbsinc", 0, fn (): unsigned long { return arg(0) + 1; });
 
     // ---- 32-bit compiler helpers
-    api(c, "_ftol", 0, fn (): unsigned long { return crt_ftol(true); });
-    api(c, "_ftol2", 0, fn (): unsigned long { return crt_ftol(true); });
-    api(c, "_ftol2_sse", 0, fn (): unsigned long { return crt_ftol(true); });
-    api(c, "_ftoul3", 0, fn (): unsigned long { return crt_ftol(true); });
+    api_fast(c, "_ftol", 0, 0, fn (): unsigned long { return crt_ftol(true); });
+    api_fast(c, "_ftol2", 0, 0, fn (): unsigned long { return crt_ftol(true); });
+    api_fast(c, "_ftol2_sse", 0, 0, fn (): unsigned long { return crt_ftol(true); });
+    api_fast(c, "_ftoul3", 0, 0, fn (): unsigned long { return crt_ftol(true); });
     api(c, "_dtoul3", 0, fn (): unsigned long {
         let x = vg(xreg(0));
         let v = x >= 9223372036854775808.0 ? (unsigned long)(long)(x - 9223372036854775808.0) + 0x8000000000000000 : (unsigned long)(long)x;

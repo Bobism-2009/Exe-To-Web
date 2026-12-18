@@ -32,12 +32,26 @@ fn rel_branch(disp: unsigned long) {
     CPU_BRANCHED = true;
 }
 
+let JIT_NEVER_PC: unsigned int[4096];
+
+fn jit_never_reset() {
+    for (i, 4096) JIT_NEVER_PC[i] = 0;
+}
+
+fn jit_mark_never(rip: unsigned long) {
+    let u = (unsigned int)rip;
+    JIT_NEVER_PC[((u * 2654435761) >> 20) & 4095] = u;
+}
+
 fn cpu_run_batch(end: long, stub_base: unsigned long, stub_end: unsigned long, stop_on_back: bool) {
     while (STEPS < end && CPU_STOP == STOP_NONE) {
         if (RIP >= stub_base && RIP < stub_end) return;
         CPU_BACK_BRANCH = false;
         cpu_step();
-        if (stop_on_back && CPU_BACK_BRANCH) return;
+        if (stop_on_back && CPU_BACK_BRANCH) {
+            let u = (unsigned int)RIP;
+            if (JIT_NEVER_PC[((u * 2654435761) >> 20) & 4095] != u) return;
+        }
     }
 }
 
@@ -356,6 +370,18 @@ fn fast_step(): bool {
                 RIP += (unsigned long)(5 + n);
                 wrm(4, (unsigned long)fu32(&p[1 + n]));
             }
+            return true;
+        case 0xd8:
+        case 0xd9:
+        case 0xda:
+        case 0xdb:
+        case 0xdc:
+        case 0xdd:
+        case 0xde:
+        case 0xdf:
+            let n = fast_modrm(&p[1]);
+            RIP += (unsigned long)(1 + n);
+            fpu_exec_decoded(op);
             return true;
         case 0xe8:
             RIP += 5;

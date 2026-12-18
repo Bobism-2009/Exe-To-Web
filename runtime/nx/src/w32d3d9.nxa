@@ -2157,7 +2157,7 @@ fn d9_vtable(key: string, names: []string, nargs: []int, handler: fn(): unsigned
     let vt = heap_alloc((unsigned long)len(names) * ps, true);
     for (i, nm in names) {
         let full = key + "::" + nm;
-        api_p("d3d9", full, nargs[i] + 1, i, handler);
+        api_fast("d3d9", full, nargs[i] + 1, i, handler);
         wrptr(vt + (unsigned long)i * ps, new_stub("d3d9.dll", full));
     }
     D9_VT[key] = vt;

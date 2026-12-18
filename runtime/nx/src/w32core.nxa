@@ -27,6 +27,7 @@ struct ApiFn {
     key: string;
     nargs: int;
     p: int;
+    no_fn: bool;
     f: fn(): unsigned long;
 }
 
@@ -34,6 +35,7 @@ struct ApiFn {
 // called name and the registration parameter from these instead.
 let API_FN: string = "";
 let API_P: int = 0;
+let API_LAST_IDX: int = -1;
 
 let API_LIST: []ApiFn;
 let API_INDEX: map[string]int;
@@ -71,6 +73,21 @@ fn api_p(dll: string, name: string, nargs: int, p: int, f: fn(): unsigned long) 
     a.key = dll + "!" + name;
     a.nargs = nargs;
     a.p = p;
+    a.no_fn = false;
+    a.f = f;
+    API_LIST.push(a);
+    API_INDEX[a.key] = len(API_LIST) - 1;
+    API_INDEX_LC[lower(a.key)] = len(API_LIST) - 1;
+}
+
+// Hot-path API registration for handlers that never read API_FN, avoiding
+// per-call std::string heap allocation in dispatch_stub().
+fn api_fast(dll: string, name: string, nargs: int, p: int, f: fn(): unsigned long) {
+    let a: ApiFn;
+    a.key = dll + "!" + name;
+    a.nargs = nargs;
+    a.p = p;
+    a.no_fn = true;
     a.f = f;
     API_LIST.push(a);
     API_INDEX[a.key] = len(API_LIST) - 1;
@@ -728,8 +745,9 @@ fn dispatch_stub() {
     let nargs = 0;
     if (st->api >= 0) {
         if (API_TRACE) con_log("[api] " + st->dll + "!" + st->name);
-        API_FN = st->name;
+        API_LAST_IDX = idx;
         let ai = st->api;
+        if (!API_LIST[ai].no_fn) API_FN = st->name;
         API_P = API_LIST[ai].p;
         v = API_LIST[ai].f();
         nargs = API_LIST[ai].nargs;

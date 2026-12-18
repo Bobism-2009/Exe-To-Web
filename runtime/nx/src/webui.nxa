@@ -1715,11 +1715,11 @@ extern "C" int nx_jit_exec(unsigned long long* R, unsigned long long* io, uint8_
     WEnt* e = wslot(rip);
     if (!e) return 0;
     if (e->rip == 0) { e->rip = rip; e->hits = 0; e->never = 0; e->fn = -1; }
-    if (e->never) return 0;
+    if (e->never) return -1;
     if (e->fn < 0) {
         if (e->hits < 4) { e->hits++; return 0; }
         int id = compile_wasm(mem, mem_base, mem_size, rip, is64);
-        if (id < 0) { e->never = 1; return 0; }
+        if (id < 0) { e->never = 1; return -1; }
         e->fn = id;
     }
     unsigned long long before = io[2];
@@ -2067,7 +2067,8 @@ fn ui_heartbeat() {
         thr = thr + (string)THREADS[ti].state + "@" + hex(THREADS[ti].rip) + " ";
         ti += 1;
     }
-    nx_hb("[hb] " + where + " api=" + API_FN + " read=" + (string)(long)READ_N + " dstp=" + (string)(long)dsteps + " pres=" + (string)D3D_PRES + " skip=" + (string)D9_SKIPPED + " stop=" + (string)CPU_STOP + " " + thr);
+    let last_api = (API_LAST_IDX >= 0 && API_LAST_IDX < len(STUB_ARR)) ? STUB_ARR[API_LAST_IDX].name : API_FN;
+    nx_hb("[hb] " + where + " api=" + last_api + " read=" + (string)(long)READ_N + " dstp=" + (string)(long)dsteps + " pres=" + (string)D3D_PRES + " skip=" + (string)D9_SKIPPED + " stop=" + (string)CPU_STOP + " " + thr);
 }
 
 let UI_LAST_CHROME: float = 0.0;
