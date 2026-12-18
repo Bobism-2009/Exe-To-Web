@@ -188,6 +188,31 @@ fn fast_step(): bool {
             else CPU_BRANCHED = true;
             return true;
         }
+        if (op2 >= 0x40 && op2 <= 0x4f) {
+            let n = fast_modrm(&p[2]);
+            RIP += (unsigned long)(2 + n);
+            let v = rrm(4);
+            if (cond(op2 & 15)) R[m_reg] = v & 0xffffffff;
+            return true;
+        }
+        if (op2 >= 0x90 && op2 <= 0x9f) {
+            let n = fast_modrm(&p[2]);
+            RIP += (unsigned long)(2 + n);
+            wrm(1, cond(op2 & 15) ? (unsigned long)1 : (unsigned long)0);
+            return true;
+        }
+        if (op2 == 0xaf) {
+            let n = fast_modrm(&p[2]);
+            RIP += (unsigned long)(2 + n);
+            let a = (long)sx32(R[m_reg]);
+            let b = (long)sx32(rrm(4));
+            let r = a * b;
+            R[m_reg] = (unsigned long)r & 0xffffffff;
+            let ov = r < -2147483648 || r > 2147483647;
+            FL &= ~(unsigned int)(F_CF | F_OF);
+            if (ov) FL |= F_CF | F_OF;
+            return true;
+        }
         if (op2 == 0xb6 || op2 == 0xb7) {
             let n = fast_modrm(&p[2]);
             RIP += (unsigned long)(2 + n);
@@ -225,6 +250,11 @@ fn fast_step(): bool {
         let d = sx8((unsigned long)p[1]);
         if (cond(op & 15)) rel_branch(d);
         else CPU_BRANCHED = true;
+        return true;
+    }
+    if (op >= 0xb0 && op <= 0xb7) {
+        RIP += 2;
+        wreg(op & 7, 1, (unsigned long)p[1]);
         return true;
     }
     if (op >= 0xb8 && op <= 0xbf) {
@@ -287,14 +317,141 @@ fn fast_step(): bool {
                 }
                 return true;
             }
+            if ((p[1] == 0xa4 || p[1] == 0xa5 || p[1] == 0xaa || p[1] == 0xab) && (FL & F_DF) == 0) {
+                let cnt = R[1] & 0xffffffff;
+                let sz = (p[1] & 1) != 0 ? 4 : 1;
+                let bytes = cnt * (unsigned long)sz;
+                if (cnt == 0) {
+                    RIP += 2;
+                    return true;
+                }
+                if (p[1] == 0xa4 || p[1] == 0xa5) {
+                    let src = R[6] & 0xffffffff;
+                    let dst = R[7] & 0xffffffff;
+                    if ((dst <= src || dst >= src + bytes) && in_mem(src, bytes) && in_mem(dst, bytes)) {
+                        RIP += 2;
+                        memmove(&MEM[dst - MEM_BASE], &MEM[src - MEM_BASE], bytes);
+                        R[6] = (src + bytes) & 0xffffffff;
+                        R[7] = (dst + bytes) & 0xffffffff;
+                        R[1] = 0;
+                        return true;
+                    }
+                } else {
+                    let dst = R[7] & 0xffffffff;
+                    if (in_mem(dst, bytes)) {
+                        RIP += 2;
+                        if (sz == 1 || (R[0] & 0xffffffff) == 0) {
+                            memset(&MEM[dst - MEM_BASE], (int)(R[0] & 0xff), bytes);
+                        } else {
+                            let v: unsigned int = (unsigned int)R[0];
+                            let q = &MEM[dst - MEM_BASE];
+                            let i: unsigned long = 0;
+                            while (i < bytes) {
+                                memcpy(&q[i], &v, 4);
+                                i += 4;
+                            }
+                        }
+                        R[7] = (dst + bytes) & 0xffffffff;
+                        R[1] = 0;
+                        return true;
+                    }
+                }
+            }
             return false;
         case 0x68:
             RIP += 5;
             push((unsigned long)fu32(&p[1]), 4);
             return true;
+        case 0x69:
+        case 0x6b:
+            let n = fast_modrm(&p[1]);
+            let imm = op == 0x6b ? (long)sx8((unsigned long)p[1 + n]) : (long)sx32((unsigned long)fu32(&p[1 + n]));
+            RIP += (unsigned long)((op == 0x6b ? 2 : 5) + n);
+            let r = (long)sx32(rrm(4)) * imm;
+            R[m_reg] = (unsigned long)r & 0xffffffff;
+            let ov = r < -2147483648 || r > 2147483647;
+            FL &= ~(unsigned int)(F_CF | F_OF);
+            if (ov) FL |= F_CF | F_OF;
+            return true;
         case 0x6a:
             RIP += 2;
             push(sx8((unsigned long)p[1]), 4);
+            return true;
+        case 0x90:
+            RIP += 1;
+            return true;
+        case 0x99:
+            RIP += 1;
+            R[2] = (R[0] & 0x80000000) != 0 ? (unsigned long)0xffffffff : (unsigned long)0;
+            return true;
+        case 0xa0:
+        case 0xa1:
+        case 0xa2:
+        case 0xa3:
+            RIP += 5;
+            let a = (unsigned long)fu32(&p[1]);
+            let s = (op & 1) == 0 ? 1 : 4;
+            if (op < 0xa2) wreg(0, s, rdn(a, s));
+            else wrn(a, s, R[0]);
+            return true;
+        case 0xa8:
+            RIP += 2;
+            alu(4, R[0], (unsigned long)p[1], 1);
+            return true;
+        case 0xa9:
+            RIP += 5;
+            alu(4, R[0], (unsigned long)fu32(&p[1]), 4);
+            return true;
+        case 0xc0:
+        case 0xc1:
+            let n = fast_modrm(&p[1]);
+            let s = op == 0xc0 ? 1 : 4;
+            let c = (unsigned long)p[1 + n];
+            RIP += (unsigned long)(2 + n);
+            wrm(s, shift_op(m_reg & 7, rrm(s), c, s));
+            return true;
+        case 0xc9:
+            RIP += 1;
+            R[4] = R[5];
+            R[5] = pop(4);
+            return true;
+        case 0xd0:
+        case 0xd1:
+        case 0xd2:
+        case 0xd3:
+            let n = fast_modrm(&p[1]);
+            let s = (op & 1) == 0 ? 1 : 4;
+            let c: unsigned long = op < 0xd2 ? (unsigned long)1 : (R[1] & 0xff);
+            RIP += (unsigned long)(1 + n);
+            wrm(s, shift_op(m_reg & 7, rrm(s), c, s));
+            return true;
+        case 0xf6:
+        case 0xf7:
+            let n = fast_modrm(&p[1]);
+            let s = op == 0xf6 ? 1 : 4;
+            let sub = m_reg & 7;
+            if (sub < 2) {
+                let imm = s == 1 ? (unsigned long)p[1 + n] : (unsigned long)fu32(&p[1 + n]);
+                RIP += (unsigned long)((s == 1 ? 2 : 5) + n);
+                alu(4, rrm(s), imm, s);
+                return true;
+            }
+            RIP += (unsigned long)(1 + n);
+            let v = rrm(s);
+            if (sub == 2) {
+                wrm(s, ~v);
+            } else if (sub == 3) {
+                let m = szmask(s);
+                let r = ((unsigned long)0 - v) & m;
+                setf(r, s, (v & m) != 0, (v & m) == sbit(s), v ^ r);
+                wrm(s, r);
+            } else if (sub == 4) {
+                do_mul(s, v);
+            } else if (sub == 5) {
+                do_imul1(s, v);
+            } else {
+                if (!do_div(s, v, sub == 7)) cpu_defer_exc(v == 0 ? 0xc0000094 : 0xc0000095, INSN_START);
+            }
             return true;
         case 0x80:
         case 0x81:

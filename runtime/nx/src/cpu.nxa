@@ -835,6 +835,43 @@ fn string_op(kind: int, sz: int) {
     let st = str_step(sz);
     let rep = d_rep != 0;
     if (rep && areg(1) == 0) return;
+    if (rep && (FL & F_DF) == 0 && d_seg == 0) {
+        let cnt = areg(1);
+        let bytes = cnt * (unsigned long)sz;
+        if (kind == 0) {
+            let src = areg(6) & AMASK;
+            let dst = areg(7) & AMASK;
+            if ((dst <= src || dst >= src + bytes) && in_mem(src, bytes) && in_mem(dst, bytes)) {
+                memmove(&MEM[dst - MEM_BASE], &MEM[src - MEM_BASE], bytes);
+                set_areg(6, src + bytes);
+                set_areg(7, dst + bytes);
+                set_areg(1, 0);
+                return;
+            }
+        } else if (kind == 2) {
+            let dst = areg(7) & AMASK;
+            if (in_mem(dst, bytes)) {
+                if (sz == 1 || (R[0] & szmask(sz)) == 0) {
+                    memset(&MEM[dst - MEM_BASE], (int)(R[0] & 0xff), bytes);
+                    set_areg(7, dst + bytes);
+                    set_areg(1, 0);
+                    return;
+                }
+                if (sz == 4) {
+                    let v: unsigned int = (unsigned int)R[0];
+                    let p = &MEM[dst - MEM_BASE];
+                    let i: unsigned long = 0;
+                    while (i < bytes) {
+                        memcpy(&p[i], &v, 4);
+                        i += 4;
+                    }
+                    set_areg(7, dst + bytes);
+                    set_areg(1, 0);
+                    return;
+                }
+            }
+        }
+    }
     while (true) {
         if (kind == 0) {
             let v = rdn((areg(6) + src_seg_base()) & AMASK, sz);
