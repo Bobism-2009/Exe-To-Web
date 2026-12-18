@@ -32,7 +32,9 @@ extern "C" void nx_vfree_u8(std::vector<unsigned char>* v) { std::vector<unsigne
 // thread waits, so use at most the pool plus the main thread.
 extern "C" int emscripten_num_logical_cores(void);
 extern "C" int nx_cpu_count() { int n = emscripten_num_logical_cores(); return n < 1 ? 1 : (n > 5 ? 5 : n); }
+extern "C" int nx_is_wasm() { return 1; }
 #else
+extern "C" int nx_is_wasm() { return 0; }
 # if defined(_WIN32)
 #  ifndef NOMINMAX
 #   define NOMINMAX
@@ -49,6 +51,7 @@ extern "C" int nx_cpu_count() {
 #endif
 }
 extern fn nx_cpu_count(): int;
+extern fn nx_is_wasm(): int;
 extern fn nx_vfill_u32(v: *[]unsigned int, n: long, fill: unsigned int): void;
 extern fn nx_vfill_i32(v: *[]int, n: long, fill: int): void;
 extern fn nx_vfill_f(v: *[]float, n: long, fill: float): void;
@@ -100,7 +103,14 @@ extern "C" void nx_pool_start(int helpers) {
 extern "C" void nx_pool_done() { nxp_busy.fetch_sub(1); }
 
 extern "C" void nx_pool_finish() {
-    while (nxp_busy.load() > 0) std::this_thread::yield();
+#if defined(__wasm__)
+    int spins = 0;
+    while (nxp_busy.load(std::memory_order_acquire) > 0) {
+        if ((++spins & 4095) == 0) std::this_thread::yield();
+    }
+#else
+    while (nxp_busy.load(std::memory_order_acquire) > 0) std::this_thread::yield();
+#endif
 }
 
 extern "C" void nx_rows_reset() { nxp_row.store(0); }
@@ -340,114 +350,259 @@ extern "C" void d9k_ramp(float* d, float b, float s, int n) {
     for (int j = 0; j < n; j++) d[j] = b + s * (float)j;
 }
 
-// Integer fast-path spans: white×texture, point filter. Clickteam's common UI blit.
-// kind 1=replace, 2=srca/invsrca; col/alp 1=tex 2=diff 3=modulate. Point filter.
+static inline bool d9k_alpha_pass(int af, uint32_t sa, int aref) {
+    int a = (int)sa;
+    switch (af) {
+        case 1: return false;
+        case 2: return a < aref;
+        case 3: return a == aref;
+        case 4: return a <= aref;
+        case 5: return a > aref;
+        case 6: return a != aref;
+        case 7: return a >= aref;
+        default: return true;
+    }
+}
+
+static inline uint32_t d9k_blend_k2_t(uint32_t dc, uint32_t t, uint32_t sa, int opaque) {
+    uint32_t a = sa + (sa >> 7);
+    uint32_t ia = 256u - a;
+    uint32_t rb = (((t & 0x00ff00ffu) * a + (dc & 0x00ff00ffu) * ia) >> 8) & 0x00ff00ffu;
+    uint32_t g = (((t >> 8) & 255u) * a + ((dc >> 8) & 255u) * ia) & 0x0000ff00u;
+    if (opaque) return 0xff000000u | rb | g;
+    uint32_t na = ((sa * a + (dc >> 24) * ia) >> 8) << 24;
+    return na | rb | g;
+}
+
+static inline uint32_t d9k_blend_k2_rgb(uint32_t dc, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa, int opaque) {
+    uint32_t a = sa + (sa >> 7);
+    uint32_t ia = 256u - a;
+    uint32_t srb = (sr << 16) | sb;
+    uint32_t rb = ((srb * a + (dc & 0x00ff00ffu) * ia) >> 8) & 0x00ff00ffu;
+    uint32_t g = (sg * a + ((dc >> 8) & 255u) * ia) & 0x0000ff00u;
+    if (opaque) return 0xff000000u | rb | g;
+    uint32_t na = ((sa * a + (dc >> 24) * ia) >> 8) << 24;
+    return na | rb | g;
+}
+
+static inline void d9k_write_pixel(uint32_t* dst, int i, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa, int kind, int opaque) {
+    if (kind == 1) {
+        dst[i] = (opaque ? 0xff000000u : (sa << 24)) | (sr << 16) | (sg << 8) | sb;
+        return;
+    }
+    if (kind == 2) {
+        if (sa == 0) return;
+        if (sa == 255) { dst[i] = 0xff000000u | (sr << 16) | (sg << 8) | sb; return; }
+        dst[i] = d9k_blend_k2_rgb(dst[i], sr, sg, sb, sa, opaque);
+        return;
+    }
+    uint32_t nr, ng, nb, na;
+    if (kind == 3) {
+        if (sa == 0 && sr == 0 && sg == 0 && sb == 0) return;
+        uint32_t dc = dst[i];
+        uint32_t ia = 256u - (sa + (sa >> 7));
+        nr = sr + ((((dc >> 16) & 255u) * ia) >> 8);
+        ng = sg + ((((dc >> 8) & 255u) * ia) >> 8);
+        nb = sb + (((dc & 255u) * ia) >> 8);
+        uint32_t d3 = opaque ? 255u : (dc >> 24);
+        na = sa + ((d3 * ia) >> 8);
+    } else if (kind == 5) {
+        if (sa == 0) return;
+        uint32_t dc = dst[i];
+        uint32_t a = sa + (sa >> 7);
+        nr = ((sr * a) >> 8) + ((dc >> 16) & 255u);
+        ng = ((sg * a) >> 8) + ((dc >> 8) & 255u);
+        nb = ((sb * a) >> 8) + (dc & 255u);
+        uint32_t d3 = opaque ? 255u : (dc >> 24);
+        na = ((sa * a) >> 8) + d3;
+    } else {
+        if (sr == 0 && sg == 0 && sb == 0 && (opaque || sa == 0)) return;
+        uint32_t dc = dst[i];
+        nr = sr + ((dc >> 16) & 255u);
+        ng = sg + ((dc >> 8) & 255u);
+        nb = sb + (dc & 255u);
+        na = opaque ? 255u : (sa + (dc >> 24));
+    }
+    if (nr > 255u) nr = 255u;
+    if (ng > 255u) ng = 255u;
+    if (nb > 255u) nb = 255u;
+    if (na > 255u) na = 255u;
+    dst[i] = (opaque ? 0xff000000u : (na << 24)) | (nr << 16) | (ng << 8) | nb;
+}
+
+// Integer fast-path spans: point filter. Handles all kind=1..5 and alpha test.
+// kind: 1=replace, 2=srca/invsrca, 3=one/invsrca, 4=one/one, 5=srca/one.
+// col/alp: 1=tex, 2=diff, 3=modulate. at_pack: 0=none, -1=never, else (af<<8)|aref.
 extern "C" void d9k_fast_point(uint32_t* px, int base, int n,
         uint32_t* tex, int tw, int th, int au, int av, uint32_t border,
         long long U, long long V, long long dU, long long dV,
         long long CR, long long CG, long long CB, long long CA,
         long long dR, long long dG, long long dB, long long dA,
-        int col, int alp, int kind, int opaque) {
+        int col, int alp, int kind, int opaque, int at_pack) {
+    if (n <= 0 || at_pack < 0) return;
     uint32_t* dst = px + base;
-    int const_white = (dR == 0 && dG == 0 && dB == 0 && dA == 0
-        && CR >= 16777216 && CG >= 16777216 && CB >= 16777216 && CA >= 16777216);
+    int const_diff = (dR == 0 && dG == 0 && dB == 0 && dA == 0);
+    if (const_diff && (alp == 2 || alp == 3) && CA <= 0 && (kind == 2 || kind == 5)) return;
+    int const_white = const_diff && CR >= 16777216 && CG >= 16777216 && CB >= 16777216 && CA >= 16777216;
     int need_diff = (col != 1 || alp != 1) && !(const_white && (col == 1 || col == 3) && (alp == 1 || alp == 3));
-    // 1:1 opaque replace from an in-bounds texel row: one memcpy.
-    if (!need_diff && kind == 1 && dV == 0 && dU == 65536 && (U & 0xffff) == 0) {
-        int ix = (int)(U >> 16);
-        int iy = (int)(V >> 16);
-        if (iy >= 0 && iy < th && ix >= 0 && ix + n <= tw) {
-            uint32_t* s = tex + (size_t)iy * (size_t)tw + (size_t)ix;
-            if (opaque) {
-                for (int i = 0; i < n; i++) dst[i] = s[i] | 0xff000000u;
-            } else {
-                memcpy(dst, s, (size_t)n * sizeof(uint32_t));
-            }
-            return;
-        }
-    }
-    // Hoisted-row in-bounds fast path for unmodulated horizontal spans.
-    if (!need_diff && dV == 0 && n > 0) {
+    int af = at_pack >> 8;
+    int aref = at_pack & 255;
+    int at_nz = (at_pack == (5 << 8) || at_pack == (6 << 8) || at_pack == ((7 << 8) | 1));
+    if (kind == 2 && at_nz) { at_pack = 0; at_nz = 0; }
+
+    // Hoisted-row in-bounds fast paths for horizontal spans (dV == 0).
+    if (dV == 0) {
         int iy = (int)(V >> 16);
         int ix0 = (int)(U >> 16);
         int ix1 = (int)((U + dU * (long long)(n - 1)) >> 16);
         if (iy >= 0 && iy < th && ix0 >= 0 && ix0 < tw && ix1 >= 0 && ix1 < tw) {
             uint32_t* srow = tex + (size_t)iy * (size_t)tw;
             uint32_t orr = opaque ? 0xff000000u : 0u;
-            if (kind == 1) {
-                for (int i = 0; i < n; i++) {
-                    dst[i] = srow[(int)(U >> 16)] | orr;
-                    U += dU;
-                }
-            } else {
-                for (int i = 0; i < n; i++) {
-                    uint32_t t = srow[(int)(U >> 16)];
-                    uint32_t sa = t >> 24;
-                    if (sa == 255) {
-                        dst[i] = 0xff000000u | (t & 0x00ffffffu);
-                    } else if (sa != 0) {
-                        uint32_t dc = dst[i];
-                        uint32_t a = sa + (sa >> 7);
-                        uint32_t ia = 256 - a;
-                        uint32_t nr = (((t >> 16) & 255) * a + ((dc >> 16) & 255) * ia) >> 8;
-                        uint32_t ng = (((t >> 8) & 255) * a + ((dc >> 8) & 255) * ia) >> 8;
-                        uint32_t nb = ((t & 255) * a + (dc & 255) * ia) >> 8;
-                        uint32_t d3 = opaque ? 255u : (dc >> 24);
-                        uint32_t na = (sa * a + d3 * ia) >> 8;
-                        if (nr > 255) nr = 255;
-                        if (ng > 255) ng = 255;
-                        if (nb > 255) nb = 255;
-                        if (na > 255) na = 255;
-                        dst[i] = (opaque ? 0xff000000u : (na << 24)) | (nr << 16) | (ng << 8) | nb;
+            if (!need_diff) {
+                if (at_pack == 0 && kind == 1) {
+                    if (dU == 65536) {
+                        uint32_t* s = srow + ix0;
+                        if (opaque) {
+                            int i = 0;
+#if defined(__wasm_simd128__)
+                            v128_t om = wasm_i32x4_splat((int)0xff000000u);
+                            for (; i + 4 <= n; i += 4) wasm_v128_store(dst + i, wasm_v128_or(wasm_v128_load(s + i), om));
+#endif
+                            for (; i < n; i++) dst[i] = s[i] | 0xff000000u;
+                        } else {
+                            memcpy(dst, s, (size_t)n * sizeof(uint32_t));
+                        }
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            dst[i] = srow[(int)(U >> 16)] | orr;
+                            U += dU;
+                        }
                     }
-                    U += dU;
+                    return;
+                }
+                if (at_nz && kind == 1) {
+                    if (dU == 65536) {
+                        uint32_t* s = srow + ix0;
+                        for (int i = 0; i < n; i++) {
+                            uint32_t t = s[i];
+                            if (t >= 0x01000000u) dst[i] = t | orr;
+                        }
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            uint32_t t = srow[(int)(U >> 16)];
+                            if (t >= 0x01000000u) dst[i] = t | orr;
+                            U += dU;
+                        }
+                    }
+                    return;
+                }
+                if (at_pack == 0 && kind == 2) {
+                    if (dU == 65536) {
+                        uint32_t* s = srow + ix0;
+                        for (int i = 0; i < n; i++) {
+                            uint32_t t = s[i];
+                            if (t < 0x01000000u) continue;
+                            if (t >= 0xff000000u) { dst[i] = t; continue; }
+                            dst[i] = d9k_blend_k2_t(dst[i], t, t >> 24, opaque);
+                        }
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            uint32_t t = srow[(int)(U >> 16)];
+                            U += dU;
+                            if (t < 0x01000000u) continue;
+                            if (t >= 0xff000000u) { dst[i] = t; continue; }
+                            dst[i] = d9k_blend_k2_t(dst[i], t, t >> 24, opaque);
+                        }
+                    }
+                    return;
+                }
+            } else if (const_diff && at_pack == 0 && kind == 2) {
+                uint32_t vr = CR <= 0 ? 0u : (CR >= 16777216 ? 256u : (uint32_t)(CR >> 16));
+                uint32_t vg = CG <= 0 ? 0u : (CG >= 16777216 ? 256u : (uint32_t)(CG >> 16));
+                uint32_t vb = CB <= 0 ? 0u : (CB >= 16777216 ? 256u : (uint32_t)(CB >> 16));
+                uint32_t va = CA <= 0 ? 0u : (CA >= 16777216 ? 256u : (uint32_t)(CA >> 16));
+                if ((alp == 2 || alp == 3) && va == 0) return;
+                // Semi-transparent sprite (white RGB, modulated alpha): very common in Clickteam.
+                if ((col == 1 || (col == 3 && vr == 256u && vg == 256u && vb == 256u)) && alp == 3) {
+                    if (dU == 65536) {
+                        uint32_t* s = srow + ix0;
+                        for (int i = 0; i < n; i++) {
+                            uint32_t t = s[i];
+                            if (t < 0x01000000u) continue;
+                            uint32_t sa = ((t >> 24) * va) >> 8;
+                            if (sa == 0) continue;
+                            if (sa == 255) { dst[i] = 0xff000000u | (t & 0x00ffffffu); continue; }
+                            dst[i] = d9k_blend_k2_t(dst[i], t, sa, opaque);
+                        }
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            uint32_t t = srow[(int)(U >> 16)];
+                            U += dU;
+                            if (t < 0x01000000u) continue;
+                            uint32_t sa = ((t >> 24) * va) >> 8;
+                            if (sa == 0) continue;
+                            if (sa == 255) { dst[i] = 0xff000000u | (t & 0x00ffffffu); continue; }
+                            dst[i] = d9k_blend_k2_t(dst[i], t, sa, opaque);
+                        }
+                    }
+                    return;
                 }
             }
-            return;
         }
     }
+
     for (int i = 0; i < n; i++) {
         int ix = (int)(U >> 16);
         int iy = (int)(V >> 16);
         if (ix < 0 || ix >= tw) ix = d9k_addr(ix, tw, au);
         if (iy < 0 || iy >= th) iy = d9k_addr(iy, th, av);
         uint32_t t = (ix < 0 || iy < 0) ? border : tex[(size_t)iy * (size_t)tw + (size_t)ix];
-        uint32_t sr = (t >> 16) & 255, sg = (t >> 8) & 255, sb = t & 255, sa = t >> 24;
+        uint32_t sr = (t >> 16) & 255u, sg = (t >> 8) & 255u, sb = t & 255u, sa = t >> 24;
         if (need_diff) {
             uint32_t vr = CR <= 0 ? 0u : (CR >= 16777216 ? 256u : (uint32_t)(CR >> 16));
             uint32_t vg = CG <= 0 ? 0u : (CG >= 16777216 ? 256u : (uint32_t)(CG >> 16));
             uint32_t vb = CB <= 0 ? 0u : (CB >= 16777216 ? 256u : (uint32_t)(CB >> 16));
             uint32_t va = CA <= 0 ? 0u : (CA >= 16777216 ? 256u : (uint32_t)(CA >> 16));
-            if (col == 2) { sr = vr > 255 ? 255u : vr; sg = vg > 255 ? 255u : vg; sb = vb > 255 ? 255u : vb; }
+            if (col == 2) { sr = vr > 255u ? 255u : vr; sg = vg > 255u ? 255u : vg; sb = vb > 255u ? 255u : vb; }
             else if (col == 3) { sr = (sr * vr) >> 8; sg = (sg * vg) >> 8; sb = (sb * vb) >> 8; }
-            if (alp == 2) sa = va > 255 ? 255u : va;
+            if (alp == 2) sa = va > 255u ? 255u : va;
             else if (alp == 3) sa = (sa * va) >> 8;
             CR += dR; CG += dG; CB += dB; CA += dA;
         }
-        if (kind == 1) {
-            dst[i] = (opaque ? 0xff000000u : (sa << 24)) | (sr << 16) | (sg << 8) | sb;
-        } else if (sa == 0) {
-            /* skip */
-        } else if (sa == 255) {
-            dst[i] = 0xff000000u | (sr << 16) | (sg << 8) | sb;
-        } else {
-            uint32_t dc = dst[i];
-            uint32_t a = sa + (sa >> 7);
-            uint32_t ia = 256 - a;
-            uint32_t nr = (sr * a + ((dc >> 16) & 255) * ia) >> 8;
-            uint32_t ng = (sg * a + ((dc >> 8) & 255) * ia) >> 8;
-            uint32_t nb = (sb * a + (dc & 255) * ia) >> 8;
-            uint32_t d3 = opaque ? 255u : (dc >> 24);
-            uint32_t na = (sa * a + d3 * ia) >> 8;
-            if (nr > 255) nr = 255;
-            if (ng > 255) ng = 255;
-            if (nb > 255) nb = 255;
-            if (na > 255) na = 255;
-            dst[i] = (opaque ? 0xff000000u : (na << 24)) | (nr << 16) | (ng << 8) | nb;
-        }
         U += dU;
         V += dV;
+        if (at_pack && !d9k_alpha_pass(af, sa, aref)) continue;
+        if (kind == 1) {
+            dst[i] = (opaque ? 0xff000000u : (sa << 24)) | (sr << 16) | (sg << 8) | sb;
+        } else if (kind == 2) {
+            if (sa == 0) continue;
+            if (sa == 255) { dst[i] = 0xff000000u | (sr << 16) | (sg << 8) | sb; continue; }
+            dst[i] = d9k_blend_k2_rgb(dst[i], sr, sg, sb, sa, opaque);
+        } else {
+            d9k_write_pixel(dst, i, sr, sg, sb, sa, kind, opaque);
+        }
     }
+}
+
+static inline uint32_t d9k_lerp_2d(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11, uint32_t wx, uint32_t wy) {
+    if (c00 == c10 && c00 == c01 && c00 == c11) return c00;
+    uint32_t iwx = 256u - wx;
+    uint32_t iwy = 256u - wy;
+    uint32_t rb0 = ((c00 & 0xff00ffu) * iwx + (c10 & 0xff00ffu) * wx) >> 8;
+    uint32_t rb1 = ((c01 & 0xff00ffu) * iwx + (c11 & 0xff00ffu) * wx) >> 8;
+    uint32_t rbv = (((rb0 & 0xff00ffu) * iwy + (rb1 & 0xff00ffu) * wy) >> 8) & 0xff00ffu;
+    uint32_t ag0 = (((c00 >> 8) & 0xff00ffu) * iwx + ((c10 >> 8) & 0xff00ffu) * wx) >> 8;
+    uint32_t ag1 = (((c01 >> 8) & 0xff00ffu) * iwx + ((c11 >> 8) & 0xff00ffu) * wx) >> 8;
+    uint32_t ag = (((ag0 & 0xff00ffu) * iwy + (ag1 & 0xff00ffu) * wy) >> 8) & 0xff00ffu;
+    return rbv | (ag << 8);
+}
+
+static inline uint32_t d9k_lerp_1d(uint32_t c0, uint32_t c1, uint32_t wx) {
+    if (c0 == c1) return c0;
+    uint32_t iwx = 256u - wx;
+    uint32_t rb = (((c0 & 0xff00ffu) * iwx + (c1 & 0xff00ffu) * wx) >> 8) & 0xff00ffu;
+    uint32_t ag = ((((c0 >> 8) & 0xff00ffu) * iwx + ((c1 >> 8) & 0xff00ffu) * wx) >> 8) & 0xff00ffu;
+    return rb | (ag << 8);
 }
 
 static inline uint32_t d9k_sample_lin(uint32_t* tex, int tw, int th, int au, int av, uint32_t border, long long U, long long V) {
@@ -468,16 +623,45 @@ static inline uint32_t d9k_sample_lin(uint32_t* tex, int tw, int th, int au, int
     uint32_t c10 = (x1 < 0 || y0 < 0) ? border : tex[(size_t)y0 * (size_t)tw + (size_t)x1];
     uint32_t c01 = (x0 < 0 || y1 < 0) ? border : tex[(size_t)y1 * (size_t)tw + (size_t)x0];
     uint32_t c11 = (x1 < 0 || y1 < 0) ? border : tex[(size_t)y1 * (size_t)tw + (size_t)x1];
+    return d9k_lerp_2d(c00, c10, c01, c11, wx, wy);
+}
+
+static inline uint32_t d9k_lerp_2d_half(uint32_t c00, uint32_t c10, uint32_t c01, uint32_t c11) {
     if (c00 == c10 && c00 == c01 && c00 == c11) return c00;
-    uint32_t iwx = 256 - wx;
-    uint32_t iwy = 256 - wy;
-    uint32_t rb0 = ((c00 & 0xff00ffu) * iwx + (c10 & 0xff00ffu) * wx) >> 8;
-    uint32_t rb1 = ((c01 & 0xff00ffu) * iwx + (c11 & 0xff00ffu) * wx) >> 8;
-    uint32_t rbv = (((rb0 & 0xff00ffu) * iwy + (rb1 & 0xff00ffu) * wy) >> 8) & 0xff00ffu;
-    uint32_t ag0 = (((c00 >> 8) & 0xff00ffu) * iwx + ((c10 >> 8) & 0xff00ffu) * wx) >> 8;
-    uint32_t ag1 = (((c01 >> 8) & 0xff00ffu) * iwx + ((c11 >> 8) & 0xff00ffu) * wx) >> 8;
-    uint32_t ag = (((ag0 & 0xff00ffu) * iwy + (ag1 & 0xff00ffu) * wy) >> 8) & 0xff00ffu;
+    uint32_t rb0 = ((c00 & 0xff00ffu) + (c10 & 0xff00ffu)) >> 1;
+    uint32_t rb1 = ((c01 & 0xff00ffu) + (c11 & 0xff00ffu)) >> 1;
+    uint32_t rbv = (((rb0 & 0xff00ffu) + (rb1 & 0xff00ffu)) >> 1) & 0xff00ffu;
+    uint32_t ag0 = (((c00 >> 8) & 0xff00ffu) + ((c10 >> 8) & 0xff00ffu)) >> 1;
+    uint32_t ag1 = (((c01 >> 8) & 0xff00ffu) + ((c11 >> 8) & 0xff00ffu)) >> 1;
+    uint32_t ag = (((ag0 & 0xff00ffu) + (ag1 & 0xff00ffu)) >> 1) & 0xff00ffu;
     return rbv | (ag << 8);
+}
+
+static inline void d9k_mod_const_write(uint32_t* dst, int i, uint32_t t,
+        int need_diff, int col, int alp, uint32_t vr, uint32_t vg, uint32_t vb, uint32_t va,
+        int kind, int opaque) {
+    if (!need_diff) {
+        if (kind == 1) {
+            dst[i] = opaque ? (t | 0xff000000u) : t;
+        } else {
+            if (t < 0x01000000u) return;
+            if (t >= 0xff000000u) { dst[i] = t; return; }
+            dst[i] = d9k_blend_k2_t(dst[i], t, t >> 24, opaque);
+        }
+        return;
+    }
+    uint32_t sr = (t >> 16) & 255u, sg = (t >> 8) & 255u, sb = t & 255u, sa = t >> 24;
+    if (col == 2) { sr = vr > 255u ? 255u : vr; sg = vg > 255u ? 255u : vg; sb = vb > 255u ? 255u : vb; }
+    else if (col == 3) { sr = (sr * vr) >> 8; sg = (sg * vg) >> 8; sb = (sb * vb) >> 8; }
+    if (alp == 2) sa = va > 255u ? 255u : va;
+    else if (alp == 3) sa = (sa * va) >> 8;
+    if (kind == 1) {
+        dst[i] = (opaque ? 0xff000000u : (sa << 24)) | (sr << 16) | (sg << 8) | sb;
+    } else {
+        if (sa == 0) return;
+        if (sa == 255) { dst[i] = 0xff000000u | (sr << 16) | (sg << 8) | sb; return; }
+        dst[i] = d9k_blend_k2_rgb(dst[i], sr, sg, sb, sa, opaque);
+    }
 }
 
 extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
@@ -485,46 +669,277 @@ extern "C" void d9k_fast_lin(uint32_t* px, int base, int n,
         long long U, long long V, long long dU, long long dV,
         long long CR, long long CG, long long CB, long long CA,
         long long dR, long long dG, long long dB, long long dA,
-        int col, int alp, int kind, int opaque) {
+        int col, int alp, int kind, int opaque, int at_pack) {
+    if (n <= 0 || at_pack < 0) return;
+    // Exact 1:1 texel-aligned horizontal span: bilinear degrades identically to point.
+    if (dV == 0 && ((V >> 8) & 255) == 0 && dU == 65536 && ((U >> 8) & 255) == 0) {
+        d9k_fast_point(px, base, n, tex, tw, th, au, av, border, U, V, dU, dV, CR, CG, CB, CA, dR, dG, dB, dA, col, alp, kind, opaque, at_pack);
+        return;
+    }
     uint32_t* dst = px + base;
-    int need_diff = (col != 1 || alp != 1);
+    int const_diff = (dR == 0 && dG == 0 && dB == 0 && dA == 0);
+    if (const_diff && (alp == 2 || alp == 3) && CA <= 0 && (kind == 2 || kind == 5)) return;
+    int const_white = const_diff && CR >= 16777216 && CG >= 16777216 && CB >= 16777216 && CA >= 16777216;
+    int need_diff = (col != 1 || alp != 1) && !(const_white && (col == 1 || col == 3) && (alp == 1 || alp == 3));
+    int af = at_pack >> 8;
+    int aref = at_pack & 255;
+    int at_nz = (at_pack == (5 << 8) || at_pack == (6 << 8) || at_pack == ((7 << 8) | 1));
+    if (kind == 2 && at_nz) { at_pack = 0; at_nz = 0; }
+
+    // Hoisted-row bilinear fast path for horizontal spans (dV == 0), including
+    // full-width sprites whose 1px left/right border falls outside [0, tw-2].
+    if (dV == 0 && (!need_diff || const_diff) && at_pack == 0 && (kind == 1 || kind == 2)) {
+        int y0 = (int)(V >> 16);
+        int y1 = y0 + 1;
+        uint32_t wy = (uint32_t)((V >> 8) & 255u);
+        if (y0 < 0 || y0 >= th) y0 = d9k_addr(y0, th, av);
+        if (y1 < 0 || y1 >= th) y1 = d9k_addr(y1, th, av);
+        if (y0 >= 0 && y1 >= 0 && tw >= 2) {
+            uint32_t* r0 = tex + (size_t)y0 * (size_t)tw;
+            uint32_t* r1 = tex + (size_t)y1 * (size_t)tw;
+            if (y0 == y1) wy = 0;
+            uint32_t vr = CR <= 0 ? 0u : (CR >= 16777216 ? 256u : (uint32_t)(CR >> 16));
+            uint32_t vg = CG <= 0 ? 0u : (CG >= 16777216 ? 256u : (uint32_t)(CG >> 16));
+            uint32_t vb = CB <= 0 ? 0u : (CB >= 16777216 ? 256u : (uint32_t)(CB >> 16));
+            uint32_t va = CA <= 0 ? 0u : (CA >= 16777216 ? 256u : (uint32_t)(CA >> 16));
+            int alpha_only = need_diff && (col == 1 || (col == 3 && vr == 256u && vg == 256u && vb == 256u)) && alp == 3;
+            uint32_t orr = opaque ? 0xff000000u : 0u;
+            // Find the in-bounds interior [i0, i1) where 0 <= x0 && x0 + 1 < tw.
+            int i0 = 0, i1 = 0;
+            if (dU > 0) {
+                long long u_last = U + (long long)(n - 1) * dU;
+                if ((int)(U >> 16) + 1 < tw && (int)(u_last >> 16) >= 0) {
+                    if ((int)(U >> 16) < 0) {
+                        long long skip = (-U + dU - 1) / dU;
+                        i0 = skip > n ? n : (int)skip;
+                        while (i0 > 0 && (int)((U + (long long)(i0 - 1) * dU) >> 16) >= 0) i0--;
+                        while (i0 < n && (int)((U + (long long)i0 * dU) >> 16) < 0) i0++;
+                    }
+                    if ((int)(u_last >> 16) + 1 >= tw) {
+                        long long lim = ((long long)(tw - 1) << 16) - 1;
+                        long long cnt = (lim - U) / dU + 1;
+                        i1 = cnt < i0 ? i0 : (cnt > n ? n : (int)cnt);
+                        while (i1 < n && (int)((U + (long long)i1 * dU) >> 16) + 1 < tw) i1++;
+                        while (i1 > i0 && (int)((U + (long long)(i1 - 1) * dU) >> 16) + 1 >= tw) i1--;
+                    } else {
+                        i1 = n;
+                    }
+                }
+            } else if (dU == 0) {
+                int ix0 = (int)(U >> 16);
+                if (ix0 >= 0 && ix0 + 1 < tw) { i0 = 0; i1 = n; }
+            } else {
+                int ix0 = (int)(U >> 16);
+                int ix1 = (int)((U + (long long)(n - 1) * dU) >> 16);
+                if (ix0 >= 0 && ix0 + 1 < tw && ix1 >= 0 && ix1 + 1 < tw) { i0 = 0; i1 = n; }
+            }
+            if (i1 > i0) {
+                // Leading edge pixels (usually 0 or 1 pixel from fu -= 0.5).
+                long long curU = U;
+                for (int i = 0; i < i0; i++) {
+                    uint32_t t = d9k_sample_lin(tex, tw, th, au, av, border, curU, V);
+                    d9k_mod_const_write(dst, i, t, need_diff, col, alp, vr, vg, vb, va, kind, opaque);
+                    curU += dU;
+                }
+                // Fast clamp-free interior [i0, i1).
+                if (!need_diff) {
+                    if (dU == 65536) {
+                        int x = (int)(curU >> 16);
+                        uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                        if (wy == 0) {
+                            uint32_t p0 = r0[x];
+                            if (kind == 1) {
+                                for (int i = i0; i < i1; i++) {
+                                    uint32_t n0 = r0[++x];
+                                    dst[i] = (wx == 0 ? p0 : d9k_lerp_1d(p0, n0, wx)) | orr;
+                                    p0 = n0;
+                                }
+                            } else {
+                                for (int i = i0; i < i1; i++) {
+                                    uint32_t n0 = r0[++x];
+                                    uint32_t t = wx == 0 ? p0 : d9k_lerp_1d(p0, n0, wx);
+                                    p0 = n0;
+                                    if (t < 0x01000000u) continue;
+                                    if (t >= 0xff000000u) { dst[i] = t; continue; }
+                                    dst[i] = d9k_blend_k2_t(dst[i], t, t >> 24, opaque);
+                                }
+                            }
+                        } else if (wx == 0) {
+                            if (kind == 1) {
+                                for (int i = i0; i < i1; i++, x++) {
+                                    dst[i] = d9k_lerp_1d(r0[x], r1[x], wy) | orr;
+                                }
+                            } else {
+                                for (int i = i0; i < i1; i++, x++) {
+                                    uint32_t t = d9k_lerp_1d(r0[x], r1[x], wy);
+                                    if (t < 0x01000000u) continue;
+                                    if (t >= 0xff000000u) { dst[i] = t; continue; }
+                                    dst[i] = d9k_blend_k2_t(dst[i], t, t >> 24, opaque);
+                                }
+                            }
+                        } else if (wx == 128u && wy == 128u) {
+                            uint32_t p0 = r0[x], p1 = r1[x];
+                            if (kind == 1) {
+                                for (int i = i0; i < i1; i++) {
+                                    ++x;
+                                    uint32_t n0 = r0[x], n1 = r1[x];
+                                    dst[i] = d9k_lerp_2d_half(p0, n0, p1, n1) | orr;
+                                    p0 = n0; p1 = n1;
+                                }
+                            } else {
+                                for (int i = i0; i < i1; i++) {
+                                    ++x;
+                                    uint32_t n0 = r0[x], n1 = r1[x];
+                                    uint32_t t = d9k_lerp_2d_half(p0, n0, p1, n1);
+                                    p0 = n0; p1 = n1;
+                                    if (t < 0x01000000u) continue;
+                                    if (t >= 0xff000000u) { dst[i] = t; continue; }
+                                    dst[i] = d9k_blend_k2_t(dst[i], t, t >> 24, opaque);
+                                }
+                            }
+                        } else {
+                            uint32_t p0 = r0[x], p1 = r1[x];
+                            if (kind == 1) {
+                                for (int i = i0; i < i1; i++) {
+                                    ++x;
+                                    uint32_t n0 = r0[x], n1 = r1[x];
+                                    dst[i] = d9k_lerp_2d(p0, n0, p1, n1, wx, wy) | orr;
+                                    p0 = n0; p1 = n1;
+                                }
+                            } else {
+                                for (int i = i0; i < i1; i++) {
+                                    ++x;
+                                    uint32_t n0 = r0[x], n1 = r1[x];
+                                    uint32_t t = d9k_lerp_2d(p0, n0, p1, n1, wx, wy);
+                                    p0 = n0; p1 = n1;
+                                    if (t < 0x01000000u) continue;
+                                    if (t >= 0xff000000u) { dst[i] = t; continue; }
+                                    dst[i] = d9k_blend_k2_t(dst[i], t, t >> 24, opaque);
+                                }
+                            }
+                        }
+                        curU += (long long)(i1 - i0) * 65536LL;
+                    } else if (wy == 0) {
+                        if (kind == 1) {
+                            for (int i = i0; i < i1; i++) {
+                                int x0 = (int)(curU >> 16);
+                                uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                                dst[i] = (wx == 0 ? r0[x0] : d9k_lerp_1d(r0[x0], r0[x0 + 1], wx)) | orr;
+                                curU += dU;
+                            }
+                        } else {
+                            for (int i = i0; i < i1; i++) {
+                                int x0 = (int)(curU >> 16);
+                                uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                                uint32_t t = wx == 0 ? r0[x0] : d9k_lerp_1d(r0[x0], r0[x0 + 1], wx);
+                                curU += dU;
+                                if (t < 0x01000000u) continue;
+                                if (t >= 0xff000000u) { dst[i] = t; continue; }
+                                dst[i] = d9k_blend_k2_t(dst[i], t, t >> 24, opaque);
+                            }
+                        }
+                    } else {
+                        if (kind == 1) {
+                            for (int i = i0; i < i1; i++) {
+                                int x0 = (int)(curU >> 16);
+                                uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                                dst[i] = d9k_lerp_2d(r0[x0], r0[x0 + 1], r1[x0], r1[x0 + 1], wx, wy) | orr;
+                                curU += dU;
+                            }
+                        } else {
+                            for (int i = i0; i < i1; i++) {
+                                int x0 = (int)(curU >> 16);
+                                uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                                uint32_t t = d9k_lerp_2d(r0[x0], r0[x0 + 1], r1[x0], r1[x0 + 1], wx, wy);
+                                curU += dU;
+                                if (t < 0x01000000u) continue;
+                                if (t >= 0xff000000u) { dst[i] = t; continue; }
+                                dst[i] = d9k_blend_k2_t(dst[i], t, t >> 24, opaque);
+                            }
+                        }
+                    }
+                } else if (alpha_only && kind == 2) {
+                    if (wy == 0) {
+                        for (int i = i0; i < i1; i++) {
+                            int x0 = (int)(curU >> 16);
+                            uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                            uint32_t t = wx == 0 ? r0[x0] : d9k_lerp_1d(r0[x0], r0[x0 + 1], wx);
+                            curU += dU;
+                            if (t < 0x01000000u) continue;
+                            uint32_t sa = ((t >> 24) * va) >> 8;
+                            if (sa == 0) continue;
+                            if (sa == 255) { dst[i] = 0xff000000u | (t & 0x00ffffffu); continue; }
+                            dst[i] = d9k_blend_k2_t(dst[i], t, sa, opaque);
+                        }
+                    } else {
+                        for (int i = i0; i < i1; i++) {
+                            int x0 = (int)(curU >> 16);
+                            uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                            uint32_t t = d9k_lerp_2d(r0[x0], r0[x0 + 1], r1[x0], r1[x0 + 1], wx, wy);
+                            curU += dU;
+                            if (t < 0x01000000u) continue;
+                            uint32_t sa = ((t >> 24) * va) >> 8;
+                            if (sa == 0) continue;
+                            if (sa == 255) { dst[i] = 0xff000000u | (t & 0x00ffffffu); continue; }
+                            dst[i] = d9k_blend_k2_t(dst[i], t, sa, opaque);
+                        }
+                    }
+                } else {
+                    if (wy == 0) {
+                        for (int i = i0; i < i1; i++) {
+                            int x0 = (int)(curU >> 16);
+                            uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                            uint32_t t = wx == 0 ? r0[x0] : d9k_lerp_1d(r0[x0], r0[x0 + 1], wx);
+                            curU += dU;
+                            d9k_mod_const_write(dst, i, t, 1, col, alp, vr, vg, vb, va, kind, opaque);
+                        }
+                    } else {
+                        for (int i = i0; i < i1; i++) {
+                            int x0 = (int)(curU >> 16);
+                            uint32_t wx = (uint32_t)((curU >> 8) & 255u);
+                            uint32_t t = d9k_lerp_2d(r0[x0], r0[x0 + 1], r1[x0], r1[x0 + 1], wx, wy);
+                            curU += dU;
+                            d9k_mod_const_write(dst, i, t, 1, col, alp, vr, vg, vb, va, kind, opaque);
+                        }
+                    }
+                }
+                // Trailing edge pixels (usually 0 or 1 pixel).
+                for (int i = i1; i < n; i++) {
+                    uint32_t t = d9k_sample_lin(tex, tw, th, au, av, border, curU, V);
+                    d9k_mod_const_write(dst, i, t, need_diff, col, alp, vr, vg, vb, va, kind, opaque);
+                    curU += dU;
+                }
+                return;
+            }
+        }
+    }
+
     for (int i = 0; i < n; i++) {
         uint32_t t = d9k_sample_lin(tex, tw, th, au, av, border, U, V);
-        uint32_t sr = (t >> 16) & 255, sg = (t >> 8) & 255, sb = t & 255, sa = t >> 24;
+        uint32_t sr = (t >> 16) & 255u, sg = (t >> 8) & 255u, sb = t & 255u, sa = t >> 24;
         if (need_diff) {
             uint32_t vr = CR <= 0 ? 0u : (CR >= 16777216 ? 256u : (uint32_t)(CR >> 16));
             uint32_t vg = CG <= 0 ? 0u : (CG >= 16777216 ? 256u : (uint32_t)(CG >> 16));
             uint32_t vb = CB <= 0 ? 0u : (CB >= 16777216 ? 256u : (uint32_t)(CB >> 16));
             uint32_t va = CA <= 0 ? 0u : (CA >= 16777216 ? 256u : (uint32_t)(CA >> 16));
-            if (col == 2) { sr = vr > 255 ? 255u : vr; sg = vg > 255 ? 255u : vg; sb = vb > 255 ? 255u : vb; }
+            if (col == 2) { sr = vr > 255u ? 255u : vr; sg = vg > 255u ? 255u : vg; sb = vb > 255u ? 255u : vb; }
             else if (col == 3) { sr = (sr * vr) >> 8; sg = (sg * vg) >> 8; sb = (sb * vb) >> 8; }
-            if (alp == 2) sa = va > 255 ? 255u : va;
+            if (alp == 2) sa = va > 255u ? 255u : va;
             else if (alp == 3) sa = (sa * va) >> 8;
             CR += dR; CG += dG; CB += dB; CA += dA;
         }
-        if (kind == 1) {
-            dst[i] = (opaque ? 0xff000000u : (sa << 24)) | (sr << 16) | (sg << 8) | sb;
-        } else if (sa == 0) {
-            /* skip */
-        } else if (sa == 255) {
-            dst[i] = 0xff000000u | (sr << 16) | (sg << 8) | sb;
-        } else {
-            uint32_t dc = dst[i];
-            uint32_t a = sa + (sa >> 7);
-            uint32_t ia = 256 - a;
-            uint32_t nr = (sr * a + ((dc >> 16) & 255) * ia) >> 8;
-            uint32_t ng = (sg * a + ((dc >> 8) & 255) * ia) >> 8;
-            uint32_t nb = (sb * a + (dc & 255) * ia) >> 8;
-            uint32_t d3 = opaque ? 255u : (dc >> 24);
-            uint32_t na = (sa * a + d3 * ia) >> 8;
-            if (nr > 255) nr = 255;
-            if (ng > 255) ng = 255;
-            if (nb > 255) nb = 255;
-            if (na > 255) na = 255;
-            dst[i] = (opaque ? 0xff000000u : (na << 24)) | (nr << 16) | (ng << 8) | nb;
-        }
         U += dU;
         V += dV;
+        if (at_pack && !d9k_alpha_pass(af, sa, aref)) continue;
+        if (kind == 1) {
+            dst[i] = (opaque ? 0xff000000u : (sa << 24)) | (sr << 16) | (sg << 8) | sb;
+        } else if (kind == 2) {
+            if (sa == 0) continue;
+            if (sa == 255) { dst[i] = 0xff000000u | (sr << 16) | (sg << 8) | sb; continue; }
+            dst[i] = d9k_blend_k2_rgb(dst[i], sr, sg, sb, sa, opaque);
+        } else {
+            d9k_write_pixel(dst, i, sr, sg, sb, sa, kind, opaque);
+        }
     }
 }
 
@@ -535,9 +950,9 @@ extern "C" void d9k_fast_rect(uint32_t* px, int rtw, int xl, int xr, int y0, int
         long long CR0, long long CG0, long long CB0, long long CA0,
         long long dRx, long long dGx, long long dBx, long long dAx,
         long long dRy, long long dGy, long long dBy, long long dAy,
-        int col, int alp, int kind, int opaque, int lin) {
+        int col, int alp, int kind, int opaque, int lin, int at_pack) {
     int n = xr - xl + 1;
-    if (n <= 0 || y1 < y0) return;
+    if (n <= 0 || y1 < y0 || at_pack < 0) return;
     for (int y = y0; y <= y1; y++) {
         long long dy = (long long)(y - y0);
         long long U = U0 + dy * dUy;
@@ -547,8 +962,8 @@ extern "C" void d9k_fast_rect(uint32_t* px, int rtw, int xl, int xr, int y0, int
         long long CB = CB0 + dy * dBy;
         long long CA = CA0 + dy * dAy;
         int base = y * rtw + xl;
-        if (!lin) d9k_fast_point(px, base, n, tex, tw, th, au, av, border, U, V, dUx, dVx, CR, CG, CB, CA, dRx, dGx, dBx, dAx, col, alp, kind, opaque);
-        else d9k_fast_lin(px, base, n, tex, tw, th, au, av, border, U, V, dUx, dVx, CR, CG, CB, CA, dRx, dGx, dBx, dAx, col, alp, kind, opaque);
+        if (!lin) d9k_fast_point(px, base, n, tex, tw, th, au, av, border, U, V, dUx, dVx, CR, CG, CB, CA, dRx, dGx, dBx, dAx, col, alp, kind, opaque, at_pack);
+        else d9k_fast_lin(px, base, n, tex, tw, th, au, av, border, U, V, dUx, dVx, CR, CG, CB, CA, dRx, dGx, dBx, dAx, col, alp, kind, opaque, at_pack);
     }
 }
 
@@ -716,12 +1131,24 @@ extern "C" void d9k_stretch_nn(uint32_t* dst, int dw, int dh,
         }
         return;
     }
+    // Skip per-pixel clamps only when the source rect is fully in-bounds.
+    int safe = (sx0 >= 0 && sy0 >= 0 && sx1 <= sw && sy1 <= sh);
+    // Horizontal 1:1 (vertical-only stretch): copy rows directly.
+    if (safe && rw == ow) {
+        long long stepy = ((long long)rh << 16) / oh;
+        long long v0 = ((long long)sy0 << 16) + (stepy >> 1) + (long long)y_lo * stepy;
+        int w = x_hi - x_lo;
+        for (int y = y_lo; y < y_hi; y++) {
+            int iy = (int)((v0 + (long long)(y - y_lo) * stepy) >> 16);
+            d9k_blit_row(dst + (size_t)(dy0 + y) * (size_t)dw + (size_t)(dx0 + x_lo),
+                         src + (size_t)iy * (size_t)sw + (size_t)(sx0 + x_lo), w, orr);
+        }
+        return;
+    }
     long long stepx = ((long long)rw << 16) / ow;
     long long stepy = ((long long)rh << 16) / oh;
     long long v0 = ((long long)sy0 << 16) + (stepy >> 1) + (long long)y_lo * stepy;
     long long u0 = ((long long)sx0 << 16) + (stepx >> 1) + (long long)x_lo * stepx;
-    // Skip per-pixel clamps only when the source rect is fully in-bounds.
-    int safe = (sx0 >= 0 && sy0 >= 0 && sx1 <= sw && sy1 <= sh);
     for (int y = y_lo; y < y_hi; y++) {
         int ty = dy0 + y;
         long long vy = v0 + (long long)(y - y_lo) * stepy;
@@ -735,11 +1162,11 @@ extern "C" void d9k_stretch_nn(uint32_t* dst, int dw, int dh,
         long long vx = u0;
         if (safe) {
             int x = x_lo;
-            for (; x + 1 < x_hi; x += 2) {
-                drow[x] = srow[(int)(vx >> 16)] | orr;
-                vx += stepx;
-                drow[x + 1] = srow[(int)(vx >> 16)] | orr;
-                vx += stepx;
+            for (; x + 3 < x_hi; x += 4) {
+                drow[x] = srow[(int)(vx >> 16)] | orr; vx += stepx;
+                drow[x + 1] = srow[(int)(vx >> 16)] | orr; vx += stepx;
+                drow[x + 2] = srow[(int)(vx >> 16)] | orr; vx += stepx;
+                drow[x + 3] = srow[(int)(vx >> 16)] | orr; vx += stepx;
             }
             for (; x < x_hi; x++) {
                 drow[x] = srow[(int)(vx >> 16)] | orr;
@@ -772,9 +1199,22 @@ extern "C" void d9k_stretch_lin(uint32_t* dst, int dw, int dh,
     int x_hi = (dx0 + ow > dw) ? (dw - dx0) : ow;
     int y_hi = (dy0 + oh > dh) ? (dh - dy0) : oh;
     if (x_lo >= x_hi || y_lo >= y_hi) return;
-    // source sample at pixel centers, then -0.5 for texel centers
+    // Source sample at pixel centers, then -0.5 for texel centers (24.24 fixed-point).
     double fx = (double)rw / (double)ow;
     double fy = (double)rh / (double)oh;
+    int sxmin = sx0 < 0 ? 0 : (sx0 >= sw ? sw - 1 : sx0);
+    int sxmax = sx1 - 1 < 0 ? 0 : (sx1 - 1 >= sw ? sw - 1 : sx1 - 1);
+    long long stepx = (long long)((double)rw * 16777216.0 / (double)ow);
+    long long u_start = (long long)floor(((double)sx0 + ((double)x_lo + 0.5) * fx - 0.5) * 16777216.0);
+    // Find clamp-free horizontal interior [xi0, xi1) where sxmin <= ix && ix + 1 <= sxmax.
+    int xi0 = x_lo, xi1 = x_hi;
+    if (sxmin < sxmax && stepx > 0) {
+        while (xi0 < x_hi && (int)((u_start + (long long)(xi0 - x_lo) * stepx) >> 24) < sxmin) xi0++;
+        while (xi1 > xi0 && (int)((u_start + (long long)(xi1 - 1 - x_lo) * stepx) >> 24) + 1 > sxmax) xi1--;
+    } else {
+        xi0 = xi1 = x_lo;
+    }
+    int horiz_1to1 = (rw == ow && sx0 >= 0 && sx1 <= sw);
     for (int y = y_lo; y < y_hi; y++) {
         int ty = dy0 + y;
         double ay = (double)sy0 + ((double)y + 0.5) * fy - 0.5;
@@ -790,18 +1230,66 @@ extern "C" void d9k_stretch_lin(uint32_t* dst, int dw, int dh,
         uint32_t* r0 = src + (size_t)y0 * (size_t)sw;
         uint32_t* r1 = src + (size_t)y1 * (size_t)sw;
         uint32_t* drow = dst + (size_t)ty * (size_t)dw + (size_t)dx0;
-        for (int x = x_lo; x < x_hi; x++) {
-            double ax = (double)sx0 + ((double)x + 0.5) * fx - 0.5;
-            int ix = (int)floor(ax);
-            uint32_t wx = (uint32_t)((ax - (double)ix) * 256.0);
-            if (wx > 255) wx = 255;
-            int x0 = ix < sx0 ? sx0 : (ix >= sx1 ? sx1 - 1 : ix);
-            int x1 = ix + 1 < sx0 ? sx0 : (ix + 1 >= sx1 ? sx1 - 1 : ix + 1);
-            if (x0 < 0) x0 = 0;
-            if (x1 < 0) x1 = 0;
-            if (x0 >= sw) x0 = sw - 1;
-            if (x1 >= sw) x1 = sw - 1;
+        // 1D vertical-only lerp when horizontal is 1:1.
+        if (horiz_1to1) {
+            if (y0 == y1 || wy == 0) {
+                d9k_blit_row(drow + x_lo, r0 + sx0 + x_lo, x_hi - x_lo, orr);
+            } else {
+                for (int x = x_lo; x < x_hi; x++) {
+                    drow[x] = d9k_lerp_1d(r0[sx0 + x], r1[sx0 + x], wy) | orr;
+                }
+            }
+            continue;
+        }
+        // 1D horizontal-only lerp when y0 == y1 or wy == 0 (e.g. 1px Perspective.mfx strips).
+        if (y0 == y1 || wy == 0) {
+            long long u = u_start;
+            for (int x = x_lo; x < xi0; x++) {
+                int ix = (int)(u >> 24);
+                uint32_t wx = (uint32_t)((u >> 16) & 255u);
+                int x0 = ix < sxmin ? sxmin : (ix > sxmax ? sxmax : ix);
+                int x1 = ix + 1 < sxmin ? sxmin : (ix + 1 > sxmax ? sxmax : ix + 1);
+                drow[x] = d9k_lerp_1d(r0[x0], r0[x1], wx) | orr;
+                u += stepx;
+            }
+            for (int x = xi0; x < xi1; x++) {
+                int ix = (int)(u >> 24);
+                uint32_t wx = (uint32_t)((u >> 16) & 255u);
+                drow[x] = d9k_lerp_1d(r0[ix], r0[ix + 1], wx) | orr;
+                u += stepx;
+            }
+            for (int x = xi1; x < x_hi; x++) {
+                int ix = (int)(u >> 24);
+                uint32_t wx = (uint32_t)((u >> 16) & 255u);
+                int x0 = ix < sxmin ? sxmin : (ix > sxmax ? sxmax : ix);
+                int x1 = ix + 1 < sxmin ? sxmin : (ix + 1 > sxmax ? sxmax : ix + 1);
+                drow[x] = d9k_lerp_1d(r0[x0], r0[x1], wx) | orr;
+                u += stepx;
+            }
+            continue;
+        }
+        long long u = u_start;
+        for (int x = x_lo; x < xi0; x++) {
+            int ix = (int)(u >> 24);
+            uint32_t wx = (uint32_t)((u >> 16) & 255u);
+            int x0 = ix < sxmin ? sxmin : (ix > sxmax ? sxmax : ix);
+            int x1 = ix + 1 < sxmin ? sxmin : (ix + 1 > sxmax ? sxmax : ix + 1);
             drow[x] = d9k_lerp2(r0[x0], r0[x1], r1[x0], r1[x1], wx, wy) | orr;
+            u += stepx;
+        }
+        for (int x = xi0; x < xi1; x++) {
+            int ix = (int)(u >> 24);
+            uint32_t wx = (uint32_t)((u >> 16) & 255u);
+            drow[x] = d9k_lerp2(r0[ix], r0[ix + 1], r1[ix], r1[ix + 1], wx, wy) | orr;
+            u += stepx;
+        }
+        for (int x = xi1; x < x_hi; x++) {
+            int ix = (int)(u >> 24);
+            uint32_t wx = (uint32_t)((u >> 16) & 255u);
+            int x0 = ix < sxmin ? sxmin : (ix > sxmax ? sxmax : ix);
+            int x1 = ix + 1 < sxmin ? sxmin : (ix + 1 > sxmax ? sxmax : ix + 1);
+            drow[x] = d9k_lerp2(r0[x0], r0[x1], r1[x0], r1[x1], wx, wy) | orr;
+            u += stepx;
         }
     }
 }
@@ -831,9 +1319,9 @@ extern fn d9k_op(op: int, d: *float32, a: *float32, b: *float32, c: *float32, n:
 extern fn d9k_rcp(d: *float32, st: long, a: *float32, rsq: int, n: int): void;
 extern fn d9k_dot(d: *float32, st: long, reps: int, kind: int, a0: *float32, a1: *float32, a2: *float32, a3: *float32, b0: *float32, b1: *float32, b2: *float32, b3: *float32, e: *float32, n: int): void;
 extern fn d9k_texld(out: *float32, st: long, u: *float32, v: *float32, w: *float32, proj: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, lin: int, n: int): void;
-extern fn d9k_fast_point(px: *unsigned int, base: int, n: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U: long, V: long, dU: long, dV: long, CR: long, CG: long, CB: long, CA: long, dR: long, dG: long, dB: long, dA: long, col: int, alp: int, kind: int, opaque: int): void;
-extern fn d9k_fast_lin(px: *unsigned int, base: int, n: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U: long, V: long, dU: long, dV: long, CR: long, CG: long, CB: long, CA: long, dR: long, dG: long, dB: long, dA: long, col: int, alp: int, kind: int, opaque: int): void;
-extern fn d9k_fast_rect(px: *unsigned int, rtw: int, xl: int, xr: int, y0: int, y1: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U0: long, V0: long, dUx: long, dVx: long, dUy: long, dVy: long, CR0: long, CG0: long, CB0: long, CA0: long, dRx: long, dGx: long, dBx: long, dAx: long, dRy: long, dGy: long, dBy: long, dAy: long, col: int, alp: int, kind: int, opaque: int, lin: int): void;
+extern fn d9k_fast_point(px: *unsigned int, base: int, n: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U: long, V: long, dU: long, dV: long, CR: long, CG: long, CB: long, CA: long, dR: long, dG: long, dB: long, dA: long, col: int, alp: int, kind: int, opaque: int, at_pack: int): void;
+extern fn d9k_fast_lin(px: *unsigned int, base: int, n: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U: long, V: long, dU: long, dV: long, CR: long, CG: long, CB: long, CA: long, dR: long, dG: long, dB: long, dA: long, col: int, alp: int, kind: int, opaque: int, at_pack: int): void;
+extern fn d9k_fast_rect(px: *unsigned int, rtw: int, xl: int, xr: int, y0: int, y1: int, tex: *unsigned int, tw: int, th: int, au: int, av: int, border: unsigned int, U0: long, V0: long, dUx: long, dVx: long, dUy: long, dVy: long, CR0: long, CG0: long, CB0: long, CA0: long, dRx: long, dGx: long, dBx: long, dAx: long, dRy: long, dGy: long, dBy: long, dAy: long, col: int, alp: int, kind: int, opaque: int, lin: int, at_pack: int): void;
 extern fn d9k_strip_rgb(dst: *int, src: *unsigned int, n: int): void;
 extern fn d9k_fill_rect(dst: *unsigned int, dw: int, dh: int, x0: int, y0: int, x1: int, y1: int, c: unsigned int): void;
 extern fn d9k_blit_row(dst: *unsigned int, src: *unsigned int, n: int, orr: unsigned int): void;
@@ -4864,11 +5352,19 @@ fn d9_fast_span(ctx: *D9Ctx, px: *unsigned int, row: int, xl: int, xr: int, fy: 
     let opaque = DR_OPAQUE;
     let at = DR_AT;
     let n = xr - xl + 1;
-    // Tight C loops for replace/alpha blends (covers tex and tex×diffuse).
-    if (!at && n > 0 && (kind == 1 || kind == 2) && col >= 1 && col <= 3 && alp >= 1 && alp <= 3) {
+    // Tight C loops for all fast blend modes (kind 1..5) and alpha tests.
+    if (n > 0 && kind >= 1 && kind <= 5 && col >= 1 && col <= 3 && alp >= 1 && alp <= 3) {
+        let at_pack = 0;
+        if (at) {
+            if (DR_AF == 1) {
+                ctx->pixels += (long)n;
+                return;
+            }
+            if (DR_AF >= 2 && DR_AF <= 7) at_pack = (DR_AF << 8) | (DR_AREF & 255);
+        }
         let op = opaque ? 1 : 0;
-        if (!lin) d9k_fast_point(px, row + xl, n, tex, tw, th, au, av, border, U, V, dU, dV, CR, CG, CB, CA, dR, dG, dB, dA, col, alp, kind, op);
-        else d9k_fast_lin(px, row + xl, n, tex, tw, th, au, av, border, U, V, dU, dV, CR, CG, CB, CA, dR, dG, dB, dA, col, alp, kind, op);
+        if (!lin) d9k_fast_point(px, row + xl, n, tex, tw, th, au, av, border, U, V, dU, dV, CR, CG, CB, CA, dR, dG, dB, dA, col, alp, kind, op, at_pack);
+        else d9k_fast_lin(px, row + xl, n, tex, tw, th, au, av, border, U, V, dU, dV, CR, CG, CB, CA, dR, dG, dB, dA, col, alp, kind, op, at_pack);
         ctx->pixels += (long)n;
         return;
     }
@@ -5450,7 +5946,13 @@ fn d9_tri(buf: *[]float, a0: int, b0: int, c0: int) {
     let rows = by1 - by0 + 1;
     let work = rows * (bx1 - bx0 + 1);
     let nt = D9_NT;
-    if (work < 20000 || rows < nt * 2) nt = 1;
+    if (nx_is_wasm() != 0) {
+        // On WASM, main-thread futex/yield overhead exceeds single-thread fast
+        // C++ rasterization; only fan out to workers for heavy pixel shaders.
+        if (DR_FAST != 0 || work < 80000 || rows < nt * 4) nt = 1;
+    } else {
+        if (work < 20000 || rows < nt * 2) nt = 1;
+    }
     nx_rows_reset();
     if (nt == 1) {
         d9_rows(0, 1);
@@ -6094,7 +6596,8 @@ fn d9_tri_slots(sa: int, sb: int, sc: int) {
 }
 
 // Axis-aligned screen quad: fill the AABB with fast spans (no edge walk).
-fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int): bool {
+// diag_mode: 0=list (any 4 corners), 1=strip (0^3==3), 2=fan (0^2==3).
+fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int, diag_mode: int): bool {
     if (DR_FAST == 0) return false;
     let vo = &D9_VO;
     let a = sa * D9_VN;
@@ -6128,20 +6631,31 @@ fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int): bool {
     if (y2 > maxy) maxy = y2;
     if (y3 < miny) miny = y3;
     if (y3 > maxy) maxy = y3;
-    // corners must sit on the AABB (axis-aligned)
+    if (maxx - minx < 0.001 || maxy - miny < 0.001) return false;
+    // corners must sit on the 4 distinct corners of the AABB (axis-aligned)
     let eps = 0.75;
-    let on = true;
-    if (!((fabs(x0 - minx) < eps || fabs(x0 - maxx) < eps) && (fabs(y0 - miny) < eps || fabs(y0 - maxy) < eps))) on = false;
-    if (!((fabs(x1 - minx) < eps || fabs(x1 - maxx) < eps) && (fabs(y1 - miny) < eps || fabs(y1 - maxy) < eps))) on = false;
-    if (!((fabs(x2 - minx) < eps || fabs(x2 - maxx) < eps) && (fabs(y2 - miny) < eps || fabs(y2 - maxy) < eps))) on = false;
-    if (!((fabs(x3 - minx) < eps || fabs(x3 - maxx) < eps) && (fabs(y3 - miny) < eps || fabs(y3 - maxy) < eps))) on = false;
-    if (!on) return false;
+    if (!((fabs(x0 - minx) < eps || fabs(x0 - maxx) < eps) && (fabs(y0 - miny) < eps || fabs(y0 - maxy) < eps))) return false;
+    if (!((fabs(x1 - minx) < eps || fabs(x1 - maxx) < eps) && (fabs(y1 - miny) < eps || fabs(y1 - maxy) < eps))) return false;
+    if (!((fabs(x2 - minx) < eps || fabs(x2 - maxx) < eps) && (fabs(y2 - miny) < eps || fabs(y2 - maxy) < eps))) return false;
+    if (!((fabs(x3 - minx) < eps || fabs(x3 - maxx) < eps) && (fabs(y3 - miny) < eps || fabs(y3 - maxy) < eps))) return false;
+    let midx = 0.5 * (minx + maxx);
+    let midy = 0.5 * (miny + maxy);
+    let c0 = (x0 > midx ? 1 : 0) | (y0 > midy ? 2 : 0);
+    let c1 = (x1 > midx ? 1 : 0) | (y1 > midy ? 2 : 0);
+    let c2 = (x2 > midx ? 1 : 0) | (y2 > midy ? 2 : 0);
+    let c3 = (x3 > midx ? 1 : 0) | (y3 > midy ? 2 : 0);
+    if (((1 << c0) | (1 << c1) | (1 << c2) | (1 << c3)) != 15) return false;
+    if (diag_mode == 1 && (c0 ^ c3) != 3) return false;
+    if (diag_mode == 2 && (c0 ^ c2) != 3) return false;
     let w0 = (*vo)[a + 51];
     let w1 = (*vo)[b + 51];
     let w2 = (*vo)[c + 51];
-    if (!(w0 == w1 && w1 == w2)) return false;
+    let w3 = (*vo)[d + 51];
+    if (!(w0 == w1 && w1 == w2 && w2 == w3)) return false;
     let area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
     if (!(area > 0.0) && !(area < 0.0)) return false;
+    if (DR_CULL == 2 && area > 0.0) return false;
+    if (DR_CULL == 3 && area < 0.0) return false;
     let aa = a;
     let bb = b;
     let cc = c;
@@ -6173,6 +6687,18 @@ fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int): bool {
         DA_Y[k] = dy;
         DA_0[k] = f0 - dx * xx0 - dy * yy0;
     }
+    // Verify 4th corner lies on the same affine UV/diffuse plane.
+    let su = DR_ATTR[DR_KU];
+    let sv = DR_ATTR[DR_KV];
+    if (fabs((DA_0[DR_KU] + DA_X[DR_KU] * x3 + DA_Y[DR_KU] * y3) - (*vo)[d + su]) > 0.002) return false;
+    if (fabs((DA_0[DR_KV] + DA_X[DR_KV] * x3 + DA_Y[DR_KV] * y3) - (*vo)[d + sv]) > 0.002) return false;
+    let kd = DR_KD;
+    if (DR_FCOL != 1 || DR_FALP != 1) {
+        for (ch, 4) {
+            let sd_attr = DR_ATTR[kd + ch];
+            if (fabs((DA_0[kd + ch] + DA_X[kd + ch] * x3 + DA_Y[kd + ch] * y3) - (*vo)[d + sd_attr]) > 0.004) return false;
+        }
+    }
     let bx0 = (int)floor(minx + 0.999);
     let by0 = (int)floor(miny + 0.999);
     let bx1 = (int)floor(maxx - 0.001);
@@ -6185,8 +6711,7 @@ fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int): bool {
     let ctx = &D9CTX[0];
     let px = &D9I[DR_RT].px[0];
     let rtw = DR_RTW;
-    // Prefer one C rect fill when the span kernel would take the tight path.
-    let kd = DR_KD;
+    // Prefer one C rect fill across all fast blend modes and alpha tests.
     let img = DS_IMG[0];
     let tw = DS_W[0];
     let th = DS_H[0];
@@ -6195,6 +6720,14 @@ fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int): bool {
     let alp = DR_FALP;
     let kind = DR_FAST;
     let at = DR_AT;
+    let at_pack = 0;
+    if (at) {
+        if (DR_AF == 1) {
+            ctx->pixels += (long)(bx1 - bx0 + 1) * (long)(by1 - by0 + 1);
+            return true;
+        }
+        if (DR_AF >= 2 && DR_AF <= 7) at_pack = (DR_AF << 8) | (DR_AREF & 255);
+    }
     let fx = (float)bx0;
     let fy = (float)by0;
     let ftw = (float)tw;
@@ -6206,7 +6739,7 @@ fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int): bool {
         fv -= 0.5;
     }
     let ok_uv = fu > -30000.0 && fu < 30000.0 && fv > -30000.0 && fv < 30000.0;
-    if (ok_uv && !at && (kind == 1 || kind == 2) && col >= 1 && col <= 3 && alp >= 1 && alp <= 3) {
+    if (ok_uv && kind >= 1 && kind <= 5 && col >= 1 && col <= 3 && alp >= 1 && alp <= 3) {
         // near-white constant diffuse -> plain copy
         let CR0: long = (long)((DA_0[kd] + DA_X[kd] * fx + DA_Y[kd] * fy) * 16777216.0);
         let CG0: long = (long)((DA_0[kd + 1] + DA_X[kd + 1] * fx + DA_Y[kd + 1] * fy) * 16777216.0);
@@ -6232,7 +6765,7 @@ fn d9_fast_quad_fill(sa: int, sb: int, sc: int, sd: int): bool {
         let dVy: long = (long)(DA_Y[DR_KV] * fth * 65536.0);
         let op = DR_OPAQUE ? 1 : 0;
         let tex = &D9I[img].px[0];
-        d9k_fast_rect(px, rtw, bx0, bx1, by0, by1, tex, tw, th, DS_AU[0], DS_AV[0], DS_BORDER[0], U0, V0, dUx, dVx, dUy, dVy, CR0, CG0, CB0, CA0, dRx, dGx, dBx, dAx, dRy, dGy, dBy, dAy, col, alp, kind, op, lin ? 1 : 0);
+        d9k_fast_rect(px, rtw, bx0, bx1, by0, by1, tex, tw, th, DS_AU[0], DS_AV[0], DS_BORDER[0], U0, V0, dUx, dVx, dUy, dVy, CR0, CG0, CB0, CA0, dRx, dGx, dBx, dAx, dRy, dGy, dBy, dAy, col, alp, kind, op, lin ? 1 : 0, at_pack);
         ctx->pixels += (long)(bx1 - bx0 + 1) * (long)(by1 - by0 + 1);
         return true;
     }
@@ -6313,7 +6846,8 @@ fn d9_prim_verts(prim: int, n: int): int {
 let D9_T_DRAW0: float = 0.0;
 
 fn d9_draw(dev: unsigned long, prim: int, start: int, count: int, indexed: bool, base: int, updata: unsigned long, upstride: int, upidx: unsigned long, upfmt: int) {
-    D9_T_DRAW0 = now_ms();
+    let want_t = GUI_STATS || D9_TRACE_AT > 0;
+    if (want_t) D9_T_DRAW0 = now_ms();
     if (count <= 0 || count > 4000000) return;
     d9_init_tables();
     let d = &D9[dev];
@@ -6441,10 +6975,10 @@ fn d9_draw(dev: unsigned long, prim: int, start: int, count: int, indexed: bool,
             d9_process(d, s + vmin, s);
         }
     }
-    let tr0 = now_ms();
-    D9_T_VTX += tr0 - D9_T_DRAW0;
+    let tr0 = want_t ? now_ms() : 0.0;
+    if (want_t) D9_T_VTX += tr0 - D9_T_DRAW0;
     if (!d9_raster_setup_cached(d)) return;
-    let px_before = d9_pixels();
+    let px_before = D9_TRACE_AT > 0 ? d9_pixels() : (long)0;
     // assemble
     switch (prim) {
         case 1:
@@ -6457,24 +6991,27 @@ fn d9_draw(dev: unsigned long, prim: int, start: int, count: int, indexed: bool,
             for (i, count) d9_line(D9_IDX[i], D9_IDX[i + 1]);
             break;
         case 4:
-            if (DR_FAST != 0 && count == 2 && len(D9_IDX) >= 6 && d9_fast_quad_fill(D9_IDX[0], D9_IDX[1], D9_IDX[2], D9_IDX[5])) break;
+            if (DR_FAST != 0 && count == 2 && len(D9_IDX) >= 6 && d9_fast_quad_fill(D9_IDX[0], D9_IDX[1], D9_IDX[2], D9_IDX[5], 0)) break;
             for (i, count) d9_tri_slots(D9_IDX[i * 3], D9_IDX[i * 3 + 1], D9_IDX[i * 3 + 2]);
             break;
         case 5:
+            if (DR_FAST != 0 && count == 2 && len(D9_IDX) >= 4 && d9_fast_quad_fill(D9_IDX[0], D9_IDX[1], D9_IDX[2], D9_IDX[3], 1)) break;
             for (i, count) {
                 if ((i & 1) == 0) d9_tri_slots(D9_IDX[i], D9_IDX[i + 1], D9_IDX[i + 2]);
                 else d9_tri_slots(D9_IDX[i + 1], D9_IDX[i], D9_IDX[i + 2]);
             }
             break;
         case 6:
-            if (DR_FAST != 0 && count == 2 && len(D9_IDX) >= 4 && d9_fast_quad_fill(D9_IDX[0], D9_IDX[1], D9_IDX[2], D9_IDX[3])) break;
+            if (DR_FAST != 0 && count == 2 && len(D9_IDX) >= 4 && d9_fast_quad_fill(D9_IDX[0], D9_IDX[1], D9_IDX[2], D9_IDX[3], 2)) break;
             for (i, count) d9_tri_slots(D9_IDX[0], D9_IDX[i + 1], D9_IDX[i + 2]);
             break;
     }
-    let tr1 = now_ms() - tr0;
-    if (DR_PS) D9_T_PS += tr1;
-    else if (DR_FAST != 0) D9_T_FAST += tr1;
-    else D9_T_SLOW += tr1;
+    let tr1 = want_t ? now_ms() - tr0 : 0.0;
+    if (want_t) {
+        if (DR_PS) D9_T_PS += tr1;
+        else if (DR_FAST != 0) D9_T_FAST += tr1;
+        else D9_T_SLOW += tr1;
+    }
     if (D9_TRACE_AT > 0 && D3D_PRES >= D9_TRACE_AT && !D9_TRACE_DONE) {
         D9_TRACE_ON = true;
         let pi = DR_PS ? hex(DR_PSOBJ) + ":" + (string)D9SH[DR_PSOBJ].code.size() : "ff";
