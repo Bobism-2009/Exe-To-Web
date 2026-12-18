@@ -1,5 +1,12 @@
 // Browser entry: the page UI around the runtime. Build with
 //   NexaC web.nxa --wasm -o build/web/nxrun
+#include <std/inline>
+inline_cpp! {
+#include <emscripten.h>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+}
 #include "src/all.nxa"
 #include "src/webui.nxa"
 

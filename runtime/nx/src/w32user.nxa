@@ -1637,6 +1637,8 @@ fn reg_user32() {
     api(u, "SetWindowsHookExA", 4, fn (): unsigned long { return 0x73000; });
     api(u, "SetWindowsHookExW", 4, fn (): unsigned long { return 0x73000; });
     api(u, "UnhookWindowsHookEx", 1, fn (): unsigned long { return 1; });
+    api(u, "SetWinEventHook", 7, fn (): unsigned long { return 0x73100; });
+    api(u, "UnhookWinEvent", 1, fn (): unsigned long { return 1; });
     api(u, "CallNextHookEx", 4, fn (): unsigned long { return 0; });
     api(u, "OpenClipboard", 1, fn (): unsigned long {
         CLIP_OPEN = true;

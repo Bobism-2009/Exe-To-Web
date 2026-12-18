@@ -4,7 +4,6 @@
 
 inline_cpp! {
 #if defined(__wasm__)
-#include <emscripten.h>
 
 EM_JS(void, nx_wgpu_init_js, (), {
     if (Module.__wgpu) return;
@@ -786,16 +785,16 @@ EM_JS(void, nx_wgpu_ps_tri_js, (int rti, int rtw, int rth, int psId, int kind,
     g.cur = c;
 });
 #else
-static void nx_wgpu_init_js() {}
-static int nx_wgpu_ready_js() { return 0; }
-static void nx_wgpu_place_js(int, int, int, int, int) {}
+extern "C" void nx_wgpu_init_js() {}
+extern "C" int nx_wgpu_ready_js() { return 0; }
+extern "C" void nx_wgpu_place_js(int, int, int, int, int) {}
 static void nx_wgpu_tex_sync_js(int, int, int, int, int) {}
-static void nx_wgpu_tex_free_js(int) {}
-static void nx_wgpu_clear_js(int, int, int, int, int, int, int, unsigned int) {}
-static void nx_wgpu_rect_js(int, int, int, int, int, int, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, int, int, int, int, int, int, int) {}
-static void nx_wgpu_tri_js(int, int, int, int, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, int, int, int, int, int, int, int) {}
-static void nx_wgpu_stretch_js(int, int, int, int, int, int, int, int, int, int, int, int, int, int, int) {}
-static void nx_wgpu_present_js(int, int, int) {}
+extern "C" void nx_wgpu_tex_free_js(int) {}
+extern "C" void nx_wgpu_clear_js(int, int, int, int, int, int, int, unsigned int) {}
+extern "C" void nx_wgpu_rect_js(int, int, int, int, int, int, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, int, int, int, int, int, int, int) {}
+extern "C" void nx_wgpu_tri_js(int, int, int, int, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, int, int, int, int, int, int, int) {}
+extern "C" void nx_wgpu_stretch_js(int, int, int, int, int, int, int, int, int, int, int, int, int, int, int) {}
+extern "C" void nx_wgpu_present_js(int, int, int) {}
 static int nx_wgpu_ps_compile_js(int, int, int, int) { return 0; }
 static void nx_wgpu_ps_tri_js(int, int, int, int, int, int, int, int, int, int, int, int, int, int, int, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float, float) {}
 #endif

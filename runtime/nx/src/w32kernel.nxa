@@ -1923,6 +1923,75 @@ fn reg_kernel() {
     api(k, "SubmitThreadpoolWork", 1, fn (): unsigned long { return 0; });
     api(k, "WaitForThreadpoolWorkCallbacks", 2, fn (): unsigned long { return 0; });
     api(k, "CloseThreadpoolWork", 1, fn (): unsigned long { return 0; });
+    api(k, "RegisterApplicationRestart", 2, fn (): unsigned long { return 0; });
+    api(k, "MulDiv", 3, fn (): unsigned long {
+        let a = (long)sx32(arg32(0));
+        let b = (long)sx32(arg32(1));
+        let c = (long)sx32(arg32(2));
+        if (c == 0) return 0xffffffff;
+        let p = a * b;
+        let r = (p >= 0 ? (p + (c >= 0 ? c / 2 : -c / 2)) : (p - (c >= 0 ? c / 2 : -c / 2))) / c;
+        return (unsigned long)r & 0xffffffff;
+    });
+    api(k, "RoInitialize", 1, fn (): unsigned long { return 0; });
+    api(k, "RoUninitialize", 0, fn (): unsigned long { return 0; });
+    api(k, "RoGetActivationFactory", 3, fn (): unsigned long {
+        if (arg(2) != 0) wrptr(arg(2), 0);
+        return 0x80040154;
+    });
+    api(k, "RoActivateInstance", 2, fn (): unsigned long {
+        if (arg(1) != 0) wrptr(arg(1), 0);
+        return 0x80040154;
+    });
+    api(k, "WindowsCreateStringReference", 4, fn (): unsigned long {
+        if (arg(3) != 0) wrptr(arg(3), arg(0));
+        return 0;
+    });
+    api(k, "WindowsCreateString", 3, fn (): unsigned long {
+        if (arg(2) != 0) wrptr(arg(2), arg(0));
+        return 0;
+    });
+    api(k, "WindowsDeleteString", 1, fn (): unsigned long { return 0; });
+    api(k, "EventRegister", 4, fn (): unsigned long {
+        if (arg(3) != 0) wr64(arg(3), 1);
+        return 0;
+    });
+    api(k, "EventUnregister", PE64 ? 1 : 2, fn (): unsigned long { return 0; });
+    api(k, "EventSetInformation", PE64 ? 4 : 5, fn (): unsigned long { return 0; });
+    api(k, "EventWrite", PE64 ? 4 : 5, fn (): unsigned long { return 0; });
+    api(k, "EventWriteTransfer", PE64 ? 6 : 7, fn (): unsigned long { return 0; });
+    api(k, "ResolveDelayLoadedAPI", 6, fn (): unsigned long {
+        let base = arg(0);
+        let desc = arg(1);
+        let thunk = arg(4);
+        if (desc == 0 || thunk == 0) return 0;
+        let ps = ptr_size();
+        let attr = (unsigned long)rd32(desc);
+        let rva_mode = (attr & 1) != 0;
+        let dll_p = (unsigned long)rd32(desc + 4);
+        let iat_p = (unsigned long)rd32(desc + 12);
+        let int_p = (unsigned long)rd32(desc + 16);
+        let dll = read_cstr(rva_mode ? base + dll_p : dll_p, 260);
+        let iat = rva_mode ? base + iat_p : iat_p;
+        let int_va = rva_mode ? base + int_p : int_p;
+        let idx = (thunk - iat) / ps;
+        let ent = rdptr(int_va + idx * ps);
+        let ord_flag: unsigned long = PE64 ? (unsigned long)0x8000000000000000 : (unsigned long)0x80000000;
+        let fname = "";
+        let ord = -1;
+        if ((ent & ord_flag) != 0) {
+            ord = (int)(ent & 0xffff);
+            fname = "#" + (string)ord;
+        } else {
+            fname = read_cstr((rva_mode ? base + ent : ent) + 2, 260);
+        }
+        let mi = find_mod(dll);
+        if (mi < 0) mi = ensure_system_module(dll);
+        let target = get_proc_address(MODS[mi].base, fname, ord);
+        if (target == 0) target = new_stub(dll, fname);
+        wrptr(thunk, target);
+        return target;
+    });
     api(k, "SetCriticalSectionSpinCount", 2, fn (): unsigned long { return 0; });
     api_fast(k, "EnterCriticalSection", 1, 0, fn (): unsigned long {
         if (cs_try(arg(0))) return 0;

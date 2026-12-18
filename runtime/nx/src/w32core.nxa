@@ -58,6 +58,9 @@ let const ACT_STOP: int = 3;
 fn dll_family(dll: string): string {
     let b = dll_bare(dll);
     if (b.starts_with("api-ms-win-crt-") || b == "msvcrt" || b == "ucrtbase" || b.starts_with("msvcr") || b.starts_with("vcruntime") || b == "crtdll") return "crt";
+    if (b.starts_with("api-ms-win-core-com-")) return "ole32";
+    if (b.starts_with("api-ms-win-core-registry-")) return "advapi32";
+    if (b.starts_with("api-ms-win-shcore-")) return "shcore";
     if (b.starts_with("api-ms-win-core-") || b == "kernelbase" || b.starts_with("api-ms-win-security-")) return "kernel32";
     if (b == "msvcp140" || b.starts_with("msvcp")) return "msvcp";
     if (b.starts_with("d3dx9")) return "d3dx9";

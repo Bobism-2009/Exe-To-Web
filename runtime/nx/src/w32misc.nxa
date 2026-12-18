@@ -146,6 +146,12 @@ fn reg_values(path: string): []string {
 
 fn reg_advapi() {
     let a = "advapi32";
+    api(a, "OpenProcessToken", 3, fn (): unsigned long {
+        if (arg(2) != 0) wrptr(arg(2), 0);
+        set_last_error(5);
+        return 0;
+    });
+    api(a, "GetTokenInformation", 5, fn (): unsigned long { return 0; });
     for (nm in ["RegOpenKeyA", "RegOpenKeyW", "RegOpenKeyExA", "RegOpenKeyExW"]) {
         let ex = nm.index_of("Ex") >= 0;
         api_p(a, nm, ex ? 5 : 3, (nm.ends_with("W") ? 1 : 0) | (ex ? 2 : 0), fn (): unsigned long {
@@ -331,6 +337,15 @@ fn reg_ole32() {
     let o = "ole32";
     api(o, "CoInitialize", 1, fn (): unsigned long { return 0; });
     api(o, "CoInitializeEx", 2, fn (): unsigned long { return 0; });
+    api(o, "CoCreateGuid", 1, fn (): unsigned long {
+        let p = arg(0);
+        if (p == 0) return 0x80070057;
+        wr32(p, (unsigned long)(long)(now_ms() * 1000.0) ^ 0x51a3c7e1);
+        wr32(p + 4, 0x41239876);
+        wr32(p + 8, 0x89abcdef);
+        wr32(p + 12, (unsigned long)STEPS ^ 0x13572468);
+        return 0;
+    });
     api(o, "OleInitialize", 1, fn (): unsigned long { return 0; });
     api(o, "CoUninitialize", 0, fn (): unsigned long { return 0; });
     api(o, "OleUninitialize", 0, fn (): unsigned long { return 0; });
@@ -905,6 +920,34 @@ fn mm_timer_tick() {
     MM_TIMER_IN = false;
 }
 
+fn reg_comctl32() {
+    let cc = "comctl32";
+    api(cc, "InitCommonControls", 0, fn (): unsigned long { return 0; });
+    api(cc, "InitCommonControlsEx", 1, fn (): unsigned long { return 1; });
+    api(cc, "#17", 1, fn (): unsigned long { return 1; });
+    for (nm in ["CreateStatusWindowA", "CreateStatusWindowW"]) {
+        api_p(cc, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let style = arg32(0) | 0x40000000;
+            let text = arg_tstr(1, API_P == 1);
+            let parent = arg(2);
+            let id = arg(3);
+            let pw = 640;
+            let ph = 480;
+            if (win_alive(parent)) {
+                pw = WINS[parent].w;
+                ph = WINS[parent].h;
+            }
+            let sh = 22;
+            return create_window(0, "msctls_statusbar32", text, style, 0, (unsigned long)(ph > sh ? ph - sh : 0), (unsigned long)pw, (unsigned long)sh, parent, id, 0, 0, API_P == 1);
+        });
+    }
+    api(cc, "SetWindowSubclass", 4, fn (): unsigned long { return 1; });
+    api(cc, "RemoveWindowSubclass", 3, fn (): unsigned long { return 1; });
+    api(cc, "DefSubclassProc", 4, fn (): unsigned long {
+        return def_window_proc(arg(0), arg32(1), arg(2), arg(3), true);
+    });
+}
+
 fn reg_misc() {
     reg_reset();
     snd_reset();
@@ -912,6 +955,7 @@ fn reg_misc() {
     reg_advapi();
     reg_ole32();
     reg_shell32();
+    reg_comctl32();
     reg_winmm();
     let k = "kernel32";
     for (nm in ["OpenFileMappingA", "OpenFileMappingW"]) {

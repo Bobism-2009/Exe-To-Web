@@ -3,11 +3,10 @@
 // buffers play via Web Audio / AudioWorklet on WASM) and BASS (WAV samples and
 // streams play). Direct3D 9 is in w32d3d9.nxa.
 
-#if defined(__wasm__)
 #include <std/inline>
 
 inline_cpp! {
-#include <emscripten.h>
+#if defined(__wasm__)
 #include <math.h>
 
 EM_JS(void, nx_wa_init_js, (), {
@@ -300,8 +299,8 @@ EM_JS(void, nx_wa_release_js, (uint32_t id), {
     if (v.pan) { try { v.pan.disconnect(); } catch(e){} }
     wa.voices.delete(id);
 });
-}
 #endif
+}
 
 struct DxObj {
     kind: int;

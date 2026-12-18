@@ -529,7 +529,7 @@ fn register_class(name: string, proc: unsigned long, style: unsigned long, brush
 }
 
 fn builtin_class(k: string): bool {
-    return k == "button" || k == "static" || k == "edit" || k == "listbox" || k == "combobox" || k == "scrollbar" || k == "msctls_progress32" || k == "#32770";
+    return k == "button" || k == "static" || k == "edit" || k == "listbox" || k == "combobox" || k == "scrollbar" || k == "msctls_progress32" || k == "msctls_statusbar32" || k == "#32770";
 }
 
 fn create_window(ex: unsigned long, cls: string, title: string, style: unsigned long, x0: unsigned long, y0: unsigned long, w0: unsigned long, h0: unsigned long, parent: unsigned long, menu: unsigned long, inst: unsigned long, param: unsigned long, wide: bool): unsigned long {
@@ -1365,6 +1365,46 @@ fn def_window_proc(h: unsigned long, msg: unsigned long, wp: unsigned long, lp: 
             return 0;
         case 0x31:
             return STOCK[17];
+        case 0x102:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "edit") {
+                let c = (unsigned int)(wp & 0xffffffff);
+                if (c == 8) {
+                    let s = WINS[h].title;
+                    if (len(s) > 0) {
+                        let k = len(s) - 1;
+                        while (k > 0 && ((int)s[k] & 0xc0) == 0x80) k -= 1;
+                        WINS[h].title = s.substring(0, k);
+                    }
+                } else if (c == 13) {
+                    WINS[h].title += "\n";
+                } else if (c == 9) {
+                    WINS[h].title += "    ";
+                } else if (c >= 32) {
+                    WINS[h].title += utf8_of_code(c);
+                }
+                mark_dirty(h, true);
+                if (win_alive(WINS[h].parent)) {
+                    post_msg(WINS[h].parent, 0x111, (WINS[h].id & 0xffff) | 0x03000000, h);
+                }
+            }
+            return 0;
+        case 0x201:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "edit") {
+                FOCUS_HWND = h;
+                mark_dirty(h, true);
+            }
+            return 0;
+        case 0x401:
+        case 0x40b:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "msctls_statusbar32" && lp != 0) {
+                let txt = msg == 0x40b ? read_wstr(lp, 512) : ansi_to_utf8(read_cstr(lp, 512));
+                if (len(txt) > 0) {
+                    WINS[h].title = txt;
+                    mark_dirty(h, true);
+                }
+                return 1;
+            }
+            return 0;
         case 0x104:
             if (wp == 0x73 && (lp & 0x20000000) != 0) post_msg(h, 0x10, 0, 0);
             return 0;
@@ -1409,10 +1449,34 @@ fn paint_builtin(h: unsigned long) {
     } else if (w.cls == "static") {
         tfill(x0, y0, x0 + cw, y0 + ch, 0xf0f0f0);
         ttext(x0, y0, w.title, d);
-    } else if (w.cls == "edit" || w.cls == "listbox" || w.cls == "combobox") {
+    } else if (w.cls == "edit") {
+        tfill(x0, y0, x0 + cw, y0 + ch, 0x7a7a7a);
+        tfill(x0 + 1, y0 + 1, x0 + cw - 1, y0 + ch - 1, 0xffffff);
+        let sc = font_scale(d.font);
+        let lh = text_height(sc) + 4;
+        let ly = y0 + 6;
+        let lx = x0 + 6;
+        let lines = w.title.split("\n");
+        let last_w = 0;
+        let last_y = ly;
+        for (ln in lines) {
+            let clean = ln.ends_with("\r") ? ln.substring(0, len(ln) - 1) : ln;
+            if (ly + lh > y0 && ly < y0 + ch - 4) ttext(lx, ly, clean, d);
+            last_w = text_width(clean, sc);
+            last_y = ly;
+            ly += lh;
+        }
+        if (FOCUS_HWND == h || FOCUS_HWND == w.parent) {
+            tfill(lx + last_w + 1, last_y, lx + last_w + 3, last_y + lh - 2, 0x111111);
+        }
+    } else if (w.cls == "listbox" || w.cls == "combobox") {
         tfill(x0, y0, x0 + cw, y0 + ch, 0x7a7a7a);
         tfill(x0 + 1, y0 + 1, x0 + cw - 1, y0 + ch - 1, 0xffffff);
         ttext(x0 + 3, y0 + 3, w.title, d);
+    } else if (w.cls == "msctls_statusbar32") {
+        tfill(x0, y0, x0 + cw, y0 + ch, 0xd8d8d8);
+        tfill(x0, y0 + 1, x0 + cw, y0 + ch, 0xf0f0f0);
+        ttext(x0 + 8, y0 + 4, len(w.title) > 0 ? w.title : "Ready", d);
     } else if (w.cls == "msctls_progress32") {
         tfill(x0, y0, x0 + cw, y0 + ch, 0xbcbcbc);
         tfill(x0 + 1, y0 + 1, x0 + cw - 1, y0 + ch - 1, 0xe6e6e6);
@@ -1645,9 +1709,9 @@ fn gui_finish() {
 
 fn reg_gui() {
     stock_init();
-    DEF_PROC_A = new_stub("user32.dll", "DefWindowProcA");
-    DEF_PROC_W = new_stub("user32.dll", "DefWindowProcW");
     reg_user32();
     reg_gdi32();
     reg_gl();
+    DEF_PROC_A = new_stub("user32.dll", "DefWindowProcA");
+    DEF_PROC_W = new_stub("user32.dll", "DefWindowProcW");
 }
