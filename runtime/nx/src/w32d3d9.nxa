@@ -349,7 +349,9 @@ extern "C" void d9k_fast_point(uint32_t* px, int base, int n,
         long long dR, long long dG, long long dB, long long dA,
         int col, int alp, int kind, int opaque) {
     uint32_t* dst = px + base;
-    int need_diff = (col != 1 || alp != 1);
+    int const_white = (dR == 0 && dG == 0 && dB == 0 && dA == 0
+        && CR >= 16777216 && CG >= 16777216 && CB >= 16777216 && CA >= 16777216);
+    int need_diff = (col != 1 || alp != 1) && !(const_white && (col == 1 || col == 3) && (alp == 1 || alp == 3));
     // 1:1 opaque replace from an in-bounds texel row: one memcpy.
     if (!need_diff && kind == 1 && dV == 0 && dU == 65536 && (U & 0xffff) == 0) {
         int ix = (int)(U >> 16);
@@ -360,6 +362,46 @@ extern "C" void d9k_fast_point(uint32_t* px, int base, int n,
                 for (int i = 0; i < n; i++) dst[i] = s[i] | 0xff000000u;
             } else {
                 memcpy(dst, s, (size_t)n * sizeof(uint32_t));
+            }
+            return;
+        }
+    }
+    // Hoisted-row in-bounds fast path for unmodulated horizontal spans.
+    if (!need_diff && dV == 0 && n > 0) {
+        int iy = (int)(V >> 16);
+        int ix0 = (int)(U >> 16);
+        int ix1 = (int)((U + dU * (long long)(n - 1)) >> 16);
+        if (iy >= 0 && iy < th && ix0 >= 0 && ix0 < tw && ix1 >= 0 && ix1 < tw) {
+            uint32_t* srow = tex + (size_t)iy * (size_t)tw;
+            uint32_t orr = opaque ? 0xff000000u : 0u;
+            if (kind == 1) {
+                for (int i = 0; i < n; i++) {
+                    dst[i] = srow[(int)(U >> 16)] | orr;
+                    U += dU;
+                }
+            } else {
+                for (int i = 0; i < n; i++) {
+                    uint32_t t = srow[(int)(U >> 16)];
+                    uint32_t sa = t >> 24;
+                    if (sa == 255) {
+                        dst[i] = 0xff000000u | (t & 0x00ffffffu);
+                    } else if (sa != 0) {
+                        uint32_t dc = dst[i];
+                        uint32_t a = sa + (sa >> 7);
+                        uint32_t ia = 256 - a;
+                        uint32_t nr = (((t >> 16) & 255) * a + ((dc >> 16) & 255) * ia) >> 8;
+                        uint32_t ng = (((t >> 8) & 255) * a + ((dc >> 8) & 255) * ia) >> 8;
+                        uint32_t nb = ((t & 255) * a + (dc & 255) * ia) >> 8;
+                        uint32_t d3 = opaque ? 255u : (dc >> 24);
+                        uint32_t na = (sa * a + d3 * ia) >> 8;
+                        if (nr > 255) nr = 255;
+                        if (ng > 255) ng = 255;
+                        if (nb > 255) nb = 255;
+                        if (na > 255) na = 255;
+                        dst[i] = (opaque ? 0xff000000u : (na << 24)) | (nr << 16) | (ng << 8) | nb;
+                    }
+                    U += dU;
+                }
             }
             return;
         }

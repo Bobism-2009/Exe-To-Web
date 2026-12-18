@@ -221,14 +221,17 @@ static std::string nx_page_load(bool* ok) {
     return nx_fetch(nx_take_q(sn), ok);
 }
 
-EM_JS(int, nx_wasm_load, (const uint8_t* p, int n), {
+EM_JS(int, nx_wasm_load, (const uint8_t* p, int n, uint32_t rip32, int is64), {
     try {
         var mem = (typeof wasmMemory !== "undefined") ? wasmMemory : Module.wasmMemory;
         var bytes = HEAPU8.slice(p, p + n);
         var mod = new WebAssembly.Module(bytes);
         var inst = new WebAssembly.Instance(mod, { env: { memory: mem } });
         if (!Module.__nxjit) Module.__nxjit = [];
-        Module.__nxjit.push(inst.exports.run);
+        if (!Module.__nxmap) Module.__nxmap = new Map();
+        var fn = inst.exports.run;
+        Module.__nxjit.push(fn);
+        if (!is64) Module.__nxmap.set(rip32 >>> 0, fn);
         return Module.__nxjit.length - 1;
     } catch (e) {
         console.log("nx jit", e && e.message ? e.message : e);
@@ -238,7 +241,20 @@ EM_JS(int, nx_wasm_load, (const uint8_t* p, int n), {
 
 EM_JS(void, nx_wasm_run, (int id, int R, int io, int mem, int blo, int bhi, int slo, int shi), {
     try {
-        Module.__nxjit[id](R, io, mem, blo, bhi, slo, shi);
+        var fn = Module.__nxjit[id];
+        var map = Module.__nxmap;
+        var io32 = io >>> 2;
+        for (var k = 0; k < 256; k++) {
+            var bsl = HEAPU32[io32 + 4], bsh = HEAPU32[io32 + 5];
+            fn(R, io, mem, blo, bhi, slo, shi);
+            var sl = HEAPU32[io32 + 4], sh = HEAPU32[io32 + 5];
+            if (sl === bsl && sh === bsh) break;
+            var ll = HEAPU32[io32 + 6], lh = HEAPU32[io32 + 7];
+            if (sh > lh || (sh === lh && sl >= ll)) break;
+            if (!map || HEAPU32[io32 + 1] !== 0) break;
+            fn = map.get(HEAPU32[io32]);
+            if (!fn) break;
+        }
     } catch (e) {
         console.log("nx jit run", e && e.message ? e.message : e);
     }
@@ -246,6 +262,7 @@ EM_JS(void, nx_wasm_run, (int id, int R, int io, int mem, int blo, int bhi, int 
 
 EM_JS(void, nx_wasm_clear, (), {
     Module.__nxjit = [];
+    if (Module.__nxmap) Module.__nxmap.clear();
 });
 
 enum {
@@ -1171,7 +1188,7 @@ static int compile_wasm(const uint8_t* mem, uint64_t base, uint64_t size, uint64
     w_section(mod, 3, { 1, 0 });
     w_section(mod, 7, { 1, 3, 'r', 'u', 'n', 0, 0 });
     w_section(mod, 10, code);
-    return nx_wasm_load(mod.data(), (int)mod.size());
+    return nx_wasm_load(mod.data(), (int)mod.size(), (uint32_t)entry, is64 ? 1 : 0);
 }
 
 struct WEnt { uint64_t rip; int fn; uint8_t hits; uint8_t never; };
@@ -1188,32 +1205,27 @@ static WEnt* wslot(uint64_t rip) {
 
 extern "C" int nx_jit_exec(unsigned long long* R, unsigned long long* io, uint8_t* mem, unsigned long long mem_base, unsigned long long mem_size, int is64) {
     if (!R || !io || !mem || mem_size < 16) return 0;
-    unsigned long long start_steps = io[2];
-    for (int chain = 0; chain < 256; chain++) {
-        unsigned long long rip = io[0];
-        if (rip < mem_base || rip - mem_base >= mem_size) break;
-        if (io[2] >= io[3]) break;
-        WEnt* e = wslot(rip);
-        if (!e) break;
-        if (e->rip == 0) { e->rip = rip; e->hits = 0; e->never = 0; e->fn = -1; }
-        if (e->never) break;
-        if (e->fn < 0) {
-            if (chain > 0) break;
-            if (e->hits < 4) { e->hits++; break; }
-            int id = compile_wasm(mem, mem_base, mem_size, rip, is64);
-            if (id < 0) {
-                e->never = 1;
-                break;
-            }
-            e->fn = id;
+    unsigned long long rip = io[0];
+    if (rip < mem_base || rip - mem_base >= mem_size) return 0;
+    if (io[2] >= io[3]) return 0;
+    WEnt* e = wslot(rip);
+    if (!e) return 0;
+    if (e->rip == 0) { e->rip = rip; e->hits = 0; e->never = 0; e->fn = -1; }
+    if (e->never) return 0;
+    if (e->fn < 0) {
+        if (e->hits < 4) { e->hits++; return 0; }
+        int id = compile_wasm(mem, mem_base, mem_size, rip, is64);
+        if (id < 0) {
+            e->never = 1;
+            return 0;
         }
-        unsigned long long before = io[2];
-        nx_wasm_run(e->fn, (int)(uintptr_t)R, (int)(uintptr_t)io, (int)(uintptr_t)mem,
-            (int)(uint32_t)mem_base, (int)(uint32_t)(mem_base >> 32),
-            (int)(uint32_t)mem_size, (int)(uint32_t)(mem_size >> 32));
-        if (io[2] == before) break;
+        e->fn = id;
     }
-    return io[2] != start_steps;
+    unsigned long long before = io[2];
+    nx_wasm_run(e->fn, (int)(uintptr_t)R, (int)(uintptr_t)io, (int)(uintptr_t)mem,
+        (int)(uint32_t)mem_base, (int)(uint32_t)(mem_base >> 32),
+        (int)(uint32_t)mem_size, (int)(uint32_t)(mem_size >> 32));
+    return io[2] != before;
 }
 
 extern "C" void nx_jit_reset() {
