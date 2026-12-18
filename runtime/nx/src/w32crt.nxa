@@ -758,6 +758,14 @@ fn reg_crt() {
     api(c, "_initialize_wide_environment", 0, fn (): unsigned long { return 0; });
     api(c, "_get_initial_narrow_environment", 0, fn (): unsigned long { return rdptr(CRT_ENVP); });
     api(c, "_get_initial_wide_environment", 0, fn (): unsigned long { return rdptr(CRT_WENVP); });
+    api(c, "_get_narrow_winmain_command_line", 0, fn (): unsigned long {
+        let p = heap_alloc(2, true);
+        return p;
+    });
+    api(c, "_get_wide_winmain_command_line", 0, fn (): unsigned long {
+        let p = heap_alloc(4, true);
+        return p;
+    });
     api(c, "__getmainargs", 0, fn (): unsigned long {
         wr32(arg(0), (unsigned long)rd32(CRT_ARGC));
         wrptr(arg(1), rdptr(CRT_ARGV));
@@ -2040,56 +2048,67 @@ fn reg_crt() {
         va_from_ptr(arg(1));
         return (unsigned long)wlen(format_guest(arg_wstr(0), true));
     });
-    // ucrt entry points: (options, FILE*/buf, ..., format, locale, va_list)
+    // ucrt entry points: (uint64_t options, FILE*/buf, ..., format, locale, va_list)
+    // On 32-bit x86, uint64_t options occupies two stack slots (o = 1).
     api(c, "__stdio_common_vfprintf", 0, fn (): unsigned long {
-        va_from_ptr(arg(4));
-        return printf_to(arg(1), format_guest(arg_str(2), false));
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(4 + o));
+        return printf_to(arg(1 + o), format_guest(arg_str(2 + o), false));
     });
     api(c, "__stdio_common_vfprintf_s", 0, fn (): unsigned long {
-        va_from_ptr(arg(4));
-        return printf_to(arg(1), format_guest(arg_str(2), false));
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(4 + o));
+        return printf_to(arg(1 + o), format_guest(arg_str(2 + o), false));
     });
     api(c, "__stdio_common_vfwprintf", 0, fn (): unsigned long {
-        va_from_ptr(arg(4));
-        return printf_to(arg(1), format_guest(arg_wstr(2), (arg(0) & 4) != 0 || true));
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(4 + o));
+        return printf_to(arg(1 + o), format_guest(arg_wstr(2 + o), (arg(0) & 4) != 0 || true));
     });
     api(c, "__stdio_common_vfwprintf_s", 0, fn (): unsigned long {
-        va_from_ptr(arg(4));
-        return printf_to(arg(1), format_guest(arg_wstr(2), true));
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(4 + o));
+        return printf_to(arg(1 + o), format_guest(arg_wstr(2 + o), true));
     });
     api(c, "__stdio_common_vsprintf", 0, fn (): unsigned long {
-        va_from_ptr(arg(5));
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(5 + o));
         let mode = (arg(0) & 2) != 0 ? 1 : 2;
-        let text = format_guest(arg_str(3), false);
-        if (arg(1) == 0 && arg(2) == 0) return (unsigned long)len(text);
-        return sprintf_store(arg(1), arg(2), text, false, mode);
+        let text = format_guest(arg_str(3 + o), false);
+        if (arg(1 + o) == 0 && arg(2 + o) == 0) return (unsigned long)len(text);
+        return sprintf_store(arg(1 + o), arg(2 + o), text, false, mode);
     });
     api(c, "__stdio_common_vsprintf_s", 0, fn (): unsigned long {
-        va_from_ptr(arg(5));
-        return sprintf_store(arg(1), arg(2), format_guest(arg_str(3), false), false, 1);
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(5 + o));
+        return sprintf_store(arg(1 + o), arg(2 + o), format_guest(arg_str(3 + o), false), false, 1);
     });
     api(c, "__stdio_common_vsnprintf_s", 0, fn (): unsigned long {
-        va_from_ptr(arg(6));
-        let cap = arg(2);
-        if (arg(3) < cap) cap = arg(3) + 1;
-        return sprintf_store(arg(1), cap, format_guest(arg_str(4), false), false, 1);
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(6 + o));
+        let cap = arg(2 + o);
+        if (arg(3 + o) < cap) cap = arg(3 + o) + 1;
+        return sprintf_store(arg(1 + o), cap, format_guest(arg_str(4 + o), false), false, 1);
     });
     api(c, "__stdio_common_vswprintf", 0, fn (): unsigned long {
-        va_from_ptr(arg(5));
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(5 + o));
         let mode = (arg(0) & 2) != 0 ? 1 : 2;
-        let text = format_guest(arg_wstr(3), true);
-        if (arg(1) == 0 && arg(2) == 0) return (unsigned long)wlen(text);
-        return sprintf_store(arg(1), arg(2), text, true, mode);
+        let text = format_guest(arg_wstr(3 + o), true);
+        if (arg(1 + o) == 0 && arg(2 + o) == 0) return (unsigned long)wlen(text);
+        return sprintf_store(arg(1 + o), arg(2 + o), text, true, mode);
     });
     api(c, "__stdio_common_vswprintf_s", 0, fn (): unsigned long {
-        va_from_ptr(arg(5));
-        return sprintf_store(arg(1), arg(2), format_guest(arg_wstr(3), true), true, 1);
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(5 + o));
+        return sprintf_store(arg(1 + o), arg(2 + o), format_guest(arg_wstr(3 + o), true), true, 1);
     });
     api(c, "__stdio_common_vsnwprintf_s", 0, fn (): unsigned long {
-        va_from_ptr(arg(6));
-        let cap = arg(2);
-        if (arg(3) < cap) cap = arg(3) + 1;
-        return sprintf_store(arg(1), cap, format_guest(arg_wstr(4), true), true, 1);
+        let o = PE64 ? 0 : 1;
+        va_from_ptr(arg(6 + o));
+        let cap = arg(2 + o);
+        if (arg(3 + o) < cap) cap = arg(3 + o) + 1;
+        return sprintf_store(arg(1 + o), cap, format_guest(arg_wstr(4 + o), true), true, 1);
     });
 
     // scanf family
