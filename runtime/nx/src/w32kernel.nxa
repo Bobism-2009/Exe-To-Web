@@ -1913,6 +1913,16 @@ fn reg_kernel() {
         });
     }
     api(k, "DeleteCriticalSection", 1, fn (): unsigned long { return 0; });
+    api(k, "CreateThreadpoolTimer", 3, fn (): unsigned long { return heap_alloc(32, true); });
+    api(k, "SetThreadpoolTimer", 4, fn (): unsigned long { return 0; });
+    api(k, "SetThreadpoolTimerEx", 4, fn (): unsigned long { return 1; });
+    api(k, "IsThreadpoolTimerSet", 1, fn (): unsigned long { return 0; });
+    api(k, "WaitForThreadpoolTimerCallbacks", 2, fn (): unsigned long { return 0; });
+    api(k, "CloseThreadpoolTimer", 1, fn (): unsigned long { return 0; });
+    api(k, "CreateThreadpoolWork", 3, fn (): unsigned long { return heap_alloc(32, true); });
+    api(k, "SubmitThreadpoolWork", 1, fn (): unsigned long { return 0; });
+    api(k, "WaitForThreadpoolWorkCallbacks", 2, fn (): unsigned long { return 0; });
+    api(k, "CloseThreadpoolWork", 1, fn (): unsigned long { return 0; });
     api(k, "SetCriticalSectionSpinCount", 2, fn (): unsigned long { return 0; });
     api_fast(k, "EnterCriticalSection", 1, 0, fn (): unsigned long {
         if (cs_try(arg(0))) return 0;

@@ -115,6 +115,13 @@ fn api_lookup(dll: string, name: string): int {
     let fam = dll_family(dll);
     let k = fam + "!" + name;
     if (API_INDEX.has(k)) return API_INDEX[k];
+    // Windows 10 inbox binaries import UCRT via api-ms-win-crt-private with "_o_" prefix
+    if (fam == "crt" && name.starts_with("_o_")) {
+        let base = name.substring(3, -1);
+        if (API_INDEX.has("crt!" + base)) return API_INDEX["crt!" + base];
+        let lb = lower("crt!" + base);
+        if (API_INDEX_LC.has(lb)) return API_INDEX_LC[lb];
+    }
     // kernel32 functions are also reached through ntdll / kernelbase forwarding
     if (fam == "ntdll" && API_INDEX.has("kernel32!" + name)) return API_INDEX["kernel32!" + name];
     if (fam == "kernel32" && API_INDEX.has("ntdll!" + name)) return API_INDEX["ntdll!" + name];
