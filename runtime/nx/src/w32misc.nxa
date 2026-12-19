@@ -665,9 +665,8 @@ fn f_to_dec(v0: float, p: unsigned long) {
     wr32(p + 12, (iv >> 32) & 0xffffffff);
 }
 
-fn com_activate_inproc(dll: string, rclsid: unsigned long, pUnkOuter: unsigned long, riid: unsigned long, ppv: unsigned long): unsigned long {
-    let mi = find_mod(dll);
-    if (mi < 0 || MODS[mi].synthetic) return 0x80040154;
+fn com_activate_mod(mi: int, rclsid: unsigned long, pUnkOuter: unsigned long, riid: unsigned long, ppv: unsigned long): unsigned long {
+    if (mi < 0 || mi >= len(MODS) || MODS[mi].synthetic) return 0x80040154;
     let dgco = get_proc_address(MODS[mi].base, "DllGetClassObject", -1);
     if (dgco == 0) return 0x80040154;
     let tmp = heap_alloc(32, true);
@@ -691,6 +690,189 @@ fn com_activate_inproc(dll: string, rclsid: unsigned long, pUnkOuter: unsigned l
     if (rel != 0) call_guest1(rel, pcf);
     heap_free(tmp);
     return hr;
+}
+
+fn com_activate_inproc(dll: string, rclsid: unsigned long, pUnkOuter: unsigned long, riid: unsigned long, ppv: unsigned long): unsigned long {
+    return com_activate_mod(find_mod(dll), rclsid, pUnkOuter, riid, ppv);
+}
+
+fn sa_data_off(): unsigned long { return PE64 ? (unsigned long)16 : (unsigned long)12; }
+fn sa_bounds_off(): unsigned long { return PE64 ? (unsigned long)24 : (unsigned long)16; }
+
+fn sa_elem_size(vt: unsigned long): unsigned long {
+    let b = vt & 0xfff;
+    if (b == 16 || b == 17) return 1;
+    if (b == 2 || b == 18 || b == 11) return 2;
+    if (b == 3 || b == 19 || b == 4 || b == 22 || b == 23 || b == 10) return 4;
+    if (b == 5 || b == 6 || b == 7 || b == 20 || b == 21) return 8;
+    if (b == 8 || b == 9 || b == 13) return ptr_size();
+    if (b == 12) return PE64 ? (unsigned long)24 : (unsigned long)16;
+    if (b == 14) return 16;
+    return 4;
+}
+
+fn sa_vt(psa: unsigned long): unsigned long {
+    if (psa == 0) return 0;
+    let f = rd16(psa + 2);
+    if ((f & 0x0080) != 0) return rd32(psa - 4) & 0xffff;
+    if ((f & 0x0100) != 0) return 8;
+    if ((f & 0x0200) != 0) return 13;
+    if ((f & 0x0400) != 0) return 9;
+    if ((f & 0x0800) != 0) return 12;
+    return 0;
+}
+
+fn sa_com_addref(punk: unsigned long) {
+    if (punk != 0 && rdptr(punk) != 0) {
+        let f = rdptr(rdptr(punk) + ptr_size());
+        if (f != 0) call_guest1(f, punk);
+    }
+}
+
+fn sa_com_release(punk: unsigned long) {
+    if (punk != 0 && rdptr(punk) != 0) {
+        let f = rdptr(rdptr(punk) + ptr_size() * 2);
+        if (f != 0) call_guest1(f, punk);
+    }
+}
+
+fn sa_bstr_dup(b: unsigned long): unsigned long {
+    if (b == 0) return 0;
+    let blen = rd32(b - 4);
+    if (blen > 0x100000) blen = 0;
+    let p = heap_alloc(blen + 6, true);
+    if (p == 0) return 0;
+    wr32(p, blen);
+    if (blen > 0) mem_copy(p + 4, b, blen);
+    wr16(p + 4 + blen, 0);
+    return p + 4;
+}
+
+fn sa_total_elems(psa: unsigned long): unsigned long {
+    if (psa == 0) return 0;
+    let dims = (int)rd16(psa);
+    if (dims <= 0) return 0;
+    let tot: unsigned long = 1;
+    let bo = sa_bounds_off();
+    for (i, dims) {
+        let ce = rd32(psa + bo + (unsigned long)i * 8);
+        if (ce == 0) return 0;
+        tot *= ce;
+    }
+    return tot;
+}
+
+fn sa_alloc_desc(vt: unsigned long, dims: int): unsigned long {
+    let nd = dims < 1 ? 1 : dims;
+    let base = heap_alloc(16 + sa_bounds_off() + (unsigned long)nd * 8, true);
+    if (base == 0) return 0;
+    let psa = base + 16;
+    wr32(psa - 4, vt & 0xffff);
+    wr16(psa, (unsigned long)dims);
+    let feat: unsigned long = 0x0080; // FADF_HAVEVARTYPE
+    let b = vt & 0xfff;
+    if (b == 8) feat |= 0x0100;
+    else if (b == 13) feat |= 0x0200;
+    else if (b == 9) feat |= 0x0400;
+    else if (b == 12) feat |= 0x0800;
+    wr16(psa + 2, feat);
+    wr32(psa + 4, sa_elem_size(vt));
+    return psa;
+}
+
+fn sa_alloc_data(psa: unsigned long): unsigned long {
+    if (psa == 0) return 0x80070057;
+    let tot = sa_total_elems(psa);
+    let cb = rd32(psa + 4);
+    if (cb == 0) cb = 4;
+    let bytes = tot * cb;
+    let p = heap_alloc(bytes > 0 ? bytes : (unsigned long)16, true);
+    if (p == 0) return 0x8007000e;
+    wrptr(psa + sa_data_off(), p);
+    return 0;
+}
+
+fn sa_destroy_data(psa: unsigned long) {
+    if (psa == 0) return;
+    let pv = rdptr(psa + sa_data_off());
+    if (pv == 0) return;
+    let tot = (int)sa_total_elems(psa);
+    let cb = rd32(psa + 4);
+    let vt = sa_vt(psa) & 0xfff;
+    if (vt == 13 || vt == 9) {
+        for (i, tot) sa_com_release(rdptr(pv + (unsigned long)i * cb));
+    } else if (vt == 8) {
+        for (i, tot) {
+            let b = rdptr(pv + (unsigned long)i * cb);
+            if (b != 0) heap_free(b - 4);
+        }
+    }
+    heap_free(pv);
+    wrptr(psa + sa_data_off(), 0);
+}
+
+fn sa_destroy(psa: unsigned long) {
+    if (psa == 0) return;
+    sa_destroy_data(psa);
+    heap_free(psa - 16);
+}
+
+fn sa_elem_ptr(psa: unsigned long, rgIndices: unsigned long): unsigned long {
+    if (psa == 0 || rgIndices == 0) return 0;
+    let dims = (int)rd16(psa);
+    if (dims <= 0) return 0;
+    let pv = rdptr(psa + sa_data_off());
+    if (pv == 0) return 0;
+    let bo = sa_bounds_off();
+    let lin: unsigned long = 0;
+    let stride: unsigned long = 1;
+    for (i, dims) {
+        let bi = dims - 1 - i;
+        let ce = (int)rd32(psa + bo + (unsigned long)bi * 8);
+        let lb = (int)sx32(rd32(psa + bo + (unsigned long)bi * 8 + 4));
+        let idx = (int)sx32(rd32(rgIndices + (unsigned long)i * 4));
+        if (idx < lb || idx >= lb + ce) return 0;
+        lin += (unsigned long)(idx - lb) * stride;
+        stride *= (unsigned long)ce;
+    }
+    return pv + lin * rd32(psa + 4);
+}
+
+fn sa_copy(src: unsigned long): unsigned long {
+    if (src == 0) return 0;
+    let dims = (int)rd16(src);
+    let vt = sa_vt(src);
+    let dst = sa_alloc_desc(vt, dims);
+    if (dst == 0) return 0;
+    wr32(dst + 4, rd32(src + 4));
+    let bo = sa_bounds_off();
+    if (dims > 0) mem_copy(dst + bo, src + bo, (unsigned long)dims * 8);
+    if (sa_alloc_data(dst) != 0) {
+        heap_free(dst - 16);
+        return 0;
+    }
+    let spv = rdptr(src + sa_data_off());
+    let dpv = rdptr(dst + sa_data_off());
+    let tot = (int)sa_total_elems(src);
+    let cb = rd32(src + 4);
+    if (spv != 0 && dpv != 0 && tot > 0) {
+        let b = vt & 0xfff;
+        if (b == 13 || b == 9) {
+            for (i, tot) {
+                let p = rdptr(spv + (unsigned long)i * cb);
+                sa_com_addref(p);
+                wrptr(dpv + (unsigned long)i * cb, p);
+            }
+        } else if (b == 8) {
+            for (i, tot) {
+                let bs = rdptr(spv + (unsigned long)i * cb);
+                wrptr(dpv + (unsigned long)i * cb, sa_bstr_dup(bs));
+            }
+        } else {
+            mem_copy(dpv, spv, (unsigned long)tot * cb);
+        }
+    }
+    return dst;
 }
 
 fn reg_ole32() {
@@ -719,23 +901,29 @@ fn reg_ole32() {
     api(o, "CoCreateInstance", 5, fn (): unsigned long {
         if (arg(4) != 0) wrptr(arg(4), 0);
         let clsid = guid_string(arg(0));
-        if (clsid == "{926749FA-2615-4987-8845-C33E65F2B957}" || clsid == "{0F7434B6-59B6-4250-999E-D168D6AE4293}") {
-            let hr = com_activate_inproc("uiribbon.dll", arg(0), arg(1), arg(3), arg(4));
-            if (hr == 0 && arg(4) != 0 && rdptr(arg(4)) != 0) return 0;
-            if (clsid == "{926749FA-2615-4987-8845-C33E65F2B957}") {
-                let p = ui_framework_new();
-                if (arg(4) != 0) wrptr(arg(4), p);
-                return 0;
-            }
-            let p = ui_imgfactory_new();
-            if (arg(4) != 0) wrptr(arg(4), p);
-            return 0;
-        }
         if (clsid == "{317D06E8-5F24-433D-BDF7-79CE68D8ABC2}" || clsid == "{CACAF262-9370-4615-A13B-9F5539DA4C0A}") {
             let ai = api_lookup("gdiplus", "__wic_factory");
             let p: unsigned long = ai >= 0 ? API_LIST[ai].f() : 0;
             if (arg(4) != 0) wrptr(arg(4), p);
             return p != 0 ? (unsigned long)0 : (unsigned long)0x80040154;
+        }
+        // Try in-proc COM activation against all loaded real DLLs exporting DllGetClassObject
+        // (covers UIRibbon.dll CLSIDs including RibbonFramework, ImageFactory, and Scenic ColorPalette).
+        for (mi, len(MODS)) {
+            if (!MODS[mi].synthetic) {
+                let hr = com_activate_mod(mi, arg(0), arg(1), arg(3), arg(4));
+                if (hr == 0 && arg(4) != 0 && rdptr(arg(4)) != 0) return 0;
+            }
+        }
+        if (clsid == "{926749FA-2615-4987-8845-C33E65F2B957}") {
+            let p = ui_framework_new();
+            if (arg(4) != 0) wrptr(arg(4), p);
+            return 0;
+        }
+        if (clsid == "{0F7434B6-59B6-4250-999E-D168D6AE4293}") {
+            let p = ui_imgfactory_new();
+            if (arg(4) != 0) wrptr(arg(4), p);
+            return 0;
         }
         con_log("[ole32] CoCreateInstance " + clsid + ": class not available");
         return 0x80040154;
@@ -793,12 +981,78 @@ fn reg_ole32() {
     });
     api(o, "RegisterDragDrop", 2, fn (): unsigned long { return 0; });
     api(o, "RevokeDragDrop", 1, fn (): unsigned long { return 0; });
-    api(o, "PropVariantClear", 1, fn (): unsigned long { return 0; });
-    api(o, "PropVariantCopy", 2, fn (): unsigned long {
-        if (arg(0) != 0 && arg(1) != 0) mem_copy(arg(0), arg(1), 16);
+    api(o, "PropVariantClear", 1, fn (): unsigned long {
+        let pv = arg(0);
+        if (pv != 0) {
+            let vt = rd16(pv);
+            if ((vt & 0x2000) != 0) {
+                sa_destroy(rdptr(pv + 8));
+            } else if (vt == 13 || vt == 9) {
+                sa_com_release(rdptr(pv + 8));
+            }
+            mem_fill(pv, 0, 16);
+        }
         return 0;
     });
-    api(o, "FreePropVariantArray", 2, fn (): unsigned long { return 0; });
+    api(o, "PropVariantCopy", 2, fn (): unsigned long {
+        let dst = arg(0);
+        let src = arg(1);
+        if (dst != 0 && src != 0) {
+            mem_copy(dst, src, 16);
+            let vt = rd16(src);
+            if ((vt & 0x2000) != 0) {
+                let psa = rdptr(src + 8);
+                wrptr(dst + 8, psa != 0 ? sa_copy(psa) : 0);
+            } else if (vt == 13 || vt == 9) {
+                sa_com_addref(rdptr(src + 8));
+            } else if (vt == 31) {
+                let sp = rdptr(src + 8);
+                if (sp != 0) {
+                    let s = read_wstr(sp, 65536);
+                    let dup = heap_alloc((unsigned long)(len(utf16_units(s)) + 1) * 2, true);
+                    write_wstr(dup, s);
+                    wrptr(dst + 8, dup);
+                }
+            } else if (vt == (0x1000 | 19)) {
+                let cnt = (int)rd32(src + 8);
+                let arr = rdptr(src + 12);
+                if (cnt > 0 && arr != 0) {
+                    let dup = heap_alloc((unsigned long)cnt * 4, true);
+                    mem_copy(dup, arr, (unsigned long)cnt * 4);
+                    wrptr(dst + 12, dup);
+                }
+            } else if (vt == (0x1000 | 31)) {
+                let cnt = (int)rd32(src + 8);
+                let arr = rdptr(src + 12);
+                if (cnt > 0 && arr != 0) {
+                    let dup = heap_alloc((unsigned long)cnt * ptr_size(), true);
+                    for (i, cnt) {
+                        let sp = rdptr(arr + (unsigned long)i * ptr_size());
+                        if (sp != 0) {
+                            let s = read_wstr(sp, 65536);
+                            let sd = heap_alloc((unsigned long)(len(utf16_units(s)) + 1) * 2, true);
+                            write_wstr(sd, s);
+                            wrptr(dup + (unsigned long)i * ptr_size(), sd);
+                        }
+                    }
+                    wrptr(dst + 12, dup);
+                }
+            } else if (vt == 30) {
+                let sp = rdptr(src + 8);
+                if (sp != 0) {
+                    let s = read_cstr(sp, 65536);
+                    let dup = heap_alloc((unsigned long)(len(s) + 1), true);
+                    write_cstr(dup, s);
+                    wrptr(dst + 8, dup);
+                }
+            }
+        }
+        return 0;
+    });
+    api(o, "FreePropVariantArray", 2, fn (): unsigned long {
+        if (arg(1) != 0 && arg32(0) > 0) mem_fill(arg(1), 0, (unsigned long)arg32(0) * 16);
+        return 0;
+    });
     api("msftedit", "CreateTextServices", 3, fn (): unsigned long {
         if (arg(2) != 0) wrptr(arg(2), 0);
         return 0x80004001;
@@ -1305,6 +1559,15 @@ struct MMTimer {
     due: float;
 }
 
+struct GImgList {
+    cx: int;
+    cy: int;
+    icons: []unsigned long;
+}
+
+let IMGLISTS: map[unsigned long]GImgList;
+let NEXT_IMGLIST: unsigned long = 0x76000;
+
 let MM_TIMERS: []MMTimer;
 let MM_TIMER_SEQ: unsigned long = 1;
 let MM_TIMER_IN: bool = false;
@@ -1370,22 +1633,76 @@ fn reg_comctl32() {
     api(cc, "DefSubclassProc", 4, fn (): unsigned long {
         return def_window_proc(arg(0), arg32(1), arg(2), arg(3), true);
     });
-    api(cc, "ImageList_Create", 5, fn (): unsigned long { return heap_alloc(32, true); });
-    api(cc, "ImageList_Destroy", 1, fn (): unsigned long { return 1; });
-    api(cc, "ImageList_GetImageCount", 1, fn (): unsigned long { return 0; });
-    api(cc, "ImageList_Remove", 2, fn (): unsigned long { return 1; });
-    api(cc, "ImageList_ReplaceIcon", 3, fn (): unsigned long { return 0; });
-    api(cc, "ImageList_Draw", 6, fn (): unsigned long { return 1; });
+    api(cc, "ImageList_Create", 5, fn (): unsigned long {
+        let h = NEXT_IMGLIST;
+        NEXT_IMGLIST += 4;
+        let il: GImgList;
+        il.cx = (int)arg32(0);
+        il.cy = (int)arg32(1);
+        if (il.cx <= 0) il.cx = 16;
+        if (il.cy <= 0) il.cy = 16;
+        IMGLISTS[h] = il;
+        return h;
+    });
+    api(cc, "ImageList_Destroy", 1, fn (): unsigned long {
+        IMGLISTS.remove(arg(0));
+        return 1;
+    });
+    api(cc, "ImageList_GetImageCount", 1, fn (): unsigned long {
+        if (!IMGLISTS.has(arg(0))) return 0;
+        return (unsigned long)len(IMGLISTS[arg(0)].icons);
+    });
+    api(cc, "ImageList_GetIconSize", 3, fn (): unsigned long {
+        if (!IMGLISTS.has(arg(0))) return 0;
+        if (arg(1) != 0) wr32(arg(1), (unsigned long)IMGLISTS[arg(0)].cx);
+        if (arg(2) != 0) wr32(arg(2), (unsigned long)IMGLISTS[arg(0)].cy);
+        return 1;
+    });
+    api(cc, "ImageList_Remove", 2, fn (): unsigned long {
+        let h = arg(0);
+        let idx = (int)sx32(arg(1));
+        if (!IMGLISTS.has(h)) return 0;
+        if (idx < 0) IMGLISTS[h].icons.clear();
+        else if (idx < len(IMGLISTS[h].icons)) IMGLISTS[h].icons.remove(idx);
+        return 1;
+    });
+    api(cc, "ImageList_ReplaceIcon", 3, fn (): unsigned long {
+        let h = arg(0);
+        let idx = (int)sx32(arg(1));
+        let hicon = arg(2);
+        if (!IMGLISTS.has(h)) return 0xffffffff;
+        if (idx < 0 || idx >= len(IMGLISTS[h].icons)) {
+            IMGLISTS[h].icons.push(hicon);
+            return (unsigned long)(len(IMGLISTS[h].icons) - 1);
+        }
+        IMGLISTS[h].icons[idx] = hicon;
+        return (unsigned long)idx;
+    });
+    api(cc, "ImageList_Draw", 6, fn (): unsigned long {
+        let h = arg(0);
+        let idx = (int)sx32(arg(1));
+        if (!IMGLISTS.has(h) || idx < 0 || idx >= len(IMGLISTS[h].icons)) return 1;
+        let il = IMGLISTS[h];
+        return draw_icon_dc(arg(2), (int)sx32(arg(3)), (int)sx32(arg(4)), il.icons[idx], il.cx, il.cy);
+    });
+    api(cc, "ImageList_DrawEx", 10, fn (): unsigned long {
+        let h = arg(0);
+        let idx = (int)sx32(arg(1));
+        if (!IMGLISTS.has(h) || idx < 0 || idx >= len(IMGLISTS[h].icons)) return 1;
+        let il = IMGLISTS[h];
+        let dx = (int)sx32(arg(5));
+        let dy = (int)sx32(arg(6));
+        return draw_icon_dc(arg(2), (int)sx32(arg(3)), (int)sx32(arg(4)), il.icons[idx], dx > 0 ? dx : il.cx, dy > 0 ? dy : il.cy);
+    });
     api(cc, "#345", 4, fn (): unsigned long { return 0; });
     api(cc, "TaskDialogIndirect", 4, fn (): unsigned long { return 0; });
-    api(cc, "#381", 5, fn (): unsigned long {
-        if (arg(4) != 0) wrptr(arg(4), 0x30001);
-        return 0;
-    });
-    api(cc, "LoadIconWithScaleDown", 5, fn (): unsigned long {
-        if (arg(4) != 0) wrptr(arg(4), 0x30001);
-        return 0;
-    });
+    for (nm in ["#381", "LoadIconWithScaleDown"]) {
+        api(cc, nm, 5, fn (): unsigned long {
+            let ih = load_icon_resource(arg(0), arg(1), true, (int)sx32(arg(2)), (int)sx32(arg(3)));
+            if (arg(4) != 0) wrptr(arg(4), ih);
+            return ih != 0 ? (unsigned long)0 : (unsigned long)0x80070002;
+        });
+    }
     api("shell32", "#155", 1, fn (): unsigned long { return 0; });
     api("shell32", "ILFree", 1, fn (): unsigned long { return 0; });
     api("shell32", "#75", 4, fn (): unsigned long { return 0; });
@@ -1485,34 +1802,202 @@ fn reg_comctl32() {
             return 0;
         });
     }
-    for (nm in ["SafeArrayCreate", "#15", "SafeArrayCreateVector", "#411"]) {
-        api(oa, nm, 3, fn (): unsigned long { return heap_alloc(32, true); });
+    for (nm in ["SafeArrayCreate", "#15"]) {
+        api(oa, nm, 3, fn (): unsigned long {
+            let vt = arg32(0) & 0xffff;
+            let dims = (int)arg32(1);
+            let rgsb = arg(2);
+            if (dims <= 0 || rgsb == 0) return 0;
+            let psa = sa_alloc_desc(vt, dims);
+            if (psa == 0) return 0;
+            let bo = sa_bounds_off();
+            // SafeArrayCreate takes rgsabound[0..dims-1] in dimension order 1..dims;
+            // Win32 SAFEARRAY stores them reversed (rightmost dimension at index 0).
+            for (i, dims) {
+                let bi = dims - 1 - i;
+                wr32(psa + bo + (unsigned long)bi * 8, rd32(rgsb + (unsigned long)i * 8));
+                wr32(psa + bo + (unsigned long)bi * 8 + 4, rd32(rgsb + (unsigned long)i * 8 + 4));
+            }
+            if (sa_alloc_data(psa) != 0) { heap_free(psa - 16); return 0; }
+            return psa;
+        });
     }
-    for (nm in ["SafeArrayDestroy", "#16", "SafeArrayLock", "#21", "SafeArrayUnlock", "#22", "SafeArrayUnaccessData", "#24", "SafeArrayAllocData", "#37", "SafeArrayDestroyDescriptor", "#38", "SafeArrayDestroyData", "#39"]) {
-        api(oa, nm, 1, fn (): unsigned long { return 0; });
+    for (nm in ["SafeArrayCreateVector", "#411"]) {
+        api(oa, nm, 3, fn (): unsigned long {
+            let vt = arg32(0) & 0xffff;
+            let lb = arg32(1);
+            let ce = arg32(2);
+            let psa = sa_alloc_desc(vt, 1);
+            if (psa == 0) return 0;
+            let bo = sa_bounds_off();
+            wr32(psa + bo, ce);
+            wr32(psa + bo + 4, lb);
+            if (sa_alloc_data(psa) != 0) { heap_free(psa - 16); return 0; }
+            return psa;
+        });
     }
-    for (nm in ["SafeArrayGetDim", "#17"]) { api(oa, nm, 1, fn (): unsigned long { return 1; }); }
-    for (nm in ["SafeArrayGetElemsize", "#18"]) { api(oa, nm, 1, fn (): unsigned long { return 4; }); }
+    for (nm in ["SafeArrayDestroy", "#16"]) {
+        api(oa, nm, 1, fn (): unsigned long { sa_destroy(arg(0)); return 0; });
+    }
+    for (nm in ["SafeArrayDestroyData", "#39"]) {
+        api(oa, nm, 1, fn (): unsigned long { sa_destroy_data(arg(0)); return 0; });
+    }
+    for (nm in ["SafeArrayDestroyDescriptor", "#38"]) {
+        api(oa, nm, 1, fn (): unsigned long { if (arg(0) != 0) heap_free(arg(0) - 16); return 0; });
+    }
+    for (nm in ["SafeArrayAllocData", "#37"]) {
+        api(oa, nm, 1, fn (): unsigned long { return sa_alloc_data(arg(0)); });
+    }
+    for (nm in ["SafeArrayLock", "#21"]) {
+        api(oa, nm, 1, fn (): unsigned long {
+            if (arg(0) != 0) wr32(arg(0) + 8, rd32(arg(0) + 8) + 1);
+            return 0;
+        });
+    }
+    for (nm in ["SafeArrayUnlock", "#22", "SafeArrayUnaccessData", "#24"]) {
+        api(oa, nm, 1, fn (): unsigned long {
+            if (arg(0) != 0) {
+                let c = rd32(arg(0) + 8);
+                if (c > 0) wr32(arg(0) + 8, c - 1);
+            }
+            return 0;
+        });
+    }
+    for (nm in ["SafeArrayGetDim", "#17"]) {
+        api(oa, nm, 1, fn (): unsigned long { return arg(0) != 0 ? (unsigned long)rd16(arg(0)) : 0; });
+    }
+    for (nm in ["SafeArrayGetElemsize", "#18"]) {
+        api(oa, nm, 1, fn (): unsigned long { return arg(0) != 0 ? (unsigned long)rd32(arg(0) + 4) : 0; });
+    }
     for (nm in ["SafeArrayAccessData", "#23"]) {
         api(oa, nm, 2, fn (): unsigned long {
-            if (arg(1) != 0) wrptr(arg(1), heap_alloc(64, true));
+            let psa = arg(0);
+            if (psa == 0 || arg(1) == 0) return 0x80070057;
+            wr32(psa + 8, rd32(psa + 8) + 1);
+            wrptr(arg(1), rdptr(psa + sa_data_off()));
             return 0;
         });
     }
-    for (nm in ["SafeArrayGetUBound", "#19", "SafeArrayGetLBound", "#20"]) {
+    for (nm in ["SafeArrayGetUBound", "#19"]) {
         api(oa, nm, 3, fn (): unsigned long {
-            if (arg(2) != 0) wr32(arg(2), 0);
+            let psa = arg(0);
+            let nd = (int)arg32(1);
+            let out = arg(2);
+            if (psa == 0 || out == 0) return 0x80070057;
+            let dims = (int)rd16(psa);
+            if (nd < 1 || nd > dims) return 0x8002000b;
+            let bi = dims - nd;
+            let bo = sa_bounds_off();
+            let ce = (int)rd32(psa + bo + (unsigned long)bi * 8);
+            let lb = (int)sx32(rd32(psa + bo + (unsigned long)bi * 8 + 4));
+            wr32(out, (unsigned long)(lb + ce - 1) & 0xffffffff);
             return 0;
         });
     }
-    for (nm in ["SafeArrayGetElement", "#25", "SafeArrayPutElement", "#26", "SafeArrayPtrOfIndex", "#148"]) {
-        api(oa, nm, 3, fn (): unsigned long { return 0; });
+    for (nm in ["SafeArrayGetLBound", "#20"]) {
+        api(oa, nm, 3, fn (): unsigned long {
+            let psa = arg(0);
+            let nd = (int)arg32(1);
+            let out = arg(2);
+            if (psa == 0 || out == 0) return 0x80070057;
+            let dims = (int)rd16(psa);
+            if (nd < 1 || nd > dims) return 0x8002000b;
+            let bi = dims - nd;
+            let bo = sa_bounds_off();
+            wr32(out, rd32(psa + bo + (unsigned long)bi * 8 + 4));
+            return 0;
+        });
     }
-    for (nm in ["SafeArrayCopy", "#27", "SafeArrayAllocDescriptor", "#36", "SafeArrayRedim", "#40"]) {
-        api(oa, nm, 2, fn (): unsigned long {
-            if (API_FN == "SafeArrayCopy" || API_FN == "#27" || API_FN == "SafeArrayAllocDescriptor" || API_FN == "#36") {
-                if (arg(1) != 0) wrptr(arg(1), heap_alloc(32, true));
+    for (nm in ["SafeArrayGetElement", "#25"]) {
+        api(oa, nm, 3, fn (): unsigned long {
+            let psa = arg(0);
+            let pv = arg(2);
+            if (psa == 0 || arg(1) == 0 || pv == 0) return 0x80070057;
+            let ep = sa_elem_ptr(psa, arg(1));
+            if (ep == 0) return 0x8002000b;
+            let vt = sa_vt(psa) & 0xfff;
+            if (vt == 13 || vt == 9) {
+                let p = rdptr(ep);
+                sa_com_addref(p);
+                wrptr(pv, p);
+            } else if (vt == 8) {
+                wrptr(pv, sa_bstr_dup(rdptr(ep)));
+            } else {
+                mem_copy(pv, ep, rd32(psa + 4));
             }
+            return 0;
+        });
+    }
+    for (nm in ["SafeArrayPutElement", "#26"]) {
+        api(oa, nm, 3, fn (): unsigned long {
+            let psa = arg(0);
+            let pv = arg(2);
+            if (psa == 0 || arg(1) == 0) return 0x80070057;
+            let ep = sa_elem_ptr(psa, arg(1));
+            if (ep == 0) return 0x8002000b;
+            let vt = sa_vt(psa) & 0xfff;
+            if (vt == 13 || vt == 9) {
+                let oldp = rdptr(ep);
+                sa_com_addref(pv);
+                wrptr(ep, pv);
+                sa_com_release(oldp);
+            } else if (vt == 8) {
+                let oldb = rdptr(ep);
+                wrptr(ep, sa_bstr_dup(pv));
+                if (oldb != 0) heap_free(oldb - 4);
+            } else {
+                if (pv == 0) return 0x80070057;
+                mem_copy(ep, pv, rd32(psa + 4));
+            }
+            return 0;
+        });
+    }
+    for (nm in ["SafeArrayPtrOfIndex", "#148"]) {
+        api(oa, nm, 3, fn (): unsigned long {
+            let psa = arg(0);
+            if (psa == 0 || arg(1) == 0 || arg(2) == 0) return 0x80070057;
+            let ep = sa_elem_ptr(psa, arg(1));
+            if (ep == 0) return 0x8002000b;
+            wrptr(arg(2), ep);
+            return 0;
+        });
+    }
+    for (nm in ["SafeArrayCopy", "#27"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            if (arg(1) == 0) return 0x80070057;
+            let src = arg(0);
+            if (src == 0) { wrptr(arg(1), 0); return 0; }
+            let dst = sa_copy(src);
+            wrptr(arg(1), dst);
+            return dst != 0 ? (unsigned long)0 : (unsigned long)0x8007000e;
+        });
+    }
+    for (nm in ["SafeArrayAllocDescriptor", "#36"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            if (arg(1) == 0) return 0x80070057;
+            let psa = sa_alloc_desc(12, (int)arg32(0));
+            wrptr(arg(1), psa);
+            return psa != 0 ? (unsigned long)0 : (unsigned long)0x8007000e;
+        });
+    }
+    for (nm in ["SafeArrayRedim", "#40"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            let psa = arg(0);
+            let psb = arg(1);
+            if (psa == 0 || psb == 0) return 0x80070057;
+            let old_tot = sa_total_elems(psa);
+            let old_pv = rdptr(psa + sa_data_off());
+            let cb = rd32(psa + 4);
+            let bo = sa_bounds_off();
+            wr32(psa + bo, rd32(psb));
+            wr32(psa + bo + 4, rd32(psb + 4));
+            let new_tot = sa_total_elems(psa);
+            let np = heap_alloc(new_tot * cb > 0 ? new_tot * cb : (unsigned long)16, true);
+            if (np == 0) return 0x8007000e;
+            let cp = old_tot < new_tot ? old_tot : new_tot;
+            if (old_pv != 0 && cp > 0) mem_copy(np, old_pv, cp * cb);
+            if (old_pv != 0) heap_free(old_pv);
+            wrptr(psa + sa_data_off(), np);
             return 0;
         });
     }
@@ -1579,7 +2064,8 @@ fn reg_comctl32() {
     }
     for (nm in ["SafeArrayGetVartype", "#77"]) {
         api(oa, nm, 2, fn (): unsigned long {
-            if (arg(1) != 0) wr16(arg(1), 12);
+            if (arg(0) == 0 || arg(1) == 0) return 0x80070057;
+            wr16(arg(1), sa_vt(arg(0)));
             return 0;
         });
     }
@@ -2087,6 +2573,32 @@ fn reg_ribbon_support() {
     });
 }
 
+fn reg_comdlg32() {
+    let cd = "comdlg32";
+    for (nm in ["ChooseColorA", "ChooseColorW", "ChooseFontA", "ChooseFontW",
+                "GetOpenFileNameA", "GetOpenFileNameW", "GetSaveFileNameA", "GetSaveFileNameW",
+                "PrintDlgA", "PrintDlgW", "PageSetupDlgA", "PageSetupDlgW",
+                "FindTextA", "FindTextW", "ReplaceTextA", "ReplaceTextW"]) {
+        api(cd, nm, 1, fn (): unsigned long { return 0; });
+    }
+    for (nm in ["GetFileTitleA", "GetFileTitleW"]) {
+        api_p(cd, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let s = arg_tstr(0, API_P == 1);
+            let p1 = s.last_index_of("\\");
+            let p2 = s.last_index_of("/");
+            let p = p1 > p2 ? p1 : p2;
+            let t = p >= 0 ? s.substring(p + 1, -1) : s;
+            let buf = arg(1);
+            let n = (int)arg32(2);
+            if (buf == 0 || n <= 0) return (unsigned long)(len(t) + 1);
+            if (len(t) >= n) t = t.substring(0, n - 1);
+            if (API_P == 1) write_wstr(buf, t); else write_cstr(buf, t);
+            return 0;
+        });
+    }
+    api(cd, "CommDlgExtendedError", 0, fn (): unsigned long { return 0; });
+}
+
 fn reg_misc() {
     HSTREAMS.clear();
     reg_reset();
@@ -2098,6 +2610,7 @@ fn reg_misc() {
     reg_comctl32();
     reg_winmm();
     reg_ribbon_support();
+    reg_comdlg32();
     let k = "kernel32";
     for (nm in ["OpenFileMappingA", "OpenFileMappingW"]) {
         api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {

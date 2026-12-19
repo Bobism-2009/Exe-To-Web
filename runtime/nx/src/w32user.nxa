@@ -454,6 +454,142 @@ fn stretch_dibits(hdc: unsigned long, dx: int, dy: int, dw: int, dh: int, sx: in
     return (unsigned long)(sh < 0 ? 0 - sh : sh);
 }
 
+let ICONS: map[unsigned long]unsigned long;
+let NEXT_ICON: unsigned long = 0x60200;
+let DC_SAVED: map[unsigned long][]GDC;
+
+fn load_icon_resource(inst: unsigned long, name: unsigned long, wide: bool, req_w: int, req_h: int): unsigned long {
+    let mi = resource_module_of(inst == 0 ? MODS[ENTRY_MOD].base : inst);
+    let r = find_resource(mi, 14, name, 0, wide);
+    if (r == 0) return 0x60000 + (name & 0xffff);
+    let grp = resource_data(mi, r);
+    let cnt = (int)rd16(grp + 4);
+    if (cnt <= 0 || cnt > 64) return 0x60000 + (name & 0xffff);
+    let want = req_w > 0 ? req_w : (req_h > 0 ? req_h : 32);
+    let best_id: unsigned long = 0;
+    let best_score = -1000000;
+    for (i, cnt) {
+        let e = grp + 6 + (unsigned long)(i * 14);
+        let ew = (int)rd8(e);
+        if (ew == 0) ew = 256;
+        let ebpp = (int)rd16(e + 6);
+        let eid = (unsigned long)rd16(e + 12);
+        let diff = ew - want;
+        if (diff < 0) diff = 0 - diff;
+        let sc = (ebpp >= 32 ? 200 : ebpp) - diff * 10 - (ew >= 128 ? 500 : 0);
+        if (sc > best_score) {
+            best_score = sc;
+            best_id = eid;
+        }
+    }
+    if (best_id == 0) return 0x60000 + (name & 0xffff);
+    let ir = find_resource(mi, 3, best_id, 0, true);
+    if (ir == 0) return 0x60000 + (name & 0xffff);
+    let data = resource_data(mi, ir);
+    // Skip PNG-compressed Vista icons (256x256); DIBs start with biSize (40)
+    let hsize = (unsigned long)rd32(data);
+    if (hsize < 40 || hsize > 124) return 0x60000 + (name & 0xffff);
+    let w = (int)sx32((unsigned long)rd32(data + 4));
+    let raw_h = (int)sx32((unsigned long)rd32(data + 8));
+    let h = (raw_h < 0 ? 0 - raw_h : raw_h) / 2;
+    let bpp = (int)rd16(data + 14);
+    if (w <= 0 || h <= 0 || w > 256 || h > 256) return 0x60000 + (name & 0xffff);
+    let ncolors = (int)rd32(data + 32);
+    if (ncolors == 0 && bpp <= 8) ncolors = 1 << bpp;
+    let pal = data + hsize;
+    let xor_bits = pal + (unsigned long)(ncolors * 4);
+    let xor_stride = dib_stride(w, bpp);
+    let and_bits = xor_bits + (unsigned long)(xor_stride * h);
+    let and_stride = ((w + 31) / 32) * 4;
+    let bmp = new_bitmap(w, h, 32);
+    let has_alpha = false;
+    if (bpp == 32) {
+        for (y, h) {
+            let sy = h - 1 - y;
+            let row = xor_bits + (unsigned long)(sy * xor_stride);
+            for (x, w) {
+                let c = rd32(row + (unsigned long)(x * 4));
+                if ((c & 0xff000000) != 0) has_alpha = true;
+                GOBJS[bmp].px[y * w + x] = (int)c;
+            }
+        }
+    } else {
+        for (y, h) {
+            let sy = h - 1 - y;
+            let row = xor_bits + (unsigned long)(sy * xor_stride);
+            for (x, w) {
+                let rgb: unsigned int = 0;
+                if (bpp == 24) {
+                    let p = row + (unsigned long)(x * 3);
+                    rgb = rd8(p) | (rd8(p + 1) << 8) | (rd8(p + 2) << 16);
+                } else if (bpp == 8) {
+                    let idx = (int)rd8(row + (unsigned long)x);
+                    rgb = idx < ncolors ? (rd32(pal + (unsigned long)(idx * 4)) & 0xffffff) : 0;
+                } else if (bpp == 4) {
+                    let bv = (int)rd8(row + (unsigned long)(x / 2));
+                    let idx = (x & 1) == 0 ? ((bv >> 4) & 0xf) : (bv & 0xf);
+                    rgb = idx < ncolors ? (rd32(pal + (unsigned long)(idx * 4)) & 0xffffff) : 0;
+                } else if (bpp == 1) {
+                    let bv = (int)rd8(row + (unsigned long)(x / 8));
+                    let idx = (bv >> (7 - (x & 7))) & 1;
+                    rgb = idx < ncolors ? (rd32(pal + (unsigned long)(idx * 4)) & 0xffffff) : (idx != 0 ? 0xffffff : 0);
+                }
+                GOBJS[bmp].px[y * w + x] = (int)(0xff000000 | rgb);
+            }
+        }
+    }
+    if (!has_alpha) {
+        for (y, h) {
+            let sy = h - 1 - y;
+            let mrow = and_bits + (unsigned long)(sy * and_stride);
+            for (x, w) {
+                let mb = (int)rd8(mrow + (unsigned long)(x / 8));
+                let transp = ((mb >> (7 - (x & 7))) & 1) != 0;
+                let rgb = (unsigned int)GOBJS[bmp].px[y * w + x] & 0xffffff;
+                GOBJS[bmp].px[y * w + x] = (int)((transp ? (unsigned int)0 : (unsigned int)0xff000000) | rgb);
+            }
+        }
+    }
+    let ih = NEXT_ICON;
+    NEXT_ICON += 2;
+    ICONS[ih] = bmp;
+    return ih;
+}
+
+fn draw_icon_dc(hdc: unsigned long, dx: int, dy: int, hicon: unsigned long, cx: int, cy: int): unsigned long {
+    if (!ICONS.has(hicon)) return 1;
+    let bmp = ICONS[hicon];
+    if (!GOBJS.has(bmp) || !dc_target(hdc)) return 1;
+    let b = GOBJS[bmp];
+    let dw = cx > 0 ? cx : b.w;
+    let dh = cy > 0 ? cy : b.h;
+    for (y, dh) {
+        let sy = (y * b.h) / dh;
+        if (sy >= b.h) sy = b.h - 1;
+        for (x, dw) {
+            let sx = (x * b.w) / dw;
+            if (sx >= b.w) sx = b.w - 1;
+            let sc = b.px[sy * b.w + sx];
+            let sa = (sc >> 24) & 0xff;
+            if (sa == 0) continue;
+            let tx = T_OX + dx + x;
+            let ty = T_OY + dy + y;
+            if (sa >= 255) {
+                tpx_set(tx, ty, sc & 0xffffff);
+            } else {
+                let dc = tpx_get(tx, ty);
+                let inv = 255 - sa;
+                let r = (((sc >> 16) & 0xff) * sa + ((dc >> 16) & 0xff) * inv) / 255;
+                let g = (((sc >> 8) & 0xff) * sa + ((dc >> 8) & 0xff) * inv) / 255;
+                let bl = ((sc & 0xff) * sa + (dc & 0xff) * inv) / 255;
+                tpx_set(tx, ty, (r << 16) | (g << 8) | bl);
+            }
+        }
+    }
+    dc_done();
+    return 1;
+}
+
 fn load_bitmap_resource(inst: unsigned long, name: unsigned long, wide: bool): unsigned long {
     let mi = resource_module_of(inst == 0 ? MODS[ENTRY_MOD].base : inst);
     let r = find_resource(mi, 2, name, 0, wide);
@@ -530,9 +666,39 @@ fn get_message_impl(remove_flag: bool, blocking: bool): unsigned long {
     let hwnd = arg(1);
     let lo = arg32(2);
     let hi = arg32(3);
-    if (next_message(p, hwnd, lo, hi, remove_flag)) {
+    while (next_message(p, hwnd, lo, hi, remove_flag)) {
         PEEK_EMPTY_N = 0;
         let m = (unsigned long)rd32(p + ptr_size());
+        let swallowed = false;
+        if (hook_has(7) && ((m >= 0x200 && m <= 0x20a) || (m >= 0xa0 && m <= 0xa9))) {
+            let ps = ptr_size();
+            let mh = rdptr(p);
+            let pt_off = ps * 4 + 4;
+            let mhs = heap_alloc(32, true);
+            if (mhs != 0) {
+                wr32(mhs, rd32(p + pt_off));
+                wr32(mhs + 4, rd32(p + pt_off + 4));
+                wrptr(mhs + 8, mh);
+                wr32(mhs + 8 + ps, 1); // HTCLIENT
+                wrptr(mhs + 8 + ps + 4, 0);
+                if (hook_fire(7, remove_flag ? (unsigned long)0 : (unsigned long)3, m, mhs) != 0) {
+                    swallowed = true;
+                }
+                heap_free(mhs);
+            }
+        }
+        if (!swallowed && hook_has(2) && (m == 0x100 || m == 0x101 || m == 0x104 || m == 0x105)) {
+            let ps = ptr_size();
+            if (hook_fire(2, remove_flag ? (unsigned long)0 : (unsigned long)3, rdptr(p + ps * 2), rdptr(p + ps * 3)) != 0) {
+                swallowed = true;
+            }
+        }
+        if (swallowed && remove_flag) {
+            continue;
+        }
+        if (hook_has(3)) {
+            hook_fire(3, 0, remove_flag ? (unsigned long)1 : (unsigned long)0, p);
+        }
         if (!blocking) return 1;
         return m == 0x12 ? (unsigned long)0 : (unsigned long)1;
     }
@@ -709,8 +875,19 @@ fn reg_user32() {
     });
     api(u, "IsWindow", 1, fn (): unsigned long { return win_alive(arg(0)) ? (unsigned long)1 : (unsigned long)0; });
     api(u, "IsWindowVisible", 1, fn (): unsigned long { return win_alive(arg(0)) && WINS[arg(0)].visible ? (unsigned long)1 : (unsigned long)0; });
-    api(u, "IsWindowEnabled", 1, fn (): unsigned long { return 1; });
-    api(u, "EnableWindow", 2, fn (): unsigned long { return 0; });
+    api(u, "IsWindowEnabled", 1, fn (): unsigned long {
+        if (!win_alive(arg(0))) return 0;
+        return (WINS[arg(0)].style & 0x08000000) == 0 ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(u, "EnableWindow", 2, fn (): unsigned long {
+        let h = arg(0);
+        if (!win_alive(h)) return 0;
+        let was_dis = (WINS[h].style & 0x08000000) != 0 ? (unsigned long)1 : (unsigned long)0;
+        if (arg32(1) != 0) WINS[h].style = WINS[h].style & ~((unsigned long)0x08000000);
+        else WINS[h].style = WINS[h].style | 0x08000000;
+        send_msg(h, 0x0a, arg32(1) != 0 ? (unsigned long)1 : (unsigned long)0, 0);
+        return was_dis;
+    });
     api(u, "IsIconic", 1, fn (): unsigned long { return 0; });
     api(u, "IsZoomed", 1, fn (): unsigned long { return 0; });
     api(u, "IsChild", 2, fn (): unsigned long {
@@ -1019,7 +1196,9 @@ fn reg_user32() {
     for (nm in ["SetPropA", "SetPropW", "GetPropA", "GetPropW", "RemovePropA", "RemovePropW"]) {
         let n = nm.starts_with("Set") ? 3 : 2;
         api_p(u, nm, n, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
-            let key = (string)(long)arg(0) + "|" + (arg(1) < 0x10000 ? "#" + (string)(long)arg(1) : (API_P == 1 ? read_wstr(arg(1), 256) : read_cstr(arg(1), 256)));
+            let p1 = arg(1);
+            let atom: unsigned long = p1 < 0x10000 ? p1 : atom_intern(API_P == 1 ? read_wstr(p1, 256) : read_cstr(p1, 256));
+            let key = (string)(long)arg(0) + "|#" + (string)(long)atom;
             if (API_FN.starts_with("Set")) {
                 WIN_PROPS[key] = arg(2);
                 return 1;
@@ -1149,20 +1328,25 @@ fn reg_user32() {
     for (nm in ["DispatchMessageA", "DispatchMessageW"]) {
         api(u, nm, 1, fn (): unsigned long { return dispatch_message(arg(0)); });
     }
-    for (nm in ["IsDialogMessageA", "IsDialogMessageW", "TranslateAcceleratorA", "TranslateAcceleratorW", "TranslateMDISysAccel"]) {
-        let n = nm.starts_with("IsDialog") ? 2 : (nm == "TranslateMDISysAccel" ? 2 : 3);
+    for (nm in ["IsDialogMessageA", "IsDialogMessageW"]) {
+        api(u, nm, 2, fn (): unsigned long { return is_dialog_message(arg(0), arg(1)); });
+    }
+    for (nm in ["TranslateAcceleratorA", "TranslateAcceleratorW", "TranslateMDISysAccel"]) {
+        let n = nm == "TranslateMDISysAccel" ? 2 : 3;
         api(u, nm, n, fn (): unsigned long { return 0; });
     }
     for (nm in ["RegisterWindowMessageA", "RegisterWindowMessageW"]) {
-        api(u, nm, 1, fn (): unsigned long {
-            NEXT_ATOM += 1;
-            return NEXT_ATOM;
+        api_p(u, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let s = arg_tstr(0, API_P == 1);
+            if (len(s) == 0) return 0;
+            return atom_intern("msg:" + lower(s));
         });
     }
     for (nm in ["RegisterClipboardFormatA", "RegisterClipboardFormatW"]) {
-        api(u, nm, 1, fn (): unsigned long {
-            NEXT_ATOM += 1;
-            return NEXT_ATOM;
+        api_p(u, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let s = arg_tstr(0, API_P == 1);
+            if (len(s) == 0) return 0;
+            return atom_intern("cf:" + lower(s));
         });
     }
     for (nm in ["GetClipboardFormatNameA", "GetClipboardFormatNameW"]) {
@@ -1195,7 +1379,7 @@ fn reg_user32() {
     api(u, "NotifyWinEvent", 4, fn (): unsigned long { return 0; });
     api(u, "SetMenuItemBitmaps", 5, fn (): unsigned long { return 1; });
     api(u, "GetMenuCheckMarkDimensions", 0, fn (): unsigned long { return 0x000d000d; });
-    api(u, "CheckRadioButton", 4, fn (): unsigned long { return 1; });
+    api(u, "CheckRadioButton", 4, fn (): unsigned long { return check_radio_button(arg(0), arg32(1), arg32(2), arg32(3)); });
     api(u, "DefFrameProcA", 5, fn (): unsigned long { return def_window_proc(arg(0), arg32(2), arg(3), arg(4), false); });
     api(u, "DefFrameProcW", 5, fn (): unsigned long { return def_window_proc(arg(0), arg32(2), arg(3), arg(4), true); });
     api(u, "DefMDIChildProcA", 4, fn (): unsigned long { return def_window_proc(arg(0), arg32(1), arg(2), arg(3), false); });
@@ -1206,8 +1390,13 @@ fn reg_user32() {
     api(u, "WinHelpW", 4, fn (): unsigned long { return 1; });
     api(u, "InSendMessage", 0, fn (): unsigned long { return 0; });
     api(u, "ReplyMessage", 1, fn (): unsigned long { return 0; });
-    api(u, "GetMessageTime", 0, fn (): unsigned long { return (unsigned long)(long)(now_ms() - START_MS); });
-    api(u, "GetMessagePos", 0, fn (): unsigned long { return ((unsigned long)MOUSE_X & 0xffff) | (((unsigned long)MOUSE_Y & 0xffff) << 16); });
+    api(u, "GetMessageTime", 0, fn (): unsigned long { return (unsigned long)(long)(game_ms() + 1000000.0) & 0xffffffff; });
+    api(u, "GetMessagePos", 0, fn (): unsigned long {
+        let sx = 0;
+        let sy = 0;
+        if (win_alive(MAIN_HWND)) screen_origin(MAIN_HWND, &sx, &sy);
+        return ((unsigned long)(MOUSE_X + sx) & 0xffff) | (((unsigned long)(MOUSE_Y + sy) & 0xffff) << 16);
+    });
     api(u, "GetMessageExtraInfo", 0, fn (): unsigned long { return 0; });
     api(u, "SetTimer", 4, fn (): unsigned long {
         let h = arg(0);
@@ -1327,8 +1516,74 @@ fn reg_user32() {
         return 1;
     });
     api(u, "WindowFromDC", 1, fn (): unsigned long { return DCS.has(arg(0)) ? DCS[arg(0)].hwnd : (unsigned long)0; });
-    api(u, "WindowFromPoint", 2, fn (): unsigned long { return MAIN_HWND; });
-    api(u, "ChildWindowFromPoint", 3, fn (): unsigned long { return arg(0); });
+    api(u, "WindowFromPoint", PE64 ? 1 : 2, fn (): unsigned long {
+        let sx = PE64 ? (int)sx32(arg(0) & 0xffffffff) : (int)sx32(arg(0));
+        let sy = PE64 ? (int)sx32((arg(0) >> 32) & 0xffffffff) : (int)sx32(arg(1));
+        return window_from_point(sx, sy);
+    });
+    api(u, "ChildWindowFromPoint", PE64 ? 2 : 3, fn (): unsigned long {
+        let p = arg(0);
+        if (!win_alive(p)) return 0;
+        let lx = PE64 ? (int)sx32(arg(1) & 0xffffffff) : (int)sx32(arg(1));
+        let ly = PE64 ? (int)sx32((arg(1) >> 32) & 0xffffffff) : (int)sx32(arg(2));
+        let px = 0;
+        let py = 0;
+        screen_origin(p, &px, &py);
+        let sx = px + lx;
+        let sy = py + ly;
+        let hit = p;
+        for (c in WIN_ORDER) {
+            if (!win_alive(c) || !is_child(WINS[c]) || WINS[c].parent != p) continue;
+            let cx = 0;
+            let cy = 0;
+            screen_origin(c, &cx, &cy);
+            if (sx >= cx && sy >= cy && sx < cx + client_w(WINS[c]) && sy < cy + client_h(WINS[c])) hit = c;
+        }
+        return hit;
+    });
+    api(u, "ChildWindowFromPointEx", PE64 ? 3 : 4, fn (): unsigned long {
+        let p = arg(0);
+        if (!win_alive(p)) return 0;
+        let lx = PE64 ? (int)sx32(arg(1) & 0xffffffff) : (int)sx32(arg(1));
+        let ly = PE64 ? (int)sx32((arg(1) >> 32) & 0xffffffff) : (int)sx32(arg(2));
+        let fl = PE64 ? arg32(2) : arg32(3);
+        let px = 0;
+        let py = 0;
+        screen_origin(p, &px, &py);
+        let sx = px + lx;
+        let sy = py + ly;
+        let hit = p;
+        for (c in WIN_ORDER) {
+            if (!win_alive(c) || !is_child(WINS[c]) || WINS[c].parent != p) continue;
+            if ((fl & 1) != 0 && !WINS[c].visible) continue;
+            if ((fl & 2) != 0 && (WINS[c].style & 0x08000000) != 0) continue;
+            let cx = 0;
+            let cy = 0;
+            screen_origin(c, &cx, &cy);
+            if (sx >= cx && sy >= cy && sx < cx + client_w(WINS[c]) && sy < cy + client_h(WINS[c])) hit = c;
+        }
+        return hit;
+    });
+    api(u, "RealChildWindowFromPoint", PE64 ? 2 : 3, fn (): unsigned long {
+        let p = arg(0);
+        if (!win_alive(p)) return 0;
+        let lx = PE64 ? (int)sx32(arg(1) & 0xffffffff) : (int)sx32(arg(1));
+        let ly = PE64 ? (int)sx32((arg(1) >> 32) & 0xffffffff) : (int)sx32(arg(2));
+        let px = 0;
+        let py = 0;
+        screen_origin(p, &px, &py);
+        let sx = px + lx;
+        let sy = py + ly;
+        let hit = p;
+        for (c in WIN_ORDER) {
+            if (!win_alive(c) || !is_child(WINS[c]) || WINS[c].parent != p || !WINS[c].visible) continue;
+            let cx = 0;
+            let cy = 0;
+            screen_origin(c, &cx, &cy);
+            if (sx >= cx && sy >= cy && sx < cx + client_w(WINS[c]) && sy < cy + client_h(WINS[c])) hit = c;
+        }
+        return hit;
+    });
     for (nm in ["DrawTextA", "DrawTextW", "DrawTextExA", "DrawTextExW"]) {
         let ex = nm.index_of("Ex") >= 0;
         api_p(u, nm, ex ? 6 : 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
@@ -1343,7 +1598,9 @@ fn reg_user32() {
         let r = 0;
         let b = 0;
         read_rect(arg(1), &l, &t, &r, &b);
-        fill_rect_dc(arg(0), l, t, r, b, brush_color(arg(2)));
+        let br = arg(2);
+        let c = (len(STOCK) > 18 && br == STOCK[18] && DCS.has(arg(0))) ? DCS[arg(0)].dc_brush : brush_color(br);
+        fill_rect_dc(arg(0), l, t, r, b, c);
         return 1;
     });
     api(u, "FrameRect", 3, fn (): unsigned long {
@@ -1352,7 +1609,8 @@ fn reg_user32() {
         let r = 0;
         let b = 0;
         read_rect(arg(1), &l, &t, &r, &b);
-        let c = brush_color(arg(2));
+        let br = arg(2);
+        let c = (len(STOCK) > 18 && br == STOCK[18] && DCS.has(arg(0))) ? DCS[arg(0)].dc_brush : brush_color(br);
         fill_rect_dc(arg(0), l, t, r, t + 1, c);
         fill_rect_dc(arg(0), l, b - 1, r, b, c);
         fill_rect_dc(arg(0), l, t, l + 1, b, c);
@@ -1384,8 +1642,12 @@ fn reg_user32() {
         fill_rect_dc(arg(0), r - 1, t, r, b, 0x696969);
         return 1;
     });
-    api(u, "DrawIcon", 4, fn (): unsigned long { return 1; });
-    api(u, "DrawIconEx", 9, fn (): unsigned long { return 1; });
+    api(u, "DrawIcon", 4, fn (): unsigned long {
+        return draw_icon_dc(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), arg(3), 0, 0);
+    });
+    api(u, "DrawIconEx", 9, fn (): unsigned long {
+        return draw_icon_dc(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), arg(3), (int)sx32(arg(4)), (int)sx32(arg(5)));
+    });
     api(u, "GetSysColor", 1, fn (): unsigned long { return colorref_of_rgb(sys_color((int)arg32(0))); });
     api(u, "GetSysColorBrush", 1, fn (): unsigned long { return arg(0) + 1; });
     api(u, "GetSystemMetrics", 1, fn (): unsigned long {
@@ -1398,17 +1660,26 @@ fn reg_user32() {
         return v;
     });
     for (nm in ["SystemParametersInfoA", "SystemParametersInfoW"]) {
-        api(u, nm, 4, fn (): unsigned long {
+        api_p(u, nm, 4, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
             let act = arg32(0);
+            let wide = API_P == 1;
             if (act == 0x30 && arg(2) != 0) write_rect(arg(2), 0, 0, SCREEN_W, SCREEN_H - 40);
             else if (act == 0x42 && arg(2) != 0) {
                 wr32(arg(2) + 4, 0);
                 wrptr(arg(2) + 8, 0);
-            } else if (act == 0x2000 + 0x12 || act == 0x200e) {
+            } else if (act == 0x2000 + 0x12 || act == 0x200e || act == 0x1002 || act == 0x1004 || act == 0x1012 || act == 0x1024 || act == 0x1042) {
                 if (arg(2) != 0) wr32(arg(2), 0);
+            } else if (act == 0x100a || act == 0x1022) {
+                if (arg(2) != 0) wr32(arg(2), 1);
+            } else if (act == 0x66 && arg(2) != 0) {
+                wr32(arg(2), 400);
+            } else if (act == 0x68 && arg(2) != 0) {
+                wr32(arg(2), 3);
+            } else if (act == 0x6a && arg(2) != 0) {
+                wr32(arg(2), 200);
             } else if (act == 0x29 && arg(2) != 0) {
                 let sz = (unsigned long)rd32(arg(2));
-                if (sz == 0) sz = 340;
+                if (sz == 0) sz = wide ? (unsigned long)504 : (unsigned long)344;
                 mem_fill(arg(2), 0, sz);
                 wr32(arg(2), sz);
                 wr32(arg(2) + 4, 1);
@@ -1416,21 +1687,46 @@ fn reg_user32() {
                 wr32(arg(2) + 12, 17);
                 wr32(arg(2) + 16, 22);
                 wr32(arg(2) + 20, 22);
+                let lfsz: unsigned long = wide ? 92 : 60;
+                let offs = [24, 24 + (int)lfsz + 8, 24 + (int)lfsz * 2 + 16, 24 + (int)lfsz * 3 + 16, 24 + (int)lfsz * 4 + 16];
+                for (fo in offs) {
+                    let f = arg(2) + (unsigned long)fo;
+                    if ((unsigned long)fo + lfsz <= sz) {
+                        wr32(f, 0xfffffff4); // -12
+                        wr32(f + 16, 400);
+                        wr8(f + 23, 1);
+                        if (wide) write_wstr(f + 28, "Segoe UI");
+                        else write_cstr(f + 28, "Segoe UI");
+                    }
+                }
+                if (wide && sz >= 504) wr32(arg(2) + 500, 4);
+                else if (!wide && sz >= 344) wr32(arg(2) + 340, 4);
             } else if (act == 0x1f && arg(2) != 0) {
-                mem_fill(arg(2), 0, API_FN.ends_with("W") ? (unsigned long)92 : (unsigned long)60);
-                wr32(arg(2), 0xfffffff0);
+                let lfsz: unsigned long = wide ? 92 : 60;
+                mem_fill(arg(2), 0, lfsz);
+                wr32(arg(2), 0xfffffff4);
+                wr32(arg(2) + 16, 400);
+                wr8(arg(2) + 23, 1);
+                if (wide) write_wstr(arg(2) + 28, "Segoe UI");
+                else write_cstr(arg(2) + 28, "Segoe UI");
             } else if (arg(2) != 0 && arg32(1) == 0 && (act & 0xff) < 0x80 && (act == 0x0a || act == 0x5f || act == 0x21 || act == 0x67)) {
                 wr32(arg(2), 0);
             }
             return 1;
         });
     }
-    for (nm in ["LoadCursorA", "LoadCursorW", "LoadIconA", "LoadIconW"]) {
+    for (nm in ["LoadCursorA", "LoadCursorW"]) {
         api(u, nm, 2, fn (): unsigned long { return 0x60000 + (arg(1) & 0xffff); });
+    }
+    for (nm in ["LoadIconA", "LoadIconW"]) {
+        api_p(u, nm, 2, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            return load_icon_resource(arg(0), arg(1), API_P == 1, 32, 32);
+        });
     }
     for (nm in ["LoadImageA", "LoadImageW"]) {
         api_p(u, nm, 6, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
             let typ = arg32(2);
+            if (typ == 1) return load_icon_resource(arg(0), arg(1), API_P == 1, (int)sx32(arg(3)), (int)sx32(arg(4)));
             if (typ != 0) return 0x60000 + (arg(1) & 0xffff);
             if ((arg32(5) & 0x10) != 0) return load_bitmap_file(arg_text(1, API_P == 1));
             return load_bitmap_resource(arg(0), arg(1), API_P == 1);
@@ -1510,6 +1806,9 @@ fn reg_user32() {
     });
     api(u, "GetKeyboardState", 1, fn (): unsigned long {
         for (i, 256) wr8(arg(0) + (unsigned long)i, KEYS[i] != 0 ? (unsigned long)0x80 : (unsigned long)0);
+        if (KEYS[0x10] != 0) wr8(arg(0) + 0xa0, 0x80);
+        if (KEYS[0x11] != 0) wr8(arg(0) + 0xa2, 0x80);
+        if (KEYS[0x12] != 0) wr8(arg(0) + 0xa4, 0x80);
         return 1;
     });
     api(u, "SetKeyboardState", 1, fn (): unsigned long { return 1; });
@@ -1706,10 +2005,22 @@ fn reg_user32() {
             return 2;
         });
     }
-    for (nm in ["CreateDialogParamA", "CreateDialogParamW", "CreateDialogIndirectParamA", "CreateDialogIndirectParamW"]) {
-        api(u, nm, 5, fn (): unsigned long { return 0; });
+    for (nm in ["CreateDialogParamA", "CreateDialogParamW"]) {
+        api_p(u, nm, 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let mi = resource_module_of(arg(0));
+            if (mi < 0) mi = 0;
+            let hr = find_resource(mi, 5, arg(1), 0, API_P == 1);
+            if (hr == 0) return 0;
+            let tmpl = resource_data(mi, hr);
+            return create_dialog_indirect(arg(0), tmpl, arg(2), arg(3), arg(4), API_P == 1);
+        });
     }
-    api(u, "EndDialog", 2, fn (): unsigned long { return 1; });
+    for (nm in ["CreateDialogIndirectParamA", "CreateDialogIndirectParamW"]) {
+        api_p(u, nm, 5, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            return create_dialog_indirect(arg(0), arg(1), arg(2), arg(3), arg(4), API_P == 1);
+        });
+    }
+    api(u, "EndDialog", 2, fn (): unsigned long { return end_dialog(arg(0), arg(1)); });
     for (nm in ["SetDlgItemTextA", "SetDlgItemTextW"]) {
         api_p(u, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
             for (c in WIN_ORDER) {
@@ -1729,12 +2040,72 @@ fn reg_user32() {
             return 0;
         });
     }
-    api(u, "SetDlgItemInt", 4, fn (): unsigned long { return 1; });
-    api(u, "GetDlgItemInt", 4, fn (): unsigned long { return 0; });
-    api(u, "CheckDlgButton", 3, fn (): unsigned long { return 1; });
-    api(u, "IsDlgButtonChecked", 2, fn (): unsigned long { return 0; });
+    api(u, "SetDlgItemInt", 4, fn (): unsigned long {
+        let s = arg32(3) != 0 ? (string)(long)sx32(arg(2)) : (string)arg32(2);
+        for (c in WIN_ORDER) {
+            if (win_alive(c) && WINS[c].parent == arg(0) && WINS[c].id == arg32(1)) {
+                window_text_set(c, s);
+                return 1;
+            }
+        }
+        return 0;
+    });
+    api(u, "GetDlgItemInt", 4, fn (): unsigned long {
+        let p_ok = arg(2);
+        let is_signed = arg32(3) != 0;
+        for (c in WIN_ORDER) {
+            if (win_alive(c) && WINS[c].parent == arg(0) && WINS[c].id == arg32(1)) {
+                let t = trim(WINS[c].title);
+                if (len(t) == 0) {
+                    if (p_ok != 0) wr32(p_ok, 0);
+                    return 0;
+                }
+                let neg = false;
+                let idx = 0;
+                if (t[0] == '-' && is_signed) { neg = true; idx = 1; }
+                else if (t[0] == '+') { idx = 1; }
+                let val: long = 0;
+                let ok = idx < len(t);
+                while (idx < len(t)) {
+                    let ch = t[idx];
+                    if (ch < '0' || ch > '9') { ok = false; break; }
+                    val = val * 10 + (long)(ch - '0');
+                    idx += 1;
+                }
+                if (neg) val = -val;
+                if (p_ok != 0) wr32(p_ok, ok ? (unsigned long)1 : (unsigned long)0);
+                return ok ? (unsigned long)val & 0xffffffff : (unsigned long)0;
+            }
+        }
+        if (p_ok != 0) wr32(p_ok, 0);
+        return 0;
+    });
+    api(u, "CheckDlgButton", 3, fn (): unsigned long {
+        for (c in WIN_ORDER) {
+            if (win_alive(c) && WINS[c].parent == arg(0) && WINS[c].id == arg32(1)) {
+                send_msg(c, 0xf1, arg32(2), 0);
+                return 1;
+            }
+        }
+        return 0;
+    });
+    api(u, "IsDlgButtonChecked", 2, fn (): unsigned long {
+        for (c in WIN_ORDER) {
+            if (win_alive(c) && WINS[c].parent == arg(0) && WINS[c].id == arg32(1)) {
+                return send_msg(c, 0xf0, 0, 0);
+            }
+        }
+        return 0;
+    });
     for (nm in ["SendDlgItemMessageA", "SendDlgItemMessageW"]) {
-        api(u, nm, 5, fn (): unsigned long { return 0; });
+        api(u, nm, 5, fn (): unsigned long {
+            for (c in WIN_ORDER) {
+                if (win_alive(c) && WINS[c].parent == arg(0) && WINS[c].id == arg32(1)) {
+                    return send_msg(c, arg32(2), arg(3), arg(4));
+                }
+            }
+            return 0;
+        });
     }
     api(u, "EnumDisplaySettingsA", 3, fn (): unsigned long { return enum_display(arg32(1), arg(2), false); });
     api(u, "EnumDisplaySettingsW", 3, fn (): unsigned long { return enum_display(arg32(1), arg(2), true); });
@@ -1973,10 +2344,67 @@ fn reg_user32() {
     api(u, "OpenIcon", 1, fn (): unsigned long { return 1; });
     api(u, "CloseWindow", 1, fn (): unsigned long { return 1; });
     api(u, "AnimateWindow", 3, fn (): unsigned long {
-        show_window(arg(0), (arg32(2) & 0x10000) != 0 ? (unsigned long)0 : (unsigned long)5);
+        let fl = arg32(2);
+        let cmd: unsigned long = (fl & 0x10000) != 0 ? (unsigned long)0 : ((fl & 0x20000) != 0 ? (unsigned long)5 : (unsigned long)4);
+        show_window(arg(0), cmd);
         return 1;
     });
-    api(u, "UpdateLayeredWindow", 9, fn (): unsigned long { return 1; });
+    api(u, "UpdateLayeredWindow", 9, fn (): unsigned long {
+        let h = arg(0);
+        if (!win_alive(h)) return 0;
+        let ppt_dst = arg(2);
+        let psize = arg(3);
+        let hdc_src = arg(4);
+        let ppt_src = arg(5);
+        if (ppt_dst != 0) {
+            WINS[h].x = (int)sx32((unsigned long)rd32(ppt_dst));
+            WINS[h].y = (int)sx32((unsigned long)rd32(ppt_dst + 4));
+        }
+        if (psize != 0) {
+            let nw = (int)sx32((unsigned long)rd32(psize));
+            let nh = (int)sx32((unsigned long)rd32(psize + 4));
+            if (nw >= 0) WINS[h].w = nw;
+            if (nh >= 0) WINS[h].h = nh;
+            ensure_surface(h);
+        }
+        if (hdc_src != 0 && DCS.has(hdc_src)) {
+            let sx0 = ppt_src != 0 ? (int)sx32((unsigned long)rd32(ppt_src)) : 0;
+            let sy0 = ppt_src != 0 ? (int)sx32((unsigned long)rd32(ppt_src + 4)) : 0;
+            let pblend = arg(7);
+            let use_src_alpha = pblend != 0 && ((rd32(pblend) >> 24) & 0xff) == 1;
+            let sca = pblend != 0 ? (int)((rd32(pblend) >> 16) & 0xff) : 255;
+            let spx: []int;
+            let sw = 0;
+            let sh = 0;
+            let sox = 0;
+            let soy = 0;
+            if (dc_pixels(hdc_src, &spx, &sw, &sh, &sox, &soy)) {
+                ensure_surface(h);
+                let dw = WINS[h].sw;
+                let dh = WINS[h].sh;
+                if (dw > 0 && dh > 0 && len(WSURF[h]) >= dw * dh) {
+                    let dst = &WSURF[h];
+                    for (py, dh) {
+                        let sy = sy0 + soy + py;
+                        if (sy < 0 || sy >= sh) continue;
+                        for (px, dw) {
+                            let sx = sx0 + sox + px;
+                            if (sx < 0 || sx >= sw) continue;
+                            let c = spx[sy * sw + sx];
+                            if (use_src_alpha) {
+                                let a = (((c >> 24) & 0xff) * sca) / 255;
+                                (*dst)[py * dw + px] = (a << 24) | (c & 0xffffff);
+                            } else {
+                                (*dst)[py * dw + px] = (sca << 24) | (c & 0xffffff);
+                            }
+                        }
+                    }
+                    DISPLAY_DIRTY = true;
+                }
+            }
+        }
+        return 1;
+    });
     api(u, "SetLayeredWindowAttributes", 4, fn (): unsigned long { return 1; });
     api(u, "GetUserObjectInformationW", 5, fn (): unsigned long { return 0; });
     api(u, "GetProcessWindowStation", 0, fn (): unsigned long { return 0x74000; });
@@ -2090,8 +2518,8 @@ fn reg_user32() {
     });
     api(u, "GetTitleBarInfo", 2, fn (): unsigned long { return 0; });
     api(u, "GetComboBoxInfo", 2, fn (): unsigned long { return 0; });
-    api(u, "DefDlgProcA", 4, fn (): unsigned long { return def_window_proc(arg(0), arg32(1), arg(2), arg(3), false); });
-    api(u, "DefDlgProcW", 4, fn (): unsigned long { return def_window_proc(arg(0), arg32(1), arg(2), arg(3), true); });
+    api(u, "DefDlgProcA", 4, fn (): unsigned long { return def_dlg_proc(arg(0), arg32(1), arg(2), arg(3), false); });
+    api(u, "DefDlgProcW", 4, fn (): unsigned long { return def_dlg_proc(arg(0), arg32(1), arg(2), arg(3), true); });
     api(u, "DefFrameProcA", 5, fn (): unsigned long { return def_window_proc(arg(0), arg32(2), arg(3), arg(4), false); });
     api(u, "DefMDIChildProcA", 4, fn (): unsigned long { return def_window_proc(arg(0), arg32(1), arg(2), arg(3), false); });
 }
@@ -2262,11 +2690,40 @@ fn reg_gdi32() {
     }
     api(g, "DeleteDC", 1, fn (): unsigned long {
         DCS.remove(arg(0));
+        DC_SAVED.remove(arg(0));
         return 1;
     });
-    api(g, "SaveDC", 1, fn (): unsigned long { return 1; });
-    api(g, "RestoreDC", 2, fn (): unsigned long { return 1; });
-    api(g, "CreateCompatibleBitmap", 3, fn (): unsigned long { return new_bitmap((int)sx32(arg(1)), (int)sx32(arg(2)), 32); });
+    api(g, "SaveDC", 1, fn (): unsigned long {
+        let hdc = arg(0);
+        if (!DCS.has(hdc)) return 0;
+        if (!DC_SAVED.has(hdc)) {
+            let empty: []GDC;
+            DC_SAVED[hdc] = empty;
+        }
+        DC_SAVED[hdc].push(DCS[hdc]);
+        return (unsigned long)len(DC_SAVED[hdc]);
+    });
+    api(g, "RestoreDC", 2, fn (): unsigned long {
+        let hdc = arg(0);
+        let n = (int)sx32(arg(1));
+        if (!DCS.has(hdc) || !DC_SAVED.has(hdc) || len(DC_SAVED[hdc]) == 0) return 1;
+        let st = &DC_SAVED[hdc];
+        let idx = n < 0 ? len(*st) + n : n - 1;
+        if (idx < 0) idx = 0;
+        if (idx >= len(*st)) return 1;
+        DCS[hdc] = (*st)[idx];
+        while (len(*st) > idx) (*st).pop();
+        return 1;
+    });
+    api(g, "CreateCompatibleBitmap", 3, fn (): unsigned long {
+        let bmp = new_bitmap((int)sx32(arg(1)), (int)sx32(arg(2)), 32);
+        let hdc = arg(0);
+        if (bmp != 0 && DCS.has(hdc) && win_alive(DCS[hdc].hwnd) && WINS[DCS[hdc].hwnd].cls == "netuihwnd") {
+            let n = len(GOBJS[bmp].px);
+            for (i, n) GOBJS[bmp].px[i] = 0xf5f6f7;
+        }
+        return bmp;
+    });
     api(g, "CreateDiscardableBitmap", 3, fn (): unsigned long { return new_bitmap((int)sx32(arg(1)), (int)sx32(arg(2)), 32); });
     api(g, "CreateBitmap", 5, fn (): unsigned long {
         let w = (int)sx32(arg(0));

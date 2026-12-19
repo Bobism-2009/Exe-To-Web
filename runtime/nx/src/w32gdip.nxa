@@ -24,6 +24,7 @@ struct GdipObj {
     wrap: int;
     pts_x: []int;
     pts_y: []int;
+    pts_t: []int;
 }
 
 let GDIP: map[unsigned long]GdipObj;
@@ -94,9 +95,129 @@ fn gdip_put_bm_px(bm: GdipObj, x: int, y: int, argb: unsigned int, replace: bool
     }
 }
 
+fn gdip_is_ident(g: GdipObj): bool {
+    return g.m0 == 1.0 && g.m1 == 0.0 && g.m2 == 0.0 && g.m3 == 1.0 && g.m4 == 0.0 && g.m5 == 0.0;
+}
+
+fn gdip_xf_x(g: GdipObj, x: int, y: int): int {
+    return (int)round((float)x * g.m0 + (float)y * g.m2 + g.m4);
+}
+
+fn gdip_xf_y(g: GdipObj, x: int, y: int): int {
+    return (int)round((float)x * g.m1 + (float)y * g.m3 + g.m5);
+}
+
+fn gdip_mat_mul_into(id: unsigned long, a0: float, a1: float, a2: float, a3: float, a4: float, a5: float, b0: float, b1: float, b2: float, b3: float, b4: float, b5: float) {
+    GDIP[id].m0 = a0 * b0 + a1 * b2;
+    GDIP[id].m1 = a0 * b1 + a1 * b3;
+    GDIP[id].m2 = a2 * b0 + a3 * b2;
+    GDIP[id].m3 = a2 * b1 + a3 * b3;
+    GDIP[id].m4 = a4 * b0 + a5 * b2 + b4;
+    GDIP[id].m5 = a4 * b1 + a5 * b3 + b5;
+}
+
+fn gdip_mat_apply(id: unsigned long, o0: float, o1: float, o2: float, o3: float, o4: float, o5: float, order: int) {
+    if (!GDIP.has(id)) return;
+    let s = GDIP[id];
+    if (order == 1) gdip_mat_mul_into(id, s.m0, s.m1, s.m2, s.m3, s.m4, s.m5, o0, o1, o2, o3, o4, o5);
+    else gdip_mat_mul_into(id, o0, o1, o2, o3, o4, o5, s.m0, s.m1, s.m2, s.m3, s.m4, s.m5);
+}
+
+fn gdip_fill_poly(gr: unsigned long, xs: []int, ys: []int, ts: []int, argb: unsigned int) {
+    if (!GDIP.has(gr)) return;
+    let n = len(xs);
+    if (n < 3) return;
+    let g = GDIP[gr];
+    let ident = gdip_is_ident(g);
+    let tx: []int;
+    let ty: []int;
+    let miny = 0x7fffffff;
+    let maxy = -0x7fffffff;
+    for (i, n) {
+        let px = ident ? xs[i] : gdip_xf_x(g, xs[i], ys[i]);
+        let py = ident ? ys[i] : gdip_xf_y(g, xs[i], ys[i]);
+        tx.push(px);
+        ty.push(py);
+        if (py < miny) miny = py;
+        if (py > maxy) maxy = py;
+    }
+    let use_bm = g.bm != 0 && GDIP.has(g.bm) && GDIP[g.bm].px != null;
+    let use_dc = !use_bm && g.hdc != 0 && dc_target(g.hdc);
+    if (!use_bm && !use_dc) return;
+    let y0 = miny;
+    let y1 = maxy;
+    if (use_bm) {
+        if (y0 < 0) y0 = 0;
+        if (y1 >= GDIP[g.bm].h) y1 = GDIP[g.bm].h - 1;
+    } else {
+        if (y0 < T_CY0 - T_OY) y0 = T_CY0 - T_OY;
+        if (y1 >= T_CY1 - T_OY) y1 = T_CY1 - T_OY - 1;
+    }
+    let rep = g.comp == 1;
+    let rgb = (int)(argb & 0xffffff);
+    let has_t = len(ts) == n;
+    let y = y0;
+    while (y <= y1) {
+        let nodes: []int;
+        let sub_start = 0;
+        for (i, n) {
+            if (has_t && i > 0 && ts[i] == 0) sub_start = i;
+            let nxt = i + 1;
+            let is_end = (nxt >= n) || (has_t && ts[nxt] == 0);
+            let j = is_end ? sub_start : nxt;
+            let ay = ty[i];
+            let by = ty[j];
+            if ((ay <= y && by > y) || (by <= y && ay > y)) {
+                let ix = tx[i] + (y - ay) * (tx[j] - tx[i]) / (by - ay);
+                nodes.push(ix);
+            }
+        }
+        // insertion sort nodes
+        let nn = len(nodes);
+        let k = 1;
+        while (k < nn) {
+            let v = nodes[k];
+            let m = k - 1;
+            while (m >= 0 && nodes[m] > v) {
+                nodes[m + 1] = nodes[m];
+                m -= 1;
+            }
+            nodes[m + 1] = v;
+            k += 1;
+        }
+        k = 0;
+        while (k + 1 < nn) {
+            let lx = nodes[k];
+            let rx = nodes[k + 1];
+            if (use_bm) {
+                let bm = GDIP[g.bm];
+                if (lx < 0) lx = 0;
+                if (rx >= bm.w) rx = bm.w - 1;
+                let px = lx;
+                while (px <= rx) {
+                    gdip_put_bm_px(bm, px, y, argb, rep);
+                    px += 1;
+                }
+            } else {
+                tfill(T_OX + lx, T_OY + y, T_OX + rx + 1, T_OY + y + 1, rgb);
+            }
+            k += 2;
+        }
+        y += 1;
+    }
+    if (use_dc) dc_done();
+}
+
 fn gdip_fill_rect(gr: unsigned long, x: int, y: int, w: int, h: int, argb: unsigned int) {
     if (!GDIP.has(gr)) return;
     let g = GDIP[gr];
+    if (!gdip_is_ident(g)) {
+        let xs: []int = [x, x + w, x + w, x];
+        let ys: []int = [y, y, y + h, y + h];
+        let ts: []int;
+        gdip_fill_poly(gr, xs, ys, ts, argb);
+        return;
+    }
     if (g.bm != 0 && GDIP.has(g.bm) && GDIP[g.bm].px != null) {
         let bm = GDIP[g.bm];
         let x0 = x < 0 ? 0 : x;
@@ -124,6 +245,13 @@ fn gdip_fill_rect(gr: unsigned long, x: int, y: int, w: int, h: int, argb: unsig
 fn gdip_draw_line(gr: unsigned long, x1: int, y1: int, x2: int, y2: int, argb: unsigned int, pw: int) {
     if (!GDIP.has(gr)) return;
     let g = GDIP[gr];
+    if (!gdip_is_ident(g)) {
+        let nx1 = gdip_xf_x(g, x1, y1);
+        let ny1 = gdip_xf_y(g, x1, y1);
+        let nx2 = gdip_xf_x(g, x2, y2);
+        let ny2 = gdip_xf_y(g, x2, y2);
+        x1 = nx1; y1 = ny1; x2 = nx2; y2 = ny2;
+    }
     if (pw < 1) pw = 1;
     if (g.bm != 0 && GDIP.has(g.bm) && GDIP[g.bm].px != null) {
         let bm = GDIP[g.bm];
@@ -931,7 +1059,41 @@ fn reg_gdiplus() {
         return 0;
     });
     api(g, "GdipBitmapSetResolution", 3, fn (): unsigned long { return 0; });
-    api(g, "GdipImageRotateFlip", 2, fn (): unsigned long { return 0; });
+    api(g, "GdipImageRotateFlip", 2, fn (): unsigned long {
+        let id = arg(0);
+        let rf = (int)arg32(1);
+        if (!GDIP.has(id) || GDIP[id].px == null) return 0;
+        let bm = GDIP[id];
+        let rot = rf & 3;
+        let flipx = (rf & 4) != 0;
+        if (rot == 0 && !flipx) return 0;
+        let sw = bm.w;
+        let sh = bm.h;
+        let dw = (rot == 1 || rot == 3) ? sh : sw;
+        let dh = (rot == 1 || rot == 3) ? sw : sh;
+        let npx = new unsigned int[dw * dh];
+        for (sy, sh) {
+            for (sx, sw) {
+                let tx = sx;
+                let ty = sy;
+                if (rot == 1) { tx = sh - 1 - sy; ty = sx; }
+                else if (rot == 2) { tx = sw - 1 - sx; ty = sh - 1 - sy; }
+                else if (rot == 3) { tx = sy; ty = sw - 1 - sx; }
+                if (flipx) tx = dw - 1 - tx;
+                npx[ty * dw + tx] = bm.px[sy * sw + sx];
+            }
+        }
+        delete[] bm.px;
+        GDIP[id].px = npx;
+        GDIP[id].w = dw;
+        GDIP[id].h = dh;
+        if (GDIP[id].scan0 != 0 && dw == sw && dh == sh) {
+            for (py, dh) {
+                for (px, dw) gdip_put_bm_px(GDIP[id], px, py, npx[py * dw + px], true);
+            }
+        }
+        return 0;
+    });
 
     api(g, "GdipCreateFromHDC", 2, fn (): unsigned long {
         let id = gdip_new(1);
@@ -966,8 +1128,26 @@ fn reg_gdiplus() {
         if (arg(1) != 0) { wr32(arg(1), 0); wr32(arg(1) + 4, 0); wr32(arg(1) + 8, 2048); wr32(arg(1) + 12, 2048); }
         return 0;
     });
-    api(g, "GdipSetWorldTransform", 2, fn (): unsigned long { return 0; });
-    api(g, "GdipGetWorldTransform", 2, fn (): unsigned long { return 0; });
+    api(g, "GdipSetWorldTransform", 2, fn (): unsigned long {
+        let gr = arg(0);
+        let m = arg(1);
+        if (GDIP.has(gr) && GDIP.has(m)) {
+            GDIP[gr].m0 = GDIP[m].m0; GDIP[gr].m1 = GDIP[m].m1;
+            GDIP[gr].m2 = GDIP[m].m2; GDIP[gr].m3 = GDIP[m].m3;
+            GDIP[gr].m4 = GDIP[m].m4; GDIP[gr].m5 = GDIP[m].m5;
+        }
+        return 0;
+    });
+    api(g, "GdipGetWorldTransform", 2, fn (): unsigned long {
+        let gr = arg(0);
+        let m = arg(1);
+        if (GDIP.has(gr) && GDIP.has(m)) {
+            GDIP[m].m0 = GDIP[gr].m0; GDIP[m].m1 = GDIP[gr].m1;
+            GDIP[m].m2 = GDIP[gr].m2; GDIP[m].m3 = GDIP[gr].m3;
+            GDIP[m].m4 = GDIP[gr].m4; GDIP[m].m5 = GDIP[gr].m5;
+        }
+        return 0;
+    });
 
     api(g, "GdipCreateSolidFill", 2, fn (): unsigned long {
         let id = gdip_new(3);
@@ -1063,10 +1243,77 @@ fn reg_gdiplus() {
         }
         return 0;
     });
-    api(g, "GdipDrawPolygonI", 4, fn (): unsigned long { return 0; });
-    api(g, "GdipFillPolygonI", 5, fn (): unsigned long { return 0; });
-    api(g, "GdipDrawPath", 3, fn (): unsigned long { return 0; });
-    api(g, "GdipFillRegion", 3, fn (): unsigned long { return 0; });
+    api(g, "GdipDrawPolygonI", 4, fn (): unsigned long {
+        let col = GDIP.has(arg(1)) ? GDIP[arg(1)].color : (unsigned int)0xff000000;
+        let pw = GDIP.has(arg(1)) ? (int)GDIP[arg(1)].width : 1;
+        let pts = arg(2);
+        let n = (int)arg32(3);
+        if (pts != 0 && n >= 2) {
+            for (i, n) {
+                let j = (i + 1) % n;
+                gdip_draw_line(arg(0), (int)sx32(rd32(pts + (unsigned long)(i * 8))), (int)sx32(rd32(pts + (unsigned long)(i * 8 + 4))), (int)sx32(rd32(pts + (unsigned long)(j * 8))), (int)sx32(rd32(pts + (unsigned long)(j * 8 + 4))), col, pw);
+            }
+        }
+        return 0;
+    });
+    api(g, "GdipFillPolygonI", 5, fn (): unsigned long {
+        let col = GDIP.has(arg(1)) ? GDIP[arg(1)].color : (unsigned int)0xffffffff;
+        let pts = arg(2);
+        let n = (int)arg32(3);
+        if (pts != 0 && n >= 3) {
+            let xs: []int;
+            let ys: []int;
+            let ts: []int;
+            for (i, n) {
+                xs.push((int)sx32(rd32(pts + (unsigned long)(i * 8))));
+                ys.push((int)sx32(rd32(pts + (unsigned long)(i * 8 + 4))));
+            }
+            gdip_fill_poly(arg(0), xs, ys, ts, col);
+        }
+        return 0;
+    });
+    api(g, "GdipDrawPath", 3, fn (): unsigned long {
+        let gr = arg(0);
+        let pen = arg(1);
+        let path = arg(2);
+        if (!GDIP.has(path)) return 0;
+        let col = GDIP.has(pen) ? GDIP[pen].color : (unsigned int)0xff000000;
+        let pw = GDIP.has(pen) ? (int)GDIP[pen].width : 1;
+        let p = GDIP[path];
+        let n = len(p.pts_x);
+        let has_t = len(p.pts_t) == n;
+        let sub_start = 0;
+        for (i, n) {
+            let t = has_t ? p.pts_t[i] : (i == 0 ? 0 : 1);
+            if (t == 0) {
+                sub_start = i;
+            } else if (i > 0) {
+                gdip_draw_line(gr, p.pts_x[i - 1], p.pts_y[i - 1], p.pts_x[i], p.pts_y[i], col, pw);
+                if ((t & 0x80) != 0 && sub_start < i) {
+                    gdip_draw_line(gr, p.pts_x[i], p.pts_y[i], p.pts_x[sub_start], p.pts_y[sub_start], col, pw);
+                }
+            }
+        }
+        return 0;
+    });
+    api(g, "GdipFillPath", 3, fn (): unsigned long {
+        let gr = arg(0);
+        let br = arg(1);
+        let path = arg(2);
+        if (!GDIP.has(path)) return 0;
+        let col = GDIP.has(br) ? GDIP[br].color : (unsigned int)0xffffffff;
+        gdip_fill_poly(gr, GDIP[path].pts_x, GDIP[path].pts_y, GDIP[path].pts_t, col);
+        return 0;
+    });
+    api(g, "GdipFillRegion", 3, fn (): unsigned long {
+        let gr = arg(0);
+        let br = arg(1);
+        let rgn = arg(2);
+        if (!GDIP.has(rgn)) return 0;
+        let col = GDIP.has(br) ? GDIP[br].color : (unsigned int)0xffffffff;
+        gdip_fill_poly(gr, GDIP[rgn].pts_x, GDIP[rgn].pts_y, GDIP[rgn].pts_t, col);
+        return 0;
+    });
 
     api(g, "GdipDrawImageI", 4, fn (): unsigned long {
         let img = arg(1);
@@ -1138,45 +1385,308 @@ fn reg_gdiplus() {
         return 0;
     });
     api(g, "GdipTranslateMatrix", 4, fn (): unsigned long {
-        let id = arg(0);
-        if (GDIP.has(id)) { GDIP[id].m4 += (float)from_bits32(arg32(1)); GDIP[id].m5 += (float)from_bits32(arg32(2)); }
+        let dx = (float)from_bits32(arg32(1));
+        let dy = (float)from_bits32(arg32(2));
+        gdip_mat_apply(arg(0), 1.0, 0.0, 0.0, 1.0, dx, dy, (int)arg32(3));
         return 0;
     });
-    api(g, "GdipRotateMatrix", 3, fn (): unsigned long { return 0; });
+    api(g, "GdipRotateMatrix", 3, fn (): unsigned long {
+        let rad = (float)from_bits32(arg32(1)) * 3.14159265358979323846 / 180.0;
+        let c = cos(rad);
+        let s = sin(rad);
+        gdip_mat_apply(arg(0), c, s, -s, c, 0.0, 0.0, (int)arg32(2));
+        return 0;
+    });
     api(g, "GdipScaleMatrix", 4, fn (): unsigned long {
-        let id = arg(0);
-        if (GDIP.has(id)) { GDIP[id].m0 *= (float)from_bits32(arg32(1)); GDIP[id].m3 *= (float)from_bits32(arg32(2)); }
+        let sx = (float)from_bits32(arg32(1));
+        let sy = (float)from_bits32(arg32(2));
+        gdip_mat_apply(arg(0), sx, 0.0, 0.0, sy, 0.0, 0.0, (int)arg32(3));
         return 0;
     });
-    api(g, "GdipMultiplyMatrix", 3, fn (): unsigned long { return 0; });
+    api(g, "GdipMultiplyMatrix", 3, fn (): unsigned long {
+        let m1 = arg(0);
+        let m2 = arg(1);
+        if (GDIP.has(m1) && GDIP.has(m2)) {
+            let b = GDIP[m2];
+            gdip_mat_apply(m1, b.m0, b.m1, b.m2, b.m3, b.m4, b.m5, (int)arg32(2));
+        }
+        return 0;
+    });
     api(g, "GdipIsMatrixIdentity", 2, fn (): unsigned long {
         let id = arg(0);
-        let ident = GDIP.has(id) && GDIP[id].m0 == 1.0 && GDIP[id].m1 == 0.0 && GDIP[id].m2 == 0.0 && GDIP[id].m3 == 1.0 && GDIP[id].m4 == 0.0 && GDIP[id].m5 == 0.0;
+        let ident = GDIP.has(id) && gdip_is_ident(GDIP[id]);
         if (arg(1) != 0) wr32(arg(1), ident ? (unsigned long)1 : (unsigned long)0);
         return 0;
     });
-    api(g, "GdipTransformMatrixPoints", 3, fn (): unsigned long { return 0; });
-    api(g, "GdipTransformMatrixPointsI", 3, fn (): unsigned long { return 0; });
-    api(g, "GdipVectorTransformMatrixPoints", 3, fn (): unsigned long { return 0; });
+    api(g, "GdipTransformMatrixPoints", 3, fn (): unsigned long {
+        let id = arg(0);
+        let pts = arg(1);
+        let n = (int)arg32(2);
+        if (GDIP.has(id) && pts != 0 && n > 0) {
+            let s = GDIP[id];
+            for (i, n) {
+                let a = pts + (unsigned long)(i * 8);
+                let x = (float)from_bits32(rd32(a));
+                let y = (float)from_bits32(rd32(a + 4));
+                let nx = x * s.m0 + y * s.m2 + s.m4;
+                let ny = x * s.m1 + y * s.m3 + s.m5;
+                wr32(a, (unsigned long)bits((float32)nx));
+                wr32(a + 4, (unsigned long)bits((float32)ny));
+            }
+        }
+        return 0;
+    });
+    api(g, "GdipTransformMatrixPointsI", 3, fn (): unsigned long {
+        let id = arg(0);
+        let pts = arg(1);
+        let n = (int)arg32(2);
+        if (GDIP.has(id) && pts != 0 && n > 0) {
+            let s = GDIP[id];
+            for (i, n) {
+                let a = pts + (unsigned long)(i * 8);
+                let x = (float)(int)sx32(rd32(a));
+                let y = (float)(int)sx32(rd32(a + 4));
+                let nx = (int)round(x * s.m0 + y * s.m2 + s.m4);
+                let ny = (int)round(x * s.m1 + y * s.m3 + s.m5);
+                wr32(a, (unsigned long)nx & 0xffffffff);
+                wr32(a + 4, (unsigned long)ny & 0xffffffff);
+            }
+        }
+        return 0;
+    });
+    api(g, "GdipVectorTransformMatrixPoints", 3, fn (): unsigned long {
+        let id = arg(0);
+        let pts = arg(1);
+        let n = (int)arg32(2);
+        if (GDIP.has(id) && pts != 0 && n > 0) {
+            let s = GDIP[id];
+            for (i, n) {
+                let a = pts + (unsigned long)(i * 8);
+                let x = (float)from_bits32(rd32(a));
+                let y = (float)from_bits32(rd32(a + 4));
+                let nx = x * s.m0 + y * s.m2;
+                let ny = x * s.m1 + y * s.m3;
+                wr32(a, (unsigned long)bits((float32)nx));
+                wr32(a + 4, (unsigned long)bits((float32)ny));
+            }
+        }
+        return 0;
+    });
 
     api(g, "GdipCreatePath", 2, fn (): unsigned long { if (arg(1) != 0) wrptr(arg(1), gdip_new(6)); return 0; });
-    api(g, "GdipClonePath", 2, fn (): unsigned long { if (arg(1) != 0) wrptr(arg(1), gdip_new(6)); return 0; });
+    api(g, "GdipClonePath", 2, fn (): unsigned long {
+        let id = gdip_new(6);
+        if (GDIP.has(arg(0))) {
+            let s = GDIP[arg(0)];
+            for (i, len(s.pts_x)) {
+                GDIP[id].pts_x.push(s.pts_x[i]);
+                GDIP[id].pts_y.push(s.pts_y[i]);
+                GDIP[id].pts_t.push(i < len(s.pts_t) ? s.pts_t[i] : 1);
+            }
+        }
+        if (arg(1) != 0) wrptr(arg(1), id);
+        return 0;
+    });
     api(g, "GdipDeletePath", 1, fn (): unsigned long { GDIP.remove(arg(0)); return 0; });
-    api(g, "GdipAddPathLineI", 5, fn (): unsigned long { return 0; });
-    api(g, "GdipAddPathLine2I", 3, fn (): unsigned long { return 0; });
-    api(g, "GdipAddPathArcI", 7, fn (): unsigned long { return 0; });
-    api(g, "GdipAddPathBezierI", 9, fn (): unsigned long { return 0; });
-    api(g, "GdipAddPathEllipseI", 5, fn (): unsigned long { return 0; });
-    api(g, "GdipFlattenPath", 3, fn (): unsigned long { return 0; });
-    api(g, "GdipGetPointCount", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 0); return 0; });
-    api(g, "GdipGetPathPointsI", 3, fn (): unsigned long { return 0; });
+    api(g, "GdipAddPathLineI", 5, fn (): unsigned long {
+        let id = arg(0);
+        if (!GDIP.has(id)) return 0;
+        let x1 = (int)sx32(arg32(1));
+        let y1 = (int)sx32(arg32(2));
+        let x2 = (int)sx32(arg32(3));
+        let y2 = (int)sx32(arg32(4));
+        let n = len(GDIP[id].pts_x);
+        let closed = n == 0 || (len(GDIP[id].pts_t) == n && (GDIP[id].pts_t[n - 1] & 0x80) != 0);
+        if (closed || GDIP[id].pts_x[n - 1] != x1 || GDIP[id].pts_y[n - 1] != y1) {
+            GDIP[id].pts_x.push(x1);
+            GDIP[id].pts_y.push(y1);
+            GDIP[id].pts_t.push(closed ? 0 : 1);
+        }
+        GDIP[id].pts_x.push(x2);
+        GDIP[id].pts_y.push(y2);
+        GDIP[id].pts_t.push(1);
+        return 0;
+    });
+    api(g, "GdipAddPathLine2I", 3, fn (): unsigned long {
+        let id = arg(0);
+        let pts = arg(1);
+        let cnt = (int)arg32(2);
+        if (!GDIP.has(id) || pts == 0 || cnt <= 0) return 0;
+        for (i, cnt) {
+            let x = (int)sx32(rd32(pts + (unsigned long)(i * 8)));
+            let y = (int)sx32(rd32(pts + (unsigned long)(i * 8 + 4)));
+            let n = len(GDIP[id].pts_x);
+            let closed = n == 0 || (len(GDIP[id].pts_t) == n && (GDIP[id].pts_t[n - 1] & 0x80) != 0);
+            if (i == 0 && !closed && GDIP[id].pts_x[n - 1] == x && GDIP[id].pts_y[n - 1] == y) continue;
+            GDIP[id].pts_x.push(x);
+            GDIP[id].pts_y.push(y);
+            GDIP[id].pts_t.push(closed ? 0 : 1);
+        }
+        return 0;
+    });
+    api(g, "GdipAddPathArcI", 7, fn (): unsigned long {
+        let id = arg(0);
+        if (!GDIP.has(id)) return 0;
+        let x = (float)(int)sx32(arg32(1));
+        let y = (float)(int)sx32(arg32(2));
+        let w = (float)(int)sx32(arg32(3));
+        let h = (float)(int)sx32(arg32(4));
+        let sa = (float)from_bits32(arg32(5));
+        let sw = (float)from_bits32(arg32(6));
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let rx = w * 0.5;
+        let ry = h * 0.5;
+        let asw = sw < 0.0 ? -sw : sw;
+        let steps = (int)(asw / 6.0);
+        if (steps < 8) steps = 8;
+        if (steps > 64) steps = 64;
+        for (i, steps + 1) {
+            let deg = sa + sw * (float)i / (float)steps;
+            let rad = deg * 3.14159265358979323846 / 180.0;
+            let px = (int)round(cx + rx * cos(rad));
+            let py = (int)round(cy + ry * sin(rad));
+            let n = len(GDIP[id].pts_x);
+            let closed = n == 0 || (len(GDIP[id].pts_t) == n && (GDIP[id].pts_t[n - 1] & 0x80) != 0);
+            GDIP[id].pts_x.push(px);
+            GDIP[id].pts_y.push(py);
+            GDIP[id].pts_t.push(closed ? 0 : 1);
+        }
+        return 0;
+    });
+    api(g, "GdipAddPathBezierI", 9, fn (): unsigned long {
+        let id = arg(0);
+        if (!GDIP.has(id)) return 0;
+        let x1 = (float)(int)sx32(arg32(1)); let y1 = (float)(int)sx32(arg32(2));
+        let x2 = (float)(int)sx32(arg32(3)); let y2 = (float)(int)sx32(arg32(4));
+        let x3 = (float)(int)sx32(arg32(5)); let y3 = (float)(int)sx32(arg32(6));
+        let x4 = (float)(int)sx32(arg32(7)); let y4 = (float)(int)sx32(arg32(8));
+        let steps = 16;
+        for (i, steps + 1) {
+            let t = (float)i / (float)steps;
+            let u = 1.0 - t;
+            let px = (int)round(u*u*u*x1 + 3.0*u*u*t*x2 + 3.0*u*t*t*x3 + t*t*t*x4);
+            let py = (int)round(u*u*u*y1 + 3.0*u*u*t*y2 + 3.0*u*t*t*y3 + t*t*t*y4);
+            let n = len(GDIP[id].pts_x);
+            let closed = n == 0 || (len(GDIP[id].pts_t) == n && (GDIP[id].pts_t[n - 1] & 0x80) != 0);
+            if (i == 0 && !closed && GDIP[id].pts_x[n - 1] == px && GDIP[id].pts_y[n - 1] == py) continue;
+            GDIP[id].pts_x.push(px);
+            GDIP[id].pts_y.push(py);
+            GDIP[id].pts_t.push(closed ? 0 : 1);
+        }
+        return 0;
+    });
+    api(g, "GdipAddPathEllipseI", 5, fn (): unsigned long {
+        let id = arg(0);
+        if (!GDIP.has(id)) return 0;
+        let x = (float)(int)sx32(arg32(1));
+        let y = (float)(int)sx32(arg32(2));
+        let w = (float)(int)sx32(arg32(3));
+        let h = (float)(int)sx32(arg32(4));
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let rx = w * 0.5;
+        let ry = h * 0.5;
+        let steps = 48;
+        for (i, steps) {
+            let rad = (float)i * 6.28318530717958647692 / (float)steps;
+            GDIP[id].pts_x.push((int)round(cx + rx * cos(rad)));
+            GDIP[id].pts_y.push((int)round(cy + ry * sin(rad)));
+            GDIP[id].pts_t.push(i == 0 ? 0 : (i == steps - 1 ? 0x81 : 1));
+        }
+        return 0;
+    });
+    api(g, "GdipFlattenPath", 3, fn (): unsigned long {
+        let id = arg(0);
+        let mat = arg(1);
+        if (GDIP.has(id) && mat != 0 && GDIP.has(mat)) {
+            let m = GDIP[mat];
+            if (!gdip_is_ident(m)) {
+                let n = len(GDIP[id].pts_x);
+                for (i, n) {
+                    let ox = GDIP[id].pts_x[i];
+                    let oy = GDIP[id].pts_y[i];
+                    GDIP[id].pts_x[i] = gdip_xf_x(m, ox, oy);
+                    GDIP[id].pts_y[i] = gdip_xf_y(m, ox, oy);
+                }
+            }
+        }
+        return 0;
+    });
+    api(g, "GdipGetPointCount", 2, fn (): unsigned long {
+        let id = arg(0);
+        if (arg(1) != 0) wr32(arg(1), GDIP.has(id) ? (unsigned long)len(GDIP[id].pts_x) : 0);
+        return 0;
+    });
+    api(g, "GdipGetPathPointsI", 3, fn (): unsigned long {
+        let id = arg(0);
+        let out = arg(1);
+        let cnt = (int)arg32(2);
+        if (GDIP.has(id) && out != 0 && cnt > 0) {
+            let n = len(GDIP[id].pts_x);
+            if (cnt < n) n = cnt;
+            for (i, n) {
+                wr32(out + (unsigned long)(i * 8), (unsigned long)GDIP[id].pts_x[i] & 0xffffffff);
+                wr32(out + (unsigned long)(i * 8 + 4), (unsigned long)GDIP[id].pts_y[i] & 0xffffffff);
+            }
+        }
+        return 0;
+    });
 
     api(g, "GdipCreateRegion", 1, fn (): unsigned long { if (arg(0) != 0) wrptr(arg(0), gdip_new(7)); return 0; });
-    api(g, "GdipCreateRegionPath", 2, fn (): unsigned long { if (arg(1) != 0) wrptr(arg(1), gdip_new(7)); return 0; });
-    api(g, "GdipCreateRegionRectI", 2, fn (): unsigned long { if (arg(1) != 0) wrptr(arg(1), gdip_new(7)); return 0; });
+    api(g, "GdipCreateRegionPath", 2, fn (): unsigned long {
+        let id = gdip_new(7);
+        if (GDIP.has(arg(0))) {
+            let s = GDIP[arg(0)];
+            for (i, len(s.pts_x)) {
+                GDIP[id].pts_x.push(s.pts_x[i]);
+                GDIP[id].pts_y.push(s.pts_y[i]);
+                GDIP[id].pts_t.push(i < len(s.pts_t) ? s.pts_t[i] : 1);
+            }
+        }
+        if (arg(1) != 0) wrptr(arg(1), id);
+        return 0;
+    });
+    api(g, "GdipCreateRegionRectI", 2, fn (): unsigned long {
+        let id = gdip_new(7);
+        let r = arg(0);
+        if (r != 0) {
+            let rx = (int)sx32(rd32(r));
+            let ry = (int)sx32(rd32(r + 4));
+            let rw = (int)sx32(rd32(r + 8));
+            let rh = (int)sx32(rd32(r + 12));
+            GDIP[id].pts_x = [rx, rx + rw, rx + rw, rx];
+            GDIP[id].pts_y = [ry, ry, ry + rh, ry + rh];
+            GDIP[id].pts_t = [0, 1, 1, 0x81];
+        }
+        if (arg(1) != 0) wrptr(arg(1), id);
+        return 0;
+    });
     api(g, "GdipDeleteRegion", 1, fn (): unsigned long { GDIP.remove(arg(0)); return 0; });
     api(g, "GdipGetRegionBoundsI", 3, fn (): unsigned long {
-        if (arg(2) != 0) { wr32(arg(2), 0); wr32(arg(2) + 4, 0); wr32(arg(2) + 8, 640); wr32(arg(2) + 12, 480); }
+        let id = arg(0);
+        let out = arg(2);
+        if (out != 0) {
+            if (GDIP.has(id) && len(GDIP[id].pts_x) > 0) {
+                let n = len(GDIP[id].pts_x);
+                let minx = GDIP[id].pts_x[0]; let maxx = minx;
+                let miny = GDIP[id].pts_y[0]; let maxy = miny;
+                for (i, n) {
+                    let px = GDIP[id].pts_x[i];
+                    let py = GDIP[id].pts_y[i];
+                    if (px < minx) minx = px;
+                    if (px > maxx) maxx = px;
+                    if (py < miny) miny = py;
+                    if (py > maxy) maxy = py;
+                }
+                wr32(out, (unsigned long)minx & 0xffffffff);
+                wr32(out + 4, (unsigned long)miny & 0xffffffff);
+                wr32(out + 8, (unsigned long)(maxx - minx + 1) & 0xffffffff);
+                wr32(out + 12, (unsigned long)(maxy - miny + 1) & 0xffffffff);
+            } else {
+                wr32(out, 0); wr32(out + 4, 0); wr32(out + 8, 0); wr32(out + 12, 0);
+            }
+        }
         return 0;
     });
 
@@ -1268,7 +1778,18 @@ fn reg_gdiplus() {
     api(g, "GdipSetClipRect", 6, fn (): unsigned long { return 0; });
     api(g, "GdipGetClip", 2, fn (): unsigned long { return 0; });
     api(g, "GdipIsClipEmpty", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 0); return 0; });
-    api(g, "GdipTranslateRegionI", 3, fn (): unsigned long { return 0; });
+    api(g, "GdipTranslateRegionI", 3, fn (): unsigned long {
+        let id = arg(0);
+        if (GDIP.has(id)) {
+            let dx = (int)sx32(arg32(1));
+            let dy = (int)sx32(arg32(2));
+            for (i, len(GDIP[id].pts_x)) {
+                GDIP[id].pts_x[i] += dx;
+                GDIP[id].pts_y[i] += dy;
+            }
+        }
+        return 0;
+    });
     api(g, "GdipGetDC", 2, fn (): unsigned long {
         let gr = arg(0);
         let hdc: unsigned long = 0;
@@ -1312,7 +1833,14 @@ fn reg_gdiplus() {
         }
         return 0;
     });
-    api(g, "GdipResetWorldTransform", 1, fn (): unsigned long { return 0; });
+    api(g, "GdipResetWorldTransform", 1, fn (): unsigned long {
+        let gr = arg(0);
+        if (GDIP.has(gr)) {
+            GDIP[gr].m0 = 1.0; GDIP[gr].m1 = 0.0; GDIP[gr].m2 = 0.0;
+            GDIP[gr].m3 = 1.0; GDIP[gr].m4 = 0.0; GDIP[gr].m5 = 0.0;
+        }
+        return 0;
+    });
     api(g, "GdipSaveGraphics", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 1); return 0; });
     api(g, "GdipRestoreGraphics", 2, fn (): unsigned long { return 0; });
     api(g, "GdipSetCompositingQuality", 2, fn (): unsigned long { return 0; });

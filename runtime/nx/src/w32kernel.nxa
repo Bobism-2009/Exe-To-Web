@@ -1157,6 +1157,78 @@ fn format_message(flags: unsigned long, id: unsigned long): string {
     return msg + "\r\n";
 }
 
+fn format_message_subst(src: string, flags: unsigned long, args: unsigned long, wide: bool): string {
+    if ((flags & 0x200) != 0 || args == 0) return src;
+    let ps = ptr_size();
+    let base = (flags & 0x2000) != 0 ? args : rdptr(args);
+    if (base == 0) return src;
+    let out: string = "";
+    let n = len(src);
+    let i = 0;
+    while (i < n) {
+        let ch = src[i];
+        if (ch != '%' || i + 1 >= n) {
+            out += src.substring(i, i + 1);
+            i += 1;
+            continue;
+        }
+        let nxt = src[i + 1];
+        if (nxt == '%') { out += "%"; i += 2; continue; }
+        if (nxt == '0') break;
+        if (nxt == 'n') { out += "\r\n"; i += 2; continue; }
+        if (nxt == 'r') { out += "\r"; i += 2; continue; }
+        if (nxt == 't') { out += "\t"; i += 2; continue; }
+        if (nxt == 'b') { out += " "; i += 2; continue; }
+        if (nxt >= '1' && nxt <= '9') {
+            let idx = (int)(nxt - '0');
+            let j = i + 2;
+            if (j < n && src[j] >= '0' && src[j] <= '9') {
+                idx = idx * 10 + (int)(src[j] - '0');
+                j += 1;
+            }
+            let spec: string = "";
+            if (j < n && src[j] == '!') {
+                let k = j + 1;
+                while (k < n && src[k] != '!') k += 1;
+                if (k < n && src[k] == '!') {
+                    spec = src.substring(j + 1, k);
+                    j = k + 1;
+                }
+            }
+            let val = rdptr(base + (unsigned long)(idx - 1) * ps);
+            if (len(spec) == 0) {
+                if (val != 0) out += wide ? read_wstr(val, 4096) : ansi_to_utf8(read_cstr(val, 4096));
+            } else {
+                let last = spec[len(spec) - 1];
+                if (last == 'd' || last == 'i') {
+                    out += (string)(long)sx32(val);
+                } else if (last == 'u') {
+                    out += (string)(val & 0xffffffff);
+                } else if (last == 'x') {
+                    out += hex(val & 0xffffffff);
+                } else if (last == 'X') {
+                    out += upper(hex(val & 0xffffffff));
+                } else if (last == 'c' || last == 'C') {
+                    out += utf8_of_code((unsigned int)(val & 0xffff));
+                } else if (last == 's' || last == 'S') {
+                    let is_w = wide;
+                    if (last == 'S') is_w = !wide;
+                    if (spec.index_of("h") >= 0) is_w = false;
+                    else if (spec.index_of("l") >= 0 || spec.index_of("w") >= 0) is_w = true;
+                    if (val != 0) out += is_w ? read_wstr(val, 4096) : ansi_to_utf8(read_cstr(val, 4096));
+                } else {
+                    if (val != 0) out += wide ? read_wstr(val, 4096) : ansi_to_utf8(read_cstr(val, 4096));
+                }
+            }
+            i = j;
+            continue;
+        }
+        out += src.substring(i + 1, i + 2);
+        i += 2;
+    }
+    return out;
+}
+
 // ------------------------------------------------------------ registration
 
 // Short sleeps pace a frame: the wait fills whatever part of the interval the
@@ -1191,8 +1263,27 @@ fn sleep_ms(ms: unsigned long): unsigned long {
 
 let ATOM_STRS: []string;
 
+fn parse_int_atom(s: string, is_hash_num: *bool): unsigned long {
+    *is_hash_num = false;
+    if (len(s) < 2 || b8(s, 0) != 35) return 0;
+    let v: unsigned long = 0;
+    let i = 1;
+    while (i < len(s)) {
+        let c = (int)b8(s, i);
+        if (c < 48 || c > 57) return 0;
+        v = v * 10 + (unsigned long)(c - 48);
+        if (v >= 0x100000) v = 0x100000;
+        i += 1;
+    }
+    *is_hash_num = true;
+    return (v >= 1 && v < 0xc000) ? v : (unsigned long)0;
+}
+
 fn atom_intern(s: string): unsigned long {
     if (len(s) == 0) return 0;
+    let is_num = false;
+    let ia = parse_int_atom(s, &is_num);
+    if (is_num) return ia;
     let k = lower(s);
     for (i, len(ATOM_STRS)) {
         if (lower(ATOM_STRS[i]) == k) return 0xc000 + (unsigned long)i;
@@ -1202,6 +1293,10 @@ fn atom_intern(s: string): unsigned long {
 }
 
 fn atom_lookup(s: string): unsigned long {
+    if (len(s) == 0) return 0;
+    let is_num = false;
+    let ia = parse_int_atom(s, &is_num);
+    if (is_num) return ia;
     let k = lower(s);
     for (i, len(ATOM_STRS)) {
         if (lower(ATOM_STRS[i]) == k) return 0xc000 + (unsigned long)i;
@@ -1210,6 +1305,7 @@ fn atom_lookup(s: string): unsigned long {
 }
 
 fn atom_name(a: unsigned long): string {
+    if (a >= 1 && a < 0xc000) return "#" + (string)(long)a;
     if (a < 0xc000) return "";
     let i = (int)(a - 0xc000);
     if (i < 0 || i >= len(ATOM_STRS)) return "";
@@ -1842,6 +1938,7 @@ fn reg_kernel() {
             let s: string = "";
             if ((flags & 0x400) != 0 && arg(1) != 0) s = arg_tstr(1, wide);
             else s = format_message(flags, arg32(2));
+            s = format_message_subst(s, flags, arg(6), wide);
             let buf = arg(4);
             if ((flags & 0x100) != 0) {
                 let p = heap_alloc((unsigned long)(len(s) + 1) * 2, true);
@@ -1981,11 +2078,13 @@ fn reg_kernel() {
     api(k, "GlobalFlags", 1, fn (): unsigned long { return 0; });
     for (nm in ["GlobalAddAtomA", "GlobalAddAtomW", "AddAtomA", "AddAtomW"]) {
         api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (arg(0) < 0x10000) return arg(0);
             return atom_intern(arg_tstr(0, API_P == 1));
         });
     }
     for (nm in ["GlobalFindAtomA", "GlobalFindAtomW", "FindAtomA", "FindAtomW"]) {
         api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            if (arg(0) < 0x10000) return arg(0);
             return atom_lookup(arg_tstr(0, API_P == 1));
         });
     }
@@ -3720,7 +3819,36 @@ fn reg_kernel() {
         }
         return 1;
     });
-    api(k, "GetStringTypeExW", 5, fn (): unsigned long { return 1; });
+    api(k, "GetStringTypeExW", 5, fn (): unsigned long {
+        let info = arg32(1);
+        let src = arg(2);
+        let n = (int)sx32(arg(3));
+        let dst = arg(4);
+        if (src == 0 || dst == 0) return 0;
+        if (n < 0) n = (int)crt_wcslen(src) + 1;
+        for (i, n) {
+            let c = rd16(src + (unsigned long)(i * 2));
+            let f: unsigned long = 0;
+            if (info == 1) {
+                if (c >= 65 && c <= 90) f |= 1 | 0x100;
+                if (c >= 97 && c <= 122) f |= 2 | 0x100;
+                if (c >= 48 && c <= 57) f |= 4;
+                if (c == 32 || (c >= 9 && c <= 13)) f |= 8;
+                if (c == 32 || c == 9) f |= 0x40;
+                if ((c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)) f |= 0x10;
+                if (c < 32 || c == 127) f |= 0x20;
+                if ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) f |= 0x80;
+            } else if (info == 2) {
+                if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 0xc0 && c <= 0x24f)) f = 1; // C2_LEFTTORIGHT
+                else if (c >= 0x590 && c <= 0x6ff) f = 2; // C2_RIGHTTOLEFT
+                else if (c >= 48 && c <= 57) f = 3; // C2_EUROPENUMBER
+                else if (c == 32 || c == 9) f = 10; // C2_WHITESPACE
+                else f = 11; // C2_OTHERNEUTRAL
+            }
+            wr16(dst + (unsigned long)(i * 2), f);
+        }
+        return 1;
+    });
     for (nm in ["lstrlenA", "lstrlenW"]) {
         api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
             if (arg(0) == 0) return 0;

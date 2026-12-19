@@ -812,6 +812,72 @@ fn api_wait_expired(timeout_ms: unsigned long): bool {
 let JIT_OFF: bool = false;
 
 // Execute up to `budget` instructions on the current thread.
+let WATCH_SPEC: string = "";
+let WATCH_MOD: string = "";
+let WATCH_BASE: unsigned long = 0;
+let WATCH_RVAS: []unsigned long;
+let WATCH_HITS: int = 0;
+
+fn parse_hex_ul(s: string): unsigned long {
+    let v: unsigned long = 0;
+    let i = 0;
+    if (s.starts_with("0x") || s.starts_with("0X")) i = 2;
+    while (i < len(s)) {
+        let c = (int)b8(s, i);
+        let d: unsigned long = 0;
+        if (c >= 48 && c <= 57) d = (unsigned long)(c - 48);
+        else if (c >= 65 && c <= 70) d = (unsigned long)(c - 55);
+        else if (c >= 97 && c <= 102) d = (unsigned long)(c - 87);
+        else break;
+        v = (v << 4) | d;
+        i += 1;
+    }
+    return v;
+}
+
+fn watch_init(spec: string) {
+    WATCH_SPEC = spec;
+    WATCH_BASE = 0;
+    WATCH_RVAS = [];
+    WATCH_HITS = 0;
+    let col = spec.index_of(":");
+    if (col <= 0) return;
+    WATCH_MOD = lower(spec.substring(0, col));
+    let rest = spec.substring(col + 1, -1);
+    let p = 0;
+    while (p < len(rest)) {
+        let c = rest.index_of(",", p);
+        let tok = c >= 0 ? rest.substring(p, c) : rest.substring(p, -1);
+        if (len(tok) > 0) WATCH_RVAS.push(parse_hex_ul(tok));
+        if (c < 0) break;
+        p = c + 1;
+    }
+}
+
+fn watch_check() {
+    if (len(WATCH_RVAS) == 0 || WATCH_HITS >= 300) return;
+    if (WATCH_BASE == 0) {
+        for (m in MODS) {
+            if (lower(m.name) == WATCH_MOD) { WATCH_BASE = m.base; break; }
+        }
+        if (WATCH_BASE == 0) return;
+    }
+    if (RIP < WATCH_BASE) return;
+    let rva = RIP - WATCH_BASE;
+    for (w in WATCH_RVAS) {
+        if (rva == w) {
+            WATCH_HITS += 1;
+            let sp = R[4] & 0xffffffff;
+            let s0 = sp > 0x10000 ? (unsigned long)rd32(sp) : 0;
+            let s1 = sp > 0x10000 ? (unsigned long)rd32(sp + 4) : 0;
+            let s2 = sp > 0x10000 ? (unsigned long)rd32(sp + 8) : 0;
+            let s3 = sp > 0x10000 ? (unsigned long)rd32(sp + 12) : 0;
+            host_print("[watch] +0x" + hex(rva) + " eax=0x" + hex(R[0] & 0xffffffff) + " ecx=0x" + hex(R[1] & 0xffffffff) + " edx=0x" + hex(R[2] & 0xffffffff) + " ebx=0x" + hex(R[3] & 0xffffffff) + " esi=0x" + hex(R[6] & 0xffffffff) + " edi=0x" + hex(R[7] & 0xffffffff) + " [sp]=0x" + hex(s0) + ",0x" + hex(s1) + ",0x" + hex(s2) + ",0x" + hex(s3) + "\n");
+            break;
+        }
+    }
+}
+
 fn run_slice(budget: long) {
     let end = STEPS + budget;
     // Windows compiles 64-bit blocks to native code. The browser runs the
@@ -849,6 +915,7 @@ fn run_slice(budget: long) {
                 if (CPU_BRANCHED) try_jit = jit;
             }
         } else {
+            if (len(WATCH_RVAS) > 0) watch_check();
             CPU_BRANCHED = false;
             cpu_step_guarded();
             if (CPU_BRANCHED) try_jit = jit;
@@ -1031,6 +1098,7 @@ fn call_guest(fn_addr: unsigned long, args: []unsigned long): unsigned long {
                 if (CPU_BRANCHED) try_jit = jit;
             }
         } else {
+            if (len(WATCH_RVAS) > 0) watch_check();
             CPU_BRANCHED = false;
             cpu_step_guarded();
             if (CPU_BRANCHED) try_jit = jit;

@@ -62,6 +62,9 @@ fn cli_main(args: []string): int {
         } else if (a == "--prof" && i + 1 < len(args)) {
             PROF_OUT = args[i + 1];
             skip = true;
+        } else if (a == "--watch" && i + 1 < len(args)) {
+            watch_init(args[i + 1]);
+            skip = true;
         }
         else rest.push(a);
     }
