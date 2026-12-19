@@ -77,6 +77,8 @@ struct GDC {
     py: int;
     ox: int;
     oy: int;
+    wox: int;
+    woy: int;
     rop: int;
     stretch: int;
     dc_brush: int;
@@ -764,6 +766,16 @@ fn show_window(h: unsigned long, cmd: unsigned long) {
 
 fn destroy_window(h: unsigned long) {
     if (!win_alive(h)) return;
+    if (API_TRACE && h == MAIN_HWND) {
+        host_print("[wins] MAIN_HWND=0x" + hex(MAIN_HWND) + "\n");
+        for (o in WIN_ORDER) {
+            if (!WINS.has(o)) continue;
+            let w = WINS[o];
+            host_print("[win] 0x" + hex(o) + " cls=" + w.cls + " par=0x" + hex(w.parent) + " top=0x" + hex(top_of(o))
+                + " st=0x" + hex(w.style) + " rect=" + (string)w.x + "," + (string)w.y + "," + (string)w.w + "," + (string)w.h
+                + " vis=" + (w.visible ? "1" : "0") + " dirty=" + (w.dirty ? "1" : "0") + " alive=" + (w.alive ? "1" : "0") + "\n");
+        }
+    }
     // children first
     for (c in WIN_ORDER) {
         if (win_alive(c) && (WINS[c].parent == h || WINS[c].owner == h)) destroy_window(c);
@@ -799,6 +811,22 @@ fn destroy_window(h: unsigned long) {
     DISPLAY_DIRTY = true;
 }
 
+fn win_order_to_end(h: unsigned long) {
+    let idx = -1;
+    for (i, o in WIN_ORDER) {
+        if (o == h) { idx = i; break; }
+    }
+    if (idx >= 0) {
+        WIN_ORDER.remove(idx);
+        WIN_ORDER.push(h);
+    }
+    let kids: []unsigned long;
+    for (o in WIN_ORDER) {
+        if (win_alive(o) && WINS[o].parent == h && o != h) kids.push(o);
+    }
+    for (k in kids) win_order_to_end(k);
+}
+
 fn move_window(h: unsigned long, x: int, y: int, w: int, hh: int, flags: unsigned long) {
     if (!win_alive(h)) return;
     let win = &WINS[h];
@@ -815,16 +843,22 @@ fn move_window(h: unsigned long, x: int, y: int, w: int, hh: int, flags: unsigne
     ensure_surface(h);
     let cw = client_w(WINS[h]);
     let ch = client_h(WINS[h]);
-    if (cw != old_cw || ch != old_ch) {
-        send_msg(h, 0x5, 0, (unsigned long)(cw & 0xffff) | ((unsigned long)(ch & 0xffff) << 16));
-        mark_dirty(h, true);
-    }
-    if ((flags & 2) == 0) {
-        send_msg(h, 0x3, 0, (unsigned long)(win.x & 0xffff) | ((unsigned long)(win.y & 0xffff) << 16));
-        mark_dirty(h, true);
-    }
+    if (cw != old_cw || ch != old_ch || (flags & 2) == 0) mark_dirty(h, true);
     if ((flags & 0x40) != 0) show_window(h, 5);
     if ((flags & 0x80) != 0) show_window(h, 0);
+    if ((flags & 0x1800) == 0) {
+        let wp = heap_alloc(40, true);
+        let ps = ptr_size();
+        wrptr(wp, h);
+        wrptr(wp + ps, 0);
+        wr32(wp + ps * 2, (unsigned long)WINS[h].x & 0xffffffff);
+        wr32(wp + ps * 2 + 4, (unsigned long)WINS[h].y & 0xffffffff);
+        wr32(wp + ps * 2 + 8, (unsigned long)WINS[h].w & 0xffffffff);
+        wr32(wp + ps * 2 + 12, (unsigned long)WINS[h].h & 0xffffffff);
+        wr32(wp + ps * 2 + 16, flags & 0xffffffff);
+        send_msg(h, 0x47, 0, wp);
+        heap_free(wp);
+    }
     DISPLAY_DIRTY = true;
 }
 
@@ -872,8 +906,8 @@ fn dc_target(hdc: unsigned long): bool {
         T_BMP = d.bitmap;
         T_W = b.w;
         T_H = b.h;
-        T_OX = d.ox;
-        T_OY = d.oy;
+        T_OX = d.ox - d.wox;
+        T_OY = d.oy - d.woy;
         T_CX0 = 0;
         T_CY0 = 0;
         T_CX1 = b.w;
@@ -893,8 +927,8 @@ fn dc_target(hdc: unsigned long): bool {
     let ox = 0;
     let oy = 0;
     client_origin(hw, &ox, &oy);
-    T_OX = ox + d.ox;
-    T_OY = oy + d.oy;
+    T_OX = ox + d.ox - d.wox;
+    T_OY = oy + d.oy - d.woy;
     T_CX0 = ox;
     T_CY0 = oy;
     T_CX1 = ox + client_w(WINS[hw]);
@@ -917,7 +951,7 @@ fn dc_done() {
 fn tpx_set(x: int, y: int, c: int) {
     if (x < T_CX0 || y < T_CY0 || x >= T_CX1 || y >= T_CY1) return;
     if (T_BMP != 0) GOBJS[T_BMP].px[y * T_W + x] = c;
-    else WSURF[T_WIN][y * T_W + x] = c;
+    else WSURF[T_WIN][y * T_W + x] = c & 0xffffff;
 }
 
 fn tpx_get(x: int, y: int): int {
@@ -1166,7 +1200,7 @@ fn dib_load(b: unsigned long) {
         for (y, h) {
             let row = o.topdown ? y : h - 1 - y;
             let p = o.bits + (unsigned long)(row * o.stride);
-            for (x, w) o.px[y * w + x] = (int)((unsigned long)rd32(p + (unsigned long)(x * 4)) & 0xffffff);
+            for (x, w) o.px[y * w + x] = (int)rd32(p + (unsigned long)(x * 4));
         }
         return;
     }
@@ -1253,7 +1287,7 @@ fn blit_px(src: *[]int, sw: int, sh: int, sx: int, sy: int, sww: int, shh: int, 
             let sxx = sx0 + (same ? ii : ii * asw / adw);
             if (sxx < 0 || sxx >= sw) continue;
             let c = (*src)[syy * sw + sxx];
-            if (transparent >= 0 && c == transparent) continue;
+            if (transparent >= 0 && (c & 0xffffff) == (transparent & 0xffffff)) continue;
             if (rop == 0xcc0020 || rop == 0) {
                 tpx_set(tx, ty, c);
             } else if (rop == 0x8800c6) {
@@ -1278,6 +1312,57 @@ fn blit_px(src: *[]int, sw: int, sh: int, sx: int, sy: int, sww: int, shh: int, 
                 tpx_set(tx, ty, tpx_get(tx, ty) | ((~c) & 0xffffff));
             } else {
                 tpx_set(tx, ty, c);
+            }
+        }
+    }
+}
+
+fn blit_alpha_px(src: *[]int, sw: int, sh: int, sx: int, sy: int, sww: int, shh: int, dx: int, dy: int, dw: int, dh: int, blendfn: unsigned long) {
+    if (dw <= 0 || dh <= 0 || sww <= 0 || shh <= 0) return;
+    let sca = (int)((blendfn >> 16) & 0xff);
+    let use_alpha = ((blendfn >> 24) & 1) != 0;
+    if (sca == 0) return;
+    let same = dw == sww && dh == shh;
+    for (j, dh) {
+        let ty = dy + j;
+        if (ty < T_CY0 || ty >= T_CY1) continue;
+        let syy = sy + (same ? j : j * shh / dh);
+        if (syy < 0 || syy >= sh) continue;
+        for (i, dw) {
+            let tx = dx + i;
+            if (tx < T_CX0 || tx >= T_CX1) continue;
+            let sxx = sx + (same ? i : i * sww / dw);
+            if (sxx < 0 || sxx >= sw) continue;
+            let sc = (unsigned int)(*src)[syy * sw + sxx];
+            let sr = (int)((sc >> 16) & 0xff);
+            let sg = (int)((sc >> 8) & 0xff);
+            let sb = (int)(sc & 0xff);
+            let dc = (unsigned int)tpx_get(tx, ty);
+            let dr = (int)((dc >> 16) & 0xff);
+            let dg = (int)((dc >> 8) & 0xff);
+            let db = (int)(dc & 0xff);
+            if (use_alpha) {
+                let sa = (int)((sc >> 24) & 0xff);
+                if (sa == 0) continue;
+                if (sca < 255) {
+                    sr = (sr * sca) / 255;
+                    sg = (sg * sca) / 255;
+                    sb = (sb * sca) / 255;
+                    sa = (sa * sca) / 255;
+                }
+                let inv = 255 - sa;
+                let or_ = sr + (dr * inv) / 255; if (or_ > 255) or_ = 255;
+                let og = sg + (dg * inv) / 255; if (og > 255) og = 255;
+                let ob = sb + (db * inv) / 255; if (ob > 255) ob = 255;
+                let da = (int)((dc >> 24) & 0xff);
+                let oa = sa + (da * inv) / 255; if (oa > 255) oa = 255;
+                tpx_set(tx, ty, (oa << 24) | (or_ << 16) | (og << 8) | ob);
+            } else {
+                let inv = 255 - sca;
+                let or_ = (sr * sca + dr * inv) / 255;
+                let og = (sg * sca + dg * inv) / 255;
+                let ob = (sb * sca + db * inv) / 255;
+                tpx_set(tx, ty, (0xff << 24) | (or_ << 16) | (og << 8) | ob);
             }
         }
     }
@@ -1313,7 +1398,7 @@ fn dib_read(bits: unsigned long, bmi: unsigned long, out: *[]int, w: *int, h: *i
         for (y, bh) {
             let row = td ? y : bh - 1 - y;
             let p = bits + (unsigned long)(row * stride);
-            for (x, bw) (*out).push((int)((unsigned long)rd32(p + (unsigned long)(x * 4)) & 0xffffff));
+            for (x, bw) (*out).push((int)rd32(p + (unsigned long)(x * 4)));
         }
     } else {
         for (y, bh) {
@@ -1458,6 +1543,20 @@ fn def_window_proc(h: unsigned long, msg: unsigned long, wp: unsigned long, lp: 
                     dc_done();
                 }
                 return 1;
+            }
+            return 0;
+        case 0x47:
+            if (win_alive(h) && lp != 0) {
+                let ps = ptr_size();
+                let fl = rd32(lp + ps * 2 + 16);
+                if ((fl & 2) == 0) {
+                    send_msg(h, 0x3, 0, (unsigned long)(WINS[h].x & 0xffff) | ((unsigned long)(WINS[h].y & 0xffff) << 16));
+                }
+                if ((fl & 1) == 0) {
+                    let cw = client_w(WINS[h]);
+                    let ch = client_h(WINS[h]);
+                    send_msg(h, 0x5, 0, (unsigned long)(cw & 0xffff) | ((unsigned long)(ch & 0xffff) << 16));
+                }
             }
             return 0;
         case 0x81:

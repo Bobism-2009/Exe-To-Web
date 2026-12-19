@@ -734,6 +734,7 @@ fn res_find_in_dir(base: unsigned long, dir: unsigned long, id: unsigned long, n
 let MUI_BASE: map[int]unsigned long;
 let MUN_BASE: map[int]unsigned long;
 let RES_BASE: map[unsigned long]unsigned long;
+let DATAFILE_MOD: map[string]int;
 
 fn map_res_pe(raw: string): unsigned long {
     if (len(raw) < 0x100 || b8(raw, 0) != 0x4d || b8(raw, 1) != 0x5a) return 0;
@@ -868,9 +869,45 @@ fn resource_data(mi: int, hrsrc: unsigned long): unsigned long {
     return base + (unsigned long)rd32(hrsrc);
 }
 
+fn load_datafile_module(name0: string): unsigned long {
+    let nm = replace_all(name0, "/", "\\");
+    let bs = nm.last_index_of("\\");
+    let base_nm = bs >= 0 ? nm.substring(bs + 1, -1) : nm;
+    let key = lower(base_nm);
+    if (DATAFILE_MOD.has(key)) return MODS[DATAFILE_MOD[key]].base;
+    let cands: []string = [
+        nm,
+        "C:\\NXW\\" + base_nm,
+        "C:\\NXW\\en-US\\" + base_nm,
+        "C:\\NXW\\SystemResources\\" + base_nm
+    ];
+    let raw = "";
+    for (p in cands) {
+        if (fs_has_file(p)) { raw = fs_get(p); break; }
+    }
+    if (len(raw) < 0x100) return 0;
+    let base = map_res_pe(raw);
+    if (base == 0) return 0;
+    let pe = (int)b32(raw, 0x3c);
+    let img_sz = (unsigned long)b32(raw, pe + 24 + 56);
+    let m: LMod;
+    m.name = base_nm;
+    m.base = base;
+    m.size = img_sz;
+    m.pkg_index = -1;
+    m.synthetic = false;
+    m.is_dll = true;
+    m.entry = 0;
+    MODS.push(m);
+    let idx = len(MODS) - 1;
+    DATAFILE_MOD[key] = idx;
+    return base;
+}
+
 fn resource_module_of(h: unsigned long): int {
-    let mi = module_index_of_handle(h);
-    if (mi < 0) mi = module_index_of_addr(h);
+    let h2 = h & ~(unsigned long)3;
+    let mi = module_index_of_handle(h2);
+    if (mi < 0) mi = module_index_of_addr(h2);
     return mi;
 }
 
@@ -1590,7 +1627,18 @@ fn reg_kernel() {
         api_p(k, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return load_library(arg_tstr(0, API_P == 1)); });
     }
     for (nm in ["LoadLibraryExA", "LoadLibraryExW"]) {
-        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long { return load_library(arg_tstr(0, API_P == 1)); });
+        api_p(k, nm, 3, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let s = arg_tstr(0, API_P == 1);
+            let flags = arg32(2);
+            if ((flags & 0x62) != 0) {
+                let df = load_datafile_module(s);
+                if (df != 0) return df;
+            }
+            let h = load_library(s);
+            if (h != 0) return h;
+            let df2 = load_datafile_module(s);
+            return df2;
+        });
     }
     api(k, "FreeLibrary", 1, fn (): unsigned long { return 1; });
     api(k, "FreeLibraryAndExitThread", 2, fn (): unsigned long {
@@ -2082,6 +2130,48 @@ fn reg_kernel() {
     api(k, "EventSetInformation", PE64 ? 4 : 5, fn (): unsigned long { return 0; });
     api(k, "EventWrite", PE64 ? 4 : 5, fn (): unsigned long { return 0; });
     api(k, "EventWriteTransfer", PE64 ? 6 : 7, fn (): unsigned long { return 0; });
+    api(k, "Wow64DisableWow64FsRedirection", 1, fn (): unsigned long {
+        if (arg(0) != 0) wrptr(arg(0), 0);
+        return 1;
+    });
+    api(k, "Wow64RevertWow64FsRedirection", 1, fn (): unsigned long { return 1; });
+    api(k, "IsTextUnicode", 3, fn (): unsigned long { return 0; });
+    api(k, "RegisterTraceGuidsW", 8, fn (): unsigned long {
+        if (arg(6) != 0) wr64(arg(6), 1);
+        return 0;
+    });
+    api(k, "UnregisterTraceGuids", PE64 ? 1 : 2, fn (): unsigned long { return 0; });
+    api(k, "TraceEvent", PE64 ? 2 : 3, fn (): unsigned long { return 0; });
+    api(k, "GetTraceEnableFlags", PE64 ? 1 : 2, fn (): unsigned long { return 0; });
+    api(k, "GetTraceEnableLevel", PE64 ? 1 : 2, fn (): unsigned long { return 0; });
+    api(k, "GetTraceLoggerHandle", 1, fn (): unsigned long { return 0; });
+    api(k, "PathCchAppend", 3, fn (): unsigned long {
+        let dst = arg(0);
+        let cap = (int)arg32(1);
+        let add = arg(2) != 0 ? read_wstr(arg(2), 1024) : "";
+        if (dst == 0 || cap <= 0) return 0x80070057;
+        let cur = read_wstr(dst, cap);
+        let res = cur;
+        if (len(add) > 0) {
+            if (len(res) > 0 && !res.ends_with("\\") && !add.starts_with("\\")) res += "\\";
+            res += add;
+        }
+        if (len(res) >= cap) res = res.substring(0, cap - 1);
+        write_wstr(dst, res);
+        return 0;
+    });
+    api(k, "PathCchRemoveFileSpec", 2, fn (): unsigned long {
+        let dst = arg(0);
+        let cap = (int)arg32(1);
+        if (dst == 0 || cap <= 0) return 0x80070057;
+        let cur = read_wstr(dst, cap);
+        let bs = cur.last_index_of("\\");
+        if (bs < 0) return 1;
+        let res = cur.substring(0, bs == 2 && cur[1] == ':' ? 3 : bs);
+        if (len(res) >= cap) res = res.substring(0, cap - 1);
+        write_wstr(dst, res);
+        return 0;
+    });
     api(k, "ResolveDelayLoadedAPI", 6, fn (): unsigned long {
         let base = arg(0);
         let desc = arg(1);
@@ -3797,6 +3887,7 @@ fn win32_init() {
     MUI_BASE.clear();
     MUN_BASE.clear();
     RES_BASE.clear();
+    DATAFILE_MOD.clear();
     FLS_USED.clear();
     TIMER_DUE.clear();
     TIMER_PERIOD.clear();

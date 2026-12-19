@@ -339,6 +339,19 @@ fn bitblt(dst: unsigned long, dx: int, dy: int, dw: int, dh: int, src: unsigned 
     dc_done();
 }
 
+fn alpha_blend(dst: unsigned long, dx: int, dy: int, dw: int, dh: int, src: unsigned long, sx: int, sy: int, sw: int, sh: int, blendfn: unsigned long) {
+    if (src == 0) return;
+    let px: []int;
+    let w = 0;
+    let h = 0;
+    let ox = 0;
+    let oy = 0;
+    if (!dc_pixels(src, &px, &w, &h, &ox, &oy)) return;
+    if (!dc_target(dst)) return;
+    blit_alpha_px(&px, w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, blendfn);
+    dc_done();
+}
+
 fn create_dib_section(bmi: unsigned long, out_bits: unsigned long): unsigned long {
     let w = 0;
     let h = 0;
@@ -382,8 +395,8 @@ fn bitmap_from_dib(b: unsigned long, bits: unsigned long, bmi: unsigned long) {
 
 fn get_dibits(b: unsigned long, start: int, lines: int, bits: unsigned long, bmi: unsigned long): unsigned long {
     if (!GOBJS.has(b)) return 0;
+    if (GOBJS[b].bits != 0) dib_load(b);
     let o = GOBJS[b];
-    if (o.bits != 0) dib_load(b);
     if (bits == 0) {
         // fill in the header
         wr32(bmi + 4, (unsigned long)o.w);
@@ -460,6 +473,21 @@ fn load_bitmap_resource(inst: unsigned long, name: unsigned long, wide: bool): u
     if (rd32(bmi + 16) == 3) off += 12;
     let b = new_bitmap(w, h, 32);
     bitmap_from_dib(b, bmi + off, bmi);
+    let stride = w * 4;
+    let bits = heap_alloc((unsigned long)(stride * h), true);
+    if (bits != 0) {
+        let o = &GOBJS[b];
+        o.bits = bits;
+        o.stride = stride;
+        o.topdown = false;
+        for (y, h) {
+            let dy = h - 1 - y;
+            for (x, w) {
+                let rgb = (unsigned int)o.px[y * w + x] & 0xffffff;
+                wr32(bits + (unsigned long)(dy * stride + x * 4), 0xff000000 | rgb);
+            }
+        }
+    }
     return b;
 }
 
@@ -522,6 +550,54 @@ fn get_message_impl(remove_flag: bool, blocking: bool): unsigned long {
     }
     api_wait_expired(0xffffffff);
     return api_block();
+}
+
+fn sys_metric(idx: int): unsigned long {
+    switch (idx) {
+        case 0: return (unsigned long)SCREEN_W;
+        case 1: return (unsigned long)SCREEN_H;
+        case 2: return 17;
+        case 3: return 17;
+        case 4: return 23;
+        case 5: return 1;
+        case 6: return 1;
+        case 7: return 3;
+        case 8: return 3;
+        case 11: return 32;
+        case 12: return 32;
+        case 13: return 32;
+        case 14: return 32;
+        case 15: return 20;
+        case 16: return SCREEN_W;
+        case 17: return SCREEN_H - 40;
+        case 19: return 1;
+        case 23: return 0;
+        case 28: return 112;
+        case 29: return 27;
+        case 30: return 36;
+        case 31: return 22;
+        case 32: return 8;
+        case 33: return 8;
+        case 34: return 36;
+        case 35: return 27;
+        case 36: return 4;
+        case 37: return 4;
+        case 43: return 3;
+        case 49: return 16;
+        case 50: return 16;
+        case 61: return SCREEN_W + 16;
+        case 62: return SCREEN_H - 24;
+        case 75: return 1;
+        case 76: return 0;
+        case 77: return 0;
+        case 78: return (unsigned long)SCREEN_W;
+        case 79: return (unsigned long)SCREEN_H;
+        case 80: return 1;
+        case 81: return 1;
+        case 92: return 4;
+        default: return 0;
+    }
+    return 0;
 }
 
 fn reg_user32() {
@@ -656,11 +732,12 @@ fn reg_user32() {
         if (!win_alive(arg(0))) return 0;
         let old = WINS[arg(0)].parent;
         WINS[arg(0)].parent = arg(1);
+        win_order_to_end(arg(0));
         return old;
     });
     api(u, "GetAncestor", 2, fn (): unsigned long {
         if (!win_alive(arg(0))) return 0;
-        if (arg32(1) == 1) return WINS[arg(0)].parent;
+        if (arg32(1) == 1) return WINS[arg(0)].parent != 0 ? WINS[arg(0)].parent : (unsigned long)(0x10010 - 2);
         return top_of(arg(0));
     });
     api(u, "GetWindow", 2, fn (): unsigned long {
@@ -1312,53 +1389,14 @@ fn reg_user32() {
     api(u, "GetSysColor", 1, fn (): unsigned long { return colorref_of_rgb(sys_color((int)arg32(0))); });
     api(u, "GetSysColorBrush", 1, fn (): unsigned long { return arg(0) + 1; });
     api(u, "GetSystemMetrics", 1, fn (): unsigned long {
-        switch ((int)arg32(0)) {
-            case 0: return (unsigned long)SCREEN_W;
-            case 1: return (unsigned long)SCREEN_H;
-            case 2: return 17;
-            case 3: return 17;
-            case 4: return 23;
-            case 5: return 1;
-            case 6: return 1;
-            case 7: return 3;
-            case 8: return 3;
-            case 11: return 32;
-            case 12: return 32;
-            case 13: return 32;
-            case 14: return 32;
-            case 15: return 20;
-            case 16: return SCREEN_W;
-            case 17: return SCREEN_H - 40;
-            case 19: return 1;
-            case 23: return 0;
-            case 28: return 112;
-            case 29: return 27;
-            case 30: return 36;
-            case 31: return 22;
-            case 32: return 8;
-            case 33: return 8;
-            case 34: return 36;
-            case 35: return 27;
-            case 36: return 4;
-            case 37: return 4;
-            case 43: return 3;
-            case 49: return 16;
-            case 50: return 16;
-            case 61: return SCREEN_W + 16;
-            case 62: return SCREEN_H - 24;
-            case 75: return 1;
-            case 76: return 0;
-            case 77: return 0;
-            case 78: return (unsigned long)SCREEN_W;
-            case 79: return (unsigned long)SCREEN_H;
-            case 80: return 1;
-            case 81: return 1;
-            case 92: return 4;
-            default: return 0;
-        }
-        return 0;
+        return sys_metric((int)arg32(0));
     });
-    api(u, "GetSystemMetricsForDpi", 2, fn (): unsigned long { return 0; });
+    api(u, "GetSystemMetricsForDpi", 2, fn (): unsigned long {
+        let v = sys_metric((int)arg32(0));
+        let dpi = (int)arg32(1);
+        if (dpi > 0 && dpi != 96 && v > 1) return (v * (unsigned long)dpi + 48) / 96;
+        return v;
+    });
     for (nm in ["SystemParametersInfoA", "SystemParametersInfoW"]) {
         api(u, nm, 4, fn (): unsigned long {
             let act = arg32(0);
@@ -1405,7 +1443,40 @@ fn reg_user32() {
     api(u, "CreateIconFromResourceEx", 7, fn (): unsigned long { return 0x60101; });
     api(u, "DestroyIcon", 1, fn (): unsigned long { return 1; });
     api(u, "DestroyCursor", 1, fn (): unsigned long { return 1; });
-    api(u, "CopyImage", 5, fn (): unsigned long { return arg(0); });
+    api(u, "CopyImage", 5, fn (): unsigned long {
+        let src = arg(0);
+        let cx = (int)sx32(arg(2));
+        let cy = (int)sx32(arg(3));
+        let flags = arg32(4);
+        if (!GOBJS.has(src) || GOBJS[src].kind != GO_BITMAP) return src;
+        if (GOBJS[src].bits != 0) dib_load(src);
+        let so = GOBJS[src];
+        let tw = cx > 0 ? cx : so.w;
+        let th = cy > 0 ? cy : so.h;
+        if (tw <= 0) tw = 1;
+        if (th <= 0) th = 1;
+        let nb = new_bitmap(tw, th, 32);
+        for (y, th) {
+            let sy = so.h > 0 ? (y * so.h / th) : 0;
+            for (x, tw) {
+                let sx = so.w > 0 ? (x * so.w / tw) : 0;
+                GOBJS[nb].px[y * tw + x] = so.px[sy * so.w + sx];
+            }
+        }
+        if ((flags & 0x2000) != 0 || so.bits != 0) {
+            let stride = tw * 4;
+            let bits = heap_alloc((unsigned long)(stride * th), true);
+            if (bits != 0) {
+                let no = &GOBJS[nb];
+                no->bits = bits;
+                no->stride = stride;
+                no->topdown = so.topdown;
+                dib_store(nb);
+            }
+        }
+        if ((flags & 0x0008) != 0) GOBJS.remove(src);
+        return nb;
+    });
     api(u, "SetCursor", 1, fn (): unsigned long { return 0x60000 + 32512; });
     api(u, "GetCursor", 0, fn (): unsigned long { return 0x60000 + 32512; });
     api(u, "ShowCursor", 1, fn (): unsigned long {
@@ -1928,6 +1999,79 @@ fn reg_user32() {
     api(u, "SendInput", 3, fn (): unsigned long { return arg32(0); });
     api(u, "BlockInput", 1, fn (): unsigned long { return 1; });
     api(u, "ExitWindowsEx", 2, fn (): unsigned long { return 0; });
+    api(u, "GetProcessDefaultLayout", 1, fn (): unsigned long {
+        if (arg(0) != 0) wr32(arg(0), 0);
+        return 1;
+    });
+    api(u, "LogicalToPhysicalPointForPerMonitorDPI", 2, fn (): unsigned long { return 1; });
+    api(u, "VkKeyScanExW", 2, fn (): unsigned long {
+        let ch = (int)(arg32(0) & 0xffff);
+        if (ch >= 0x61 && ch <= 0x7a) return (unsigned long)(ch - 0x20);
+        if (ch >= 0x41 && ch <= 0x5a) return (unsigned long)(ch | 0x100);
+        return (unsigned long)(ch & 0xff);
+    });
+    api(u, "InternalGetWindowText", 3, fn (): unsigned long {
+        let h = arg(0);
+        let p = arg(1);
+        let cap = (int)arg32(2);
+        if (!win_alive(h) || p == 0 || cap <= 0) return 0;
+        let s = WINS[h].title;
+        if (len(s) >= cap) s = s.substring(0, cap - 1);
+        write_wstr(p, s);
+        return (unsigned long)len(s);
+    });
+    api(u, "DrawFrameControl", 4, fn (): unsigned long {
+        if (dc_target(arg(0))) {
+            let l = 0; let t = 0; let r = 0; let b = 0;
+            read_rect(arg(1), &l, &t, &r, &b);
+            tfill(T_OX + l, T_OY + t, T_OX + r, T_OY + b, 0x808080);
+            tfill(T_OX + l + 1, T_OY + t + 1, T_OX + r - 1, T_OY + b - 1, 0xe1e1e1);
+            dc_done();
+        }
+        return 1;
+    });
+    api(u, "GetIconInfo", 2, fn (): unsigned long {
+        let out = arg(1);
+        if (out == 0) return 0;
+        let ps = ptr_size();
+        mem_fill(out, 0, ps == 8 ? 32 : 20);
+        wr32(out, 1);
+        wrptr(out + 12, new_bitmap(16, 16, 1));
+        wrptr(out + 12 + ps, new_bitmap(16, 16, 32));
+        return 1;
+    });
+    api(u, "IsWinEventHookInstalled", 1, fn (): unsigned long { return 0; });
+    api(u, "ChildWindowFromPointEx", PE64 ? 3 : 4, fn (): unsigned long {
+        let parent = arg(0);
+        let px = PE64 ? (int)sx32(arg(1) & 0xffffffff) : (int)sx32(arg(1));
+        let py = PE64 ? (int)sx32(arg(1) >> 32) : (int)sx32(arg(2));
+        if (!win_alive(parent)) return 0;
+        let i = len(WIN_ORDER) - 1;
+        while (i >= 0) {
+            let c = WIN_ORDER[i];
+            if (win_alive(c) && WINS[c].parent == parent && WINS[c].visible) {
+                let cw = WINS[c];
+                if (px >= cw.x && px < cw.x + cw.w && py >= cw.y && py < cw.y + cw.h) return c;
+            }
+            i -= 1;
+        }
+        return parent;
+    });
+    api(u, "IsTopLevelWindow", 1, fn (): unsigned long {
+        let h = arg(0);
+        return (win_alive(h) && WINS[h].parent == 0) ? (unsigned long)1 : (unsigned long)0;
+    });
+    api(u, "RegisterSystemThread", 2, fn (): unsigned long { return 0; });
+    api(u, "IsWindowInDestroy", 1, fn (): unsigned long { return 0; });
+    api(u, "IsWindowUnicode", 1, fn (): unsigned long { return 1; });
+    api(u, "#2559", 4, fn (): unsigned long {
+        if (arg(3) != 0) write_rect(arg(3), 0, 0, SCREEN_W, SCREEN_H);
+        return 1;
+    });
+    api(u, "#2704", 2, fn (): unsigned long { return 1; });
+    api(u, "#2705", 1, fn (): unsigned long { return 0; });
+    api(u, "#2706", 1, fn (): unsigned long { return 0; });
+    api(u, "#2707", 1, fn (): unsigned long { return 96; });
     api(u, "GetWindowInfo", 2, fn (): unsigned long {
         let h = arg(0);
         if (!win_alive(h)) return 0;
@@ -2169,11 +2313,14 @@ fn reg_gdi32() {
         return arg32(1);
     });
     api(g, "SetBitmapBits", 3, fn (): unsigned long {
-        if (!GOBJS.has(arg(0))) return 0;
-        let o = &GOBJS[arg(0)];
+        let hb = arg(0);
+        if (!GOBJS.has(hb)) return 0;
+        if (GOBJS[hb].bits != 0) dib_load(hb);
+        let o = &GOBJS[hb];
         let n = (int)arg32(1) / 4;
         let _m2 = n < len(o.px) ? n : len(o.px);
-        for (i, _m2) o.px[i] = (int)((unsigned long)rd32(arg(2) + (unsigned long)(i * 4)) & 0xffffff);
+        for (i, _m2) o.px[i] = (int)rd32(arg(2) + (unsigned long)(i * 4));
+        if (o.bits != 0) dib_store(hb);
         return arg32(1);
     });
     api(g, "GetBitmapDimensionEx", 2, fn (): unsigned long { return 0; });
@@ -2215,7 +2362,15 @@ fn reg_gdi32() {
         return 1;
     });
     api(g, "AlphaBlend", 11, fn (): unsigned long {
-        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), 0xcc0020, -1);
+        alpha_blend(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), arg32(10));
+        return 1;
+    });
+    api("msimg32", "AlphaBlend", 11, fn (): unsigned long {
+        alpha_blend(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), arg32(10));
+        return 1;
+    });
+    api("msimg32", "TransparentBlt", 11, fn (): unsigned long {
+        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), 0xcc0020, rgb_of_colorref(arg32(10)));
         return 1;
     });
     api(g, "MaskBlt", 12, fn (): unsigned long {
@@ -2552,7 +2707,26 @@ fn reg_gdi32() {
         DCS[arg(0)].oy += (int)sx32(arg(2));
         return 1;
     });
-    for (nm in ["SetWindowOrgEx", "SetViewportExtEx", "SetWindowExtEx", "ScaleViewportExtEx", "ScaleWindowExtEx", "GetWindowOrgEx", "GetViewportExtEx", "GetWindowExtEx", "SetWorldTransform", "ModifyWorldTransform", "GetWorldTransform", "LPtoDP", "DPtoLP"]) {
+    api(g, "SetWindowOrgEx", 4, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        let d = &DCS[arg(0)];
+        if (arg(3) != 0) {
+            wr32(arg(3), (unsigned long)d->wox & 0xffffffff);
+            wr32(arg(3) + 4, (unsigned long)d->woy & 0xffffffff);
+        }
+        d->wox = (int)sx32(arg(1));
+        d->woy = (int)sx32(arg(2));
+        return 1;
+    });
+    api(g, "GetWindowOrgEx", 2, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        if (arg(1) != 0) {
+            wr32(arg(1), (unsigned long)DCS[arg(0)].wox & 0xffffffff);
+            wr32(arg(1) + 4, (unsigned long)DCS[arg(0)].woy & 0xffffffff);
+        }
+        return 1;
+    });
+    for (nm in ["SetViewportExtEx", "SetWindowExtEx", "ScaleViewportExtEx", "ScaleWindowExtEx", "GetViewportExtEx", "GetWindowExtEx", "SetWorldTransform", "ModifyWorldTransform", "GetWorldTransform", "LPtoDP", "DPtoLP"]) {
         let n = 4;
         if (nm.starts_with("Scale")) n = 6;
         else if (nm.starts_with("Get") || nm == "SetWorldTransform") n = 2;
@@ -2611,7 +2785,17 @@ fn reg_gdi32() {
     api(g, "GetPolyFillMode", 1, fn (): unsigned long { return 1; });
     api(g, "RectVisible", 2, fn (): unsigned long { return 1; });
     api(g, "PtVisible", 3, fn (): unsigned long { return 1; });
-    api(g, "OffsetWindowOrgEx", 4, fn (): unsigned long { return 1; });
+    api(g, "OffsetWindowOrgEx", 4, fn (): unsigned long {
+        if (!DCS.has(arg(0))) return 0;
+        let d = &DCS[arg(0)];
+        if (arg(3) != 0) {
+            wr32(arg(3), (unsigned long)d->wox & 0xffffffff);
+            wr32(arg(3) + 4, (unsigned long)d->woy & 0xffffffff);
+        }
+        d->wox += (int)sx32(arg(1));
+        d->woy += (int)sx32(arg(2));
+        return 1;
+    });
     api(g, "SetTextCharacterExtra", 2, fn (): unsigned long { return 0; });
     let ggrad = fn (): unsigned long {
         let hdc = arg(0);
@@ -2768,6 +2952,43 @@ fn reg_gdi32() {
         for (i, (int)arg32(2)) wr16(arg(3) + (unsigned long)(i * 2), rd16(arg(1) + (unsigned long)(i * 2)));
         return arg32(2);
     });
+    api(g, "SetLayout", 2, fn (): unsigned long { return 0; });
+    api(g, "GetLayout", 1, fn (): unsigned long { return 0; });
+    api(g, "GetDCOrgEx", 2, fn (): unsigned long {
+        let hdc = arg(0);
+        let pt = arg(1);
+        if (pt != 0) {
+            let ox = 0;
+            let oy = 0;
+            if (DCS.has(hdc) && win_alive(DCS[hdc].hwnd)) {
+                screen_origin(DCS[hdc].hwnd, &ox, &oy);
+            }
+            wr32(pt, (unsigned long)ox & 0xffffffff);
+            wr32(pt + 4, (unsigned long)oy & 0xffffffff);
+        }
+        return 1;
+    });
+    api(g, "CreateDIBPatternBrushPt", 2, fn (): unsigned long { return new_brush(0xe0e0e0, 0); });
+    api(g, "DeleteEnhMetaFile", 1, fn (): unsigned long { return 1; });
+    api(g, "PlayEnhMetaFile", 3, fn (): unsigned long { return 1; });
+    api(g, "GetEnhMetaFileHeader", 3, fn (): unsigned long { return 0; });
+    api(g, "ScriptItemize", 7, fn (): unsigned long {
+        let n = (int)arg32(1);
+        let items = arg(5);
+        let pc = arg(6);
+        if (items != 0) {
+            mem_fill(items, 0, 16);
+            wr32(items, 0);
+            wr32(items + 8, (unsigned long)n);
+        }
+        if (pc != 0) wr32(pc, 1);
+        return 0;
+    });
+    api(g, "ScriptBreak", 4, fn (): unsigned long {
+        let n = (int)arg32(1);
+        if (arg(3) != 0 && n > 0) mem_fill(arg(3), 0, (unsigned long)n);
+        return 0;
+    });
     api(g, "ChoosePixelFormat", 2, fn (): unsigned long { return 1; });
     api(g, "SetPixelFormat", 3, fn (): unsigned long {
         gl_set_pixel_format(arg(0));
@@ -2792,7 +3013,7 @@ fn reg_gdi32() {
         return 1;
     });
     api(g, "GdiAlphaBlend", 11, fn (): unsigned long {
-        bitblt(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), 0xcc0020, -1);
+        alpha_blend(arg(0), (int)sx32(arg(1)), (int)sx32(arg(2)), (int)sx32(arg(3)), (int)sx32(arg(4)), arg(5), (int)sx32(arg(6)), (int)sx32(arg(7)), (int)sx32(arg(8)), (int)sx32(arg(9)), arg32(10));
         return 1;
     });
     api(g, "GdiTransparentBlt", 11, fn (): unsigned long {

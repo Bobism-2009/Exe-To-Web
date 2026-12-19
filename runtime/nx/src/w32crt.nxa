@@ -872,6 +872,36 @@ fn reg_crt() {
     api(c, "__processing_throw", 0, fn (): unsigned long { return CRT_ERRBUF + 160; });
     api(c, "__uncaught_exception", 0, fn (): unsigned long { return 0; });
     api(c, "__uncaught_exceptions", 0, fn (): unsigned long { return 0; });
+    api(c, "??1type_info@@UAE@XZ", 0, fn (): unsigned long { return 0; });
+    api(c, "?terminate@@YAXXZ", 0, fn (): unsigned long { return 0; });
+    api(c, "_XcptFilter", 0, fn (): unsigned long { return 0; });
+    api(c, "_resetstkoflw", 0, fn (): unsigned long { return 1; });
+    api(c, "iswascii", 0, fn (): unsigned long { return arg32(0) < 0x80 ? (unsigned long)1 : (unsigned long)0; });
+    api(c, "wcstok", 0, fn (): unsigned long {
+        let s = arg(0);
+        if (s != 0) CRT_WCSTOK = s;
+        if (CRT_WCSTOK == 0) return 0;
+        let delim = read_wstr(arg(1), 256);
+        let p = CRT_WCSTOK;
+        while (rd16(p) != 0) {
+            let ch = utf8_of_code(rd16(p));
+            if (delim.index_of(ch) < 0) break;
+            p += 2;
+        }
+        if (rd16(p) == 0) { CRT_WCSTOK = 0; return 0; }
+        let start = p;
+        while (rd16(p) != 0) {
+            let ch = utf8_of_code(rd16(p));
+            if (delim.index_of(ch) >= 0) {
+                wr16(p, 0);
+                CRT_WCSTOK = p + 2;
+                return start;
+            }
+            p += 2;
+        }
+        CRT_WCSTOK = 0;
+        return start;
+    });
     api(c, "__RTDynamicCast", 0, fn (): unsigned long {
         let inptr = arg(0);
         let vfdelta = arg(1);

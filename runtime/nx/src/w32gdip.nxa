@@ -215,9 +215,533 @@ fn gdip_blit(gr: unsigned long, img: unsigned long, dx: int, dy: int, dw: int, d
     }
 }
 
+fn gdip_read_stream(stm: unsigned long): string {
+    if (stm == 0) return "";
+    if (HSTREAMS.has(stm)) {
+        let hs = HSTREAMS[stm];
+        if (hs.buf == 0 || hs.size == 0) return "";
+        let n = hs.size > 0x2000000 ? (unsigned long)0x2000000 : hs.size;
+        return mem_read_str(hs.buf, n);
+    }
+    let vt = rdptr(stm);
+    if (vt < 0x10000) return "";
+    let ps = ptr_size();
+    let fn_seek = rdptr(vt + ps * 5);
+    let fn_read = rdptr(vt + ps * 3);
+    if (fn_seek != 0) {
+        if (PE64) {
+            let a: []unsigned long = [stm, 0, 0, 0];
+            call_guest(fn_seek, a);
+        } else {
+            let a: []unsigned long = [stm, 0, 0, 0, 0];
+            call_guest(fn_seek, a);
+        }
+    }
+    if (fn_read == 0) return "";
+    let buf = heap_alloc(4096 + 8, true);
+    if (buf == 0) return "";
+    let out = "";
+    let guard = 0;
+    while (guard < 4096) {
+        wr32(buf + 4096, 0);
+        let hr = call_guest4(fn_read, stm, buf, 4096, buf + 4096) & 0xffffffff;
+        let got = (unsigned long)rd32(buf + 4096);
+        if (got == 0) break;
+        if (got > 4096) got = 4096;
+        out += mem_read_str(buf, got);
+        if (hr != 0 || got < 4096) break;
+        guard += 1;
+    }
+    heap_free(buf);
+    return out;
+}
+
+fn png_be32(s: string, o: int): unsigned int {
+    return ((unsigned int)b8(s, o) << 24) | ((unsigned int)b8(s, o + 1) << 16) | ((unsigned int)b8(s, o + 2) << 8) | (unsigned int)b8(s, o + 3);
+}
+
+fn png_paeth(a: int, b: int, c: int): int {
+    let p = a + b - c;
+    let pa = p - a; if (pa < 0) pa = -pa;
+    let pb = p - b; if (pb < 0) pb = -pb;
+    let pc = p - c; if (pc < 0) pc = -pc;
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+}
+
+fn gdip_decode_png(raw: string): unsigned long {
+    if (len(raw) < 33) return 0;
+    let w = 0;
+    let h = 0;
+    let bitd = 8;
+    let ctype = 6;
+    let plte = "";
+    let trns = "";
+    let idat = "";
+    let pos = 8;
+    while (pos + 12 <= len(raw)) {
+        let clen = (int)png_be32(raw, pos);
+        let tag = raw.substring(pos + 4, 4);
+        let dpos = pos + 8;
+        if (clen < 0 || dpos + clen + 4 > len(raw)) break;
+        if (tag == "IHDR" && clen >= 13) {
+            w = (int)png_be32(raw, dpos);
+            h = (int)png_be32(raw, dpos + 4);
+            bitd = b8(raw, dpos + 8);
+            ctype = b8(raw, dpos + 9);
+        } else if (tag == "PLTE") {
+            plte = raw.substring(dpos, clen);
+        } else if (tag == "tRNS") {
+            trns = raw.substring(dpos, clen);
+        } else if (tag == "IDAT") {
+            idat += raw.substring(dpos, clen);
+        } else if (tag == "IEND") {
+            break;
+        }
+        pos = dpos + clen + 4;
+    }
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || len(idat) < 6) return 0;
+    let zoff = 2;
+    if ((b8(idat, 1) & 0x20) != 0) zoff = 6;
+    let ok = false;
+    let dec = inflate_raw(idat.substring(zoff, -1), &ok);
+    if (!ok || len(dec) == 0) return 0;
+    let ch = ctype == 6 ? 4 : (ctype == 2 ? 3 : (ctype == 4 ? 2 : 1));
+    let bpp_bytes = (bitd * ch + 7) / 8;
+    if (bpp_bytes < 1) bpp_bytes = 1;
+    let row_bytes = (w * bitd * ch + 7) / 8;
+    if (len(dec) < h * (row_bytes + 1)) return 0;
+    let cur = new unsigned char[row_bytes];
+    let prev = new unsigned char[row_bytes];
+    memset(prev, 0, (unsigned long)row_bytes);
+    let id = gdip_alloc_bm(w, h);
+    let y = 0;
+    while (y < h) {
+        let ro = y * (row_bytes + 1);
+        let filt = b8(dec, ro);
+        let i = 0;
+        while (i < row_bytes) {
+            let x = b8(dec, ro + 1 + i);
+            let a = i >= bpp_bytes ? (int)cur[i - bpp_bytes] : 0;
+            let b = (int)prev[i];
+            let c = i >= bpp_bytes ? (int)prev[i - bpp_bytes] : 0;
+            let v = x;
+            if (filt == 1) v = (x + a) & 0xff;
+            else if (filt == 2) v = (x + b) & 0xff;
+            else if (filt == 3) v = (x + ((a + b) >> 1)) & 0xff;
+            else if (filt == 4) v = (x + png_paeth(a, b, c)) & 0xff;
+            cur[i] = (unsigned char)v;
+            i += 1;
+        }
+        let px = 0;
+        while (px < w) {
+            let argb: unsigned int = 0xff000000;
+            if (ctype == 6 && bitd == 8) {
+                let o = px * 4;
+                argb = ((unsigned int)cur[o + 3] << 24) | ((unsigned int)cur[o] << 16) | ((unsigned int)cur[o + 1] << 8) | (unsigned int)cur[o + 2];
+            } else if (ctype == 2 && bitd == 8) {
+                let o = px * 3;
+                argb = 0xff000000 | ((unsigned int)cur[o] << 16) | ((unsigned int)cur[o + 1] << 8) | (unsigned int)cur[o + 2];
+            } else if (ctype == 4 && bitd == 8) {
+                let o = px * 2;
+                let g = (unsigned int)cur[o];
+                argb = ((unsigned int)cur[o + 1] << 24) | (g << 16) | (g << 8) | g;
+            } else if (ctype == 0 && bitd == 8) {
+                let g = (unsigned int)cur[px];
+                argb = 0xff000000 | (g << 16) | (g << 8) | g;
+            } else if (ctype == 3) {
+                let idx = bitd == 8 ? (int)cur[px] : (bitd == 4 ? ((cur[px >> 1] >> ((1 - (px & 1)) * 4)) & 0xf) : ((cur[px >> 3] >> (7 - (px & 7))) & 1));
+                let r: unsigned int = idx * 3 + 2 < len(plte) ? (unsigned int)b8(plte, idx * 3) : 0;
+                let g: unsigned int = idx * 3 + 2 < len(plte) ? (unsigned int)b8(plte, idx * 3 + 1) : 0;
+                let bv: unsigned int = idx * 3 + 2 < len(plte) ? (unsigned int)b8(plte, idx * 3 + 2) : 0;
+                let al: unsigned int = idx < len(trns) ? (unsigned int)b8(trns, idx) : 255;
+                argb = (al << 24) | (r << 16) | (g << 8) | bv;
+            }
+            GDIP[id].px[y * w + px] = argb;
+            px += 1;
+        }
+        memcpy(prev, cur, (unsigned long)row_bytes);
+        y += 1;
+    }
+    delete[] cur;
+    delete[] prev;
+    return id;
+}
+
+fn gdip_decode_bmp(raw: string): unsigned long {
+    if (len(raw) < 54) return 0;
+    let off = (int)b32(raw, 10);
+    let w = (int)b32(raw, 18);
+    let h0 = (int)b32(raw, 22);
+    let td = h0 < 0;
+    let h = td ? -h0 : h0;
+    let bpp = b16(raw, 28);
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return 0;
+    let id = gdip_alloc_bm(w, h);
+    let stride = ((w * bpp + 31) / 32) * 4;
+    let y = 0;
+    while (y < h) {
+        let sy = td ? y : (h - 1 - y);
+        let ro = off + sy * stride;
+        let x = 0;
+        while (x < w) {
+            let argb: unsigned int = 0xff000000;
+            if (bpp == 32 && ro + x * 4 + 3 < len(raw)) {
+                let b = (unsigned int)b8(raw, ro + x * 4);
+                let g = (unsigned int)b8(raw, ro + x * 4 + 1);
+                let r = (unsigned int)b8(raw, ro + x * 4 + 2);
+                let a = (unsigned int)b8(raw, ro + x * 4 + 3);
+                argb = (a << 24) | (r << 16) | (g << 8) | b;
+            } else if (bpp == 24 && ro + x * 3 + 2 < len(raw)) {
+                let b = (unsigned int)b8(raw, ro + x * 3);
+                let g = (unsigned int)b8(raw, ro + x * 3 + 1);
+                let r = (unsigned int)b8(raw, ro + x * 3 + 2);
+                argb = 0xff000000 | (r << 16) | (g << 8) | b;
+            }
+            GDIP[id].px[y * w + x] = argb;
+            x += 1;
+        }
+        y += 1;
+    }
+    return id;
+}
+
+fn gdip_decode_image(raw: string): unsigned long {
+    if (len(raw) >= 8 && b8(raw, 0) == 0x89 && b8(raw, 1) == 0x50 && b8(raw, 2) == 0x4e && b8(raw, 3) == 0x47) {
+        return gdip_decode_png(raw);
+    }
+    if (len(raw) >= 54 && b8(raw, 0) == 0x42 && b8(raw, 1) == 0x4d) {
+        return gdip_decode_bmp(raw);
+    }
+    return 0;
+}
+
+struct WicObj {
+    kind: int; // 1=stream 2=decoder 3=source/frame 4=converter 5=scaler 6=fliprot 7=clipper
+    bm: unsigned long; // GDIP bitmap id
+    raw_ptr: unsigned long;
+    raw_sz: unsigned long;
+    premul: bool;
+    sw: int;
+    sh: int;
+    flip_opt: int;
+    src: unsigned long;
+}
+
+let WIC_OBJS: map[unsigned long]WicObj;
+
+fn wic_write_bgra_guid(p: unsigned long, premul: bool) {
+    if (p == 0) return;
+    // GUID_WICPixelFormat32bppBGRA  = {6FDDC324-4E03-4BFE-B185-3D77768DC90F}
+    // GUID_WICPixelFormat32bppPBGRA = {6FDDC324-4E03-4BFE-B185-3D77768DC910}
+    wr32(p, 0x6fddc324);
+    wr16(p + 4, 0x4e03);
+    wr16(p + 6, 0x4bfe);
+    wr8(p + 8, 0xb1); wr8(p + 9, 0x85); wr8(p + 10, 0x3d); wr8(p + 11, 0x77);
+    wr8(p + 12, 0x76); wr8(p + 13, 0x8d); wr8(p + 14, 0xc9); wr8(p + 15, premul ? 0x10 : 0x0f);
+}
+
+fn wic_copy_pixels(bm_id: unsigned long, sw: int, sh: int, premul: bool, flip_opt: int, prc: unsigned long, stride: int, buf_sz: int, out_buf: unsigned long): unsigned long {
+    if (!GDIP.has(bm_id) || GDIP[bm_id].px == null || out_buf == 0) return 0x80070057;
+    let bm = GDIP[bm_id];
+    let rot = flip_opt & 3;
+    let tw = sw > 0 ? sw : ((rot == 1 || rot == 3) ? bm.h : bm.w);
+    let th = sh > 0 ? sh : ((rot == 1 || rot == 3) ? bm.w : bm.h);
+    let fh = (flip_opt & 8) != 0;
+    let fv = (flip_opt & 16) != 0;
+    let rx = 0; let ry = 0; let rw = tw; let rh = th;
+    if (prc != 0) {
+        rx = (int)sx32(rd32(prc));
+        ry = (int)sx32(rd32(prc + 4));
+        rw = (int)sx32(rd32(prc + 8));
+        rh = (int)sx32(rd32(prc + 12));
+    }
+    let y = 0;
+    while (y < rh) {
+        let dy = ry + y;
+        let row_off = y * stride;
+        let x = 0;
+        while (x < rw) {
+            if (row_off + x * 4 + 4 > buf_sz) break;
+            let dx = rx + x;
+            let tx = fh ? (tw - 1 - dx) : dx;
+            let ty = fv ? (th - 1 - dy) : dy;
+            let sx = 0;
+            let sy = 0;
+            if (rot == 1) {
+                sx = ty * bm.w / th;
+                sy = (tw - 1 - tx) * bm.h / tw;
+            } else if (rot == 2) {
+                sx = (tw - 1 - tx) * bm.w / tw;
+                sy = (th - 1 - ty) * bm.h / th;
+            } else if (rot == 3) {
+                sx = (th - 1 - ty) * bm.w / th;
+                sy = tx * bm.h / tw;
+            } else {
+                sx = tx * bm.w / tw;
+                sy = ty * bm.h / th;
+            }
+            if (sx < 0) sx = 0;
+            if (sx >= bm.w) sx = bm.w - 1;
+            if (sy < 0) sy = 0;
+            if (sy >= bm.h) sy = bm.h - 1;
+            let c = bm.px[sy * bm.w + sx];
+            let a = (c >> 24) & 0xff;
+            let r = (c >> 16) & 0xff;
+            let g = (c >> 8) & 0xff;
+            let b = c & 0xff;
+            if (premul && a < 255) {
+                r = (r * a) / 255;
+                g = (g * a) / 255;
+                b = (b * a) / 255;
+            }
+            wr32(out_buf + (unsigned long)(row_off + x * 4), (unsigned long)((a << 24) | (r << 16) | (g << 8) | b));
+            x += 1;
+        }
+        y += 1;
+    }
+    return 0;
+}
+
+fn wic_source_new(bm_id: unsigned long, kind: int): unsigned long {
+    let names: []string = [
+        "IWICBitmapSource::QI", "IWICBitmapSource::AddRef", "IWICBitmapSource::Release",
+        "IWICBitmapSource::GetSize", "IWICBitmapSource::GetPixelFormat", "IWICBitmapSource::GetResolution",
+        "IWICBitmapSource::CopyPalette", "IWICBitmapSource::CopyPixels",
+        "IWICExt::Init", "IWICExt::CanConvert",
+        "IWICFrame::GetMetadataQueryReader", "IWICFrame::GetColorContexts", "IWICFrame::GetThumbnail"
+    ];
+    let init_args = kind == 4 ? (PE64 ? 7 : 8) : (kind == 5 ? 5 : 3);
+    let nargs: []int = [3, 1, 1, 3, 2, 3, 2, 5, init_args, 4, 2, 4, 2];
+    let ktag = kind == 4 ? "IWICConverter" : (kind == 5 ? "IWICScaler" : (kind == 6 ? "IWICFlipRotator" : (kind == 7 ? "IWICClipper" : "IWICFrame")));
+    let vt = ui_vtable(ktag, names, nargs, fn (): unsigned long {
+        let self = arg(0);
+        if (!WIC_OBJS.has(self)) return 0x80004003;
+        let wo = &WIC_OBJS[self];
+        if (API_P == 0) { if (arg(2) != 0) wrptr(arg(2), self); return 0; }
+        if (API_P == 1 || API_P == 2) return 1;
+        if (API_P == 3) {
+            let rot = wo->flip_opt & 3;
+            let bw = GDIP.has(wo->bm) ? GDIP[wo->bm].w : 16;
+            let bh = GDIP.has(wo->bm) ? GDIP[wo->bm].h : 16;
+            let w = wo->sw > 0 ? wo->sw : ((rot == 1 || rot == 3) ? bh : bw);
+            let h = wo->sh > 0 ? wo->sh : ((rot == 1 || rot == 3) ? bw : bh);
+            if (arg(1) != 0) wr32(arg(1), (unsigned long)w);
+            if (arg(2) != 0) wr32(arg(2), (unsigned long)h);
+            return 0;
+        }
+        if (API_P == 4) { wic_write_bgra_guid(arg(1), wo->premul); return 0; }
+        if (API_P == 5) {
+            let b96 = bits(96.0);
+            if (arg(1) != 0) wr64(arg(1), b96);
+            if (arg(2) != 0) wr64(arg(2), b96);
+            return 0;
+        }
+        if (API_P == 6) return 0x88982f04;
+        if (API_P == 7) {
+            return wic_copy_pixels(wo->bm, wo->sw, wo->sh, wo->premul, wo->flip_opt, arg(1), (int)arg32(2), (int)arg32(3), arg(4));
+        }
+        if (API_P == 8) {
+            let src = arg(1);
+            if (WIC_OBJS.has(src)) {
+                wo->src = src;
+                wo->bm = WIC_OBJS[src].bm;
+                wo->sw = WIC_OBJS[src].sw;
+                wo->sh = WIC_OBJS[src].sh;
+                wo->premul = WIC_OBJS[src].premul;
+                wo->flip_opt = WIC_OBJS[src].flip_opt;
+            }
+            if (wo->kind == 4) {
+                let dstfmt = arg(2);
+                if (dstfmt != 0 && rd8(dstfmt + 15) == 0x10) wo->premul = true;
+            } else if (wo->kind == 5) {
+                wo->sw = (int)arg32(2);
+                wo->sh = (int)arg32(3);
+            } else if (wo->kind == 6) {
+                wo->flip_opt = (int)arg32(2);
+            }
+            return 0;
+        }
+        if (API_P == 9) { if (arg(3) != 0) wr32(arg(3), 1); return 0; }
+        return 0x88982f41;
+    });
+    let p = heap_alloc(0x20, true);
+    wrptr(p, vt);
+    let o: WicObj;
+    o.kind = kind;
+    o.bm = bm_id;
+    o.premul = false;
+    o.flip_opt = 0;
+    WIC_OBJS[p] = o;
+    return p;
+}
+
+fn wic_decoder_new(bm_id: unsigned long): unsigned long {
+    let names: []string = [
+        "IWICDecoder::QI", "IWICDecoder::AddRef", "IWICDecoder::Release",
+        "IWICDecoder::QueryCapability", "IWICDecoder::Initialize", "IWICDecoder::GetContainerFormat",
+        "IWICDecoder::GetDecoderInfo", "IWICDecoder::CopyPalette", "IWICDecoder::GetMetadataQueryReader",
+        "IWICDecoder::GetPreview", "IWICDecoder::GetColorContexts", "IWICDecoder::GetThumbnail",
+        "IWICDecoder::GetFrameCount", "IWICDecoder::GetFrame"
+    ];
+    let nargs: []int = [3, 1, 1, 3, 3, 2, 2, 2, 2, 2, 4, 2, 2, 3];
+    let vt = ui_vtable("IWICDecoder", names, nargs, fn (): unsigned long {
+        let self = arg(0);
+        if (!WIC_OBJS.has(self)) return 0x80004003;
+        let wo = &WIC_OBJS[self];
+        if (API_P == 0) { if (arg(2) != 0) wrptr(arg(2), self); return 0; }
+        if (API_P == 1 || API_P == 2) return 1;
+        if (API_P == 12) { if (arg(1) != 0) wr32(arg(1), 1); return 0; }
+        if (API_P == 13) {
+            if (arg(2) != 0) wrptr(arg(2), wic_source_new(wo->bm, 3));
+            return 0;
+        }
+        return 0x88982f41;
+    });
+    let p = heap_alloc(0x20, true);
+    wrptr(p, vt);
+    let o: WicObj;
+    o.kind = 2;
+    o.bm = bm_id;
+    WIC_OBJS[p] = o;
+    return p;
+}
+
+fn wic_stream_new(): unsigned long {
+    let names: []string = [
+        "IWICStream::QI", "IWICStream::AddRef", "IWICStream::Release",
+        "IWICStream::Read", "IWICStream::Write", "IWICStream::Seek", "IWICStream::SetSize",
+        "IWICStream::CopyTo", "IWICStream::Commit", "IWICStream::Revert",
+        "IWICStream::LockRegion", "IWICStream::UnlockRegion", "IWICStream::Stat", "IWICStream::Clone",
+        "IWICStream::InitFromIStream", "IWICStream::InitFromFilename", "IWICStream::InitFromMemory", "IWICStream::InitFromRegion"
+    ];
+    let nargs: []int = PE64
+        ? [3, 1, 1, 4, 4, 4, 2, 5, 2, 1, 4, 4, 3, 2, 2, 3, 3, 4]
+        : [3, 1, 1, 4, 4, 5, 3, 6, 2, 1, 6, 6, 3, 2, 2, 3, 3, 6];
+    let vt = ui_vtable("IWICStream", names, nargs, fn (): unsigned long {
+        let self = arg(0);
+        if (!WIC_OBJS.has(self)) return 0x80004003;
+        let wo = &WIC_OBJS[self];
+        if (API_P == 0) { if (arg(2) != 0) wrptr(arg(2), self); return 0; }
+        if (API_P == 1 || API_P == 2) return 1;
+        if (API_P == 14) {
+            let s = gdip_read_stream(arg(1));
+            if (len(s) > 0) {
+                let buf = heap_alloc((unsigned long)len(s), false);
+                mem_write_str(buf, s);
+                wo->raw_ptr = buf;
+                wo->raw_sz = (unsigned long)len(s);
+            }
+            return 0;
+        }
+        if (API_P == 15) {
+            let fnm = arg(1) != 0 ? full_path(read_wstr(arg(1), 1024)) : "";
+            if (fs_has_file(fnm)) {
+                let s = fs_get(fnm);
+                let buf = heap_alloc((unsigned long)len(s), false);
+                mem_write_str(buf, s);
+                wo->raw_ptr = buf;
+                wo->raw_sz = (unsigned long)len(s);
+                return 0;
+            }
+            return 0x80070002;
+        }
+        if (API_P == 16) {
+            wo->raw_ptr = arg(1);
+            wo->raw_sz = (unsigned long)arg32(2);
+            return 0;
+        }
+        return 0;
+    });
+    let p = heap_alloc(0x20, true);
+    wrptr(p, vt);
+    let o: WicObj;
+    o.kind = 1;
+    WIC_OBJS[p] = o;
+    return p;
+}
+
+fn wic_factory_new(): unsigned long {
+    let names: []string = [
+        "IWICFactory::QI", "IWICFactory::AddRef", "IWICFactory::Release",
+        "IWICFactory::CreateDecoderFromFilename", "IWICFactory::CreateDecoderFromStream", "IWICFactory::CreateDecoderFromFileHandle",
+        "IWICFactory::CreateComponentInfo", "IWICFactory::CreateDecoder", "IWICFactory::CreateEncoder",
+        "IWICFactory::CreatePalette", "IWICFactory::CreateFormatConverter", "IWICFactory::CreateBitmapScaler",
+        "IWICFactory::CreateBitmapClipper", "IWICFactory::CreateBitmapFlipRotator", "IWICFactory::CreateStream",
+        "IWICFactory::CreateColorContext", "IWICFactory::CreateColorTransformer", "IWICFactory::CreateBitmap",
+        "IWICFactory::CreateBitmapFromSource", "IWICFactory::CreateBitmapFromSourceRect", "IWICFactory::CreateBitmapFromMemory",
+        "IWICFactory::CreateBitmapFromHBITMAP", "IWICFactory::CreateBitmapFromHICON"
+    ];
+    let nargs: []int = [3, 1, 1, 6, 5, 5, 3, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2, 6, 4, 7, 8, 5, 3];
+    let vt = ui_vtable("IWICImagingFactory", names, nargs, fn (): unsigned long {
+        let self = arg(0);
+        if (API_P == 0) { if (arg(2) != 0) wrptr(arg(2), self); return 0; }
+        if (API_P == 1 || API_P == 2) return 1;
+        if (API_P == 3) {
+            let fnm = arg(1) != 0 ? full_path(read_wstr(arg(1), 1024)) : "";
+            if (!fs_has_file(fnm)) return 0x80070002;
+            let bm = gdip_decode_image(fs_get(fnm));
+            if (bm == 0) return 0x88982f50;
+            if (arg(5) != 0) wrptr(arg(5), wic_decoder_new(bm));
+            return 0;
+        }
+        if (API_P == 4) {
+            let stm = arg(1);
+            let raw = "";
+            if (WIC_OBJS.has(stm) && WIC_OBJS[stm].raw_ptr != 0 && WIC_OBJS[stm].raw_sz > 0) {
+                raw = mem_read_str(WIC_OBJS[stm].raw_ptr, WIC_OBJS[stm].raw_sz);
+            } else {
+                raw = gdip_read_stream(stm);
+            }
+            let bm = gdip_decode_image(raw);
+            if (bm == 0) return 0x88982f50;
+            if (arg(4) != 0) wrptr(arg(4), wic_decoder_new(bm));
+            return 0;
+        }
+        if (API_P == 10) {
+            if (arg(1) != 0) wrptr(arg(1), wic_source_new(0, 4));
+            return 0;
+        }
+        if (API_P == 11) {
+            if (arg(1) != 0) wrptr(arg(1), wic_source_new(0, 5));
+            return 0;
+        }
+        if (API_P == 12) {
+            if (arg(1) != 0) wrptr(arg(1), wic_source_new(0, 7));
+            return 0;
+        }
+        if (API_P == 13) {
+            if (arg(1) != 0) wrptr(arg(1), wic_source_new(0, 6));
+            return 0;
+        }
+        if (API_P == 14) {
+            if (arg(1) != 0) wrptr(arg(1), wic_stream_new());
+            return 0;
+        }
+        if (API_P == 21) {
+            let hb = arg(1);
+            let w = GOBJS.has(hb) ? GOBJS[hb].w : 16;
+            let h = GOBJS.has(hb) ? GOBJS[hb].h : 16;
+            let id = gdip_alloc_bm(w, h);
+            if (GOBJS.has(hb) && len(GOBJS[hb].px) >= w * h) {
+                for (i, w * h) GDIP[id].px[i] = (unsigned int)GOBJS[hb].px[i] | 0xff000000;
+            }
+            if (arg(4) != 0) wrptr(arg(4), wic_source_new(id, 3));
+            return 0;
+        }
+        return 0x80004001;
+    });
+    let p = heap_alloc(0x20, true);
+    wrptr(p, vt);
+    return p;
+}
+
 fn reg_gdiplus() {
+    WIC_OBJS.clear();
     gdip_reset();
     let g = "gdiplus";
+    api(g, "__wic_factory", 0, fn (): unsigned long { return wic_factory_new(); });
     api(g, "GdiplusStartup", 3, fn (): unsigned long {
         if (arg(0) != 0) wrptr(arg(0), 0x610001);
         return 0;
@@ -275,13 +799,24 @@ fn reg_gdiplus() {
         let hb = arg(0);
         let w = 1;
         let h = 1;
-        if (GOBJS.has(hb)) { w = GOBJS[hb].w; h = GOBJS[hb].h; }
+        if (GOBJS.has(hb)) {
+            if (GOBJS[hb].bits != 0) dib_load(hb);
+            w = GOBJS[hb].w;
+            h = GOBJS[hb].h;
+        }
         let id = gdip_alloc_bm(w, h);
         if (GOBJS.has(hb) && len(GOBJS[hb].px) >= w * h && w > 0 && h > 0) {
             let n = w * h;
+            let has_a = false;
             let i = 0;
             while (i < n) {
-                GDIP[id].px[i] = (unsigned int)GOBJS[hb].px[i] | 0xff000000;
+                if (((unsigned int)GOBJS[hb].px[i] >> 24) != 0) { has_a = true; break; }
+                i += 1;
+            }
+            i = 0;
+            while (i < n) {
+                let c = (unsigned int)GOBJS[hb].px[i];
+                GDIP[id].px[i] = has_a ? c : (c | 0xff000000);
                 i += 1;
             }
         }
@@ -290,6 +825,7 @@ fn reg_gdiplus() {
     });
     api(g, "GdipCreateHBITMAPFromBitmap", 3, fn (): unsigned long {
         let id = arg(0);
+        let bg = (unsigned int)arg32(2);
         let w = GDIP.has(id) ? GDIP[id].w : 1;
         let h = GDIP.has(id) ? GDIP[id].h : 1;
         let hb = new_bitmap(w, h, 32);
@@ -297,8 +833,20 @@ fn reg_gdiplus() {
             let n = w * h;
             let i = 0;
             while (i < n) {
-                GOBJS[hb].px[i] = (int)(GDIP[id].px[i] & 0xffffff);
+                let c = GDIP[id].px[i];
+                let a = (c >> 24) & 0xff;
+                if (a < 255 && ((bg >> 24) & 0xff) != 0) c = gdip_blend_px(bg, c);
+                GOBJS[hb].px[i] = (int)c;
                 i += 1;
+            }
+            let stride = w * 4;
+            let bits = heap_alloc((unsigned long)(stride * h), true);
+            if (bits != 0) {
+                let o = &GOBJS[hb];
+                o->bits = bits;
+                o->stride = stride;
+                o->topdown = false;
+                dib_store(hb);
             }
         }
         if (arg(1) != 0) wrptr(arg(1), hb);
@@ -647,4 +1195,134 @@ fn reg_gdiplus() {
     api(g, "GdipSetPropertyItem", 2, fn (): unsigned long { return 0; });
     api(g, "GdipSaveImageToStream", 4, fn (): unsigned long { return 0; });
     api(g, "GdipSaveImageToFile", 4, fn (): unsigned long { return 0; });
+
+    api(g, "GdipCreateBitmapFromStream", 2, fn (): unsigned long {
+        let stm = arg(0);
+        let raw = gdip_read_stream(stm);
+        let id = gdip_decode_image(raw);
+        if (id == 0) id = gdip_alloc_bm(16, 16);
+        if (arg(1) != 0) wrptr(arg(1), id);
+        return 0;
+    });
+    api(g, "GdipCloneBitmapAreaI", 7, fn (): unsigned long {
+        let x = (int)sx32(arg32(0));
+        let y = (int)sx32(arg32(1));
+        let w = (int)sx32(arg32(2));
+        let h = (int)sx32(arg32(3));
+        let src = arg(5);
+        if (w < 1) w = 1;
+        if (h < 1) h = 1;
+        let id = gdip_alloc_bm(w, h);
+        if (GDIP.has(src) && GDIP[src].px != null) {
+            let s = GDIP[src];
+            let py = 0;
+            while (py < h) {
+                let sy = y + py;
+                if (sy >= 0 && sy < s.h) {
+                    let px = 0;
+                    while (px < w) {
+                        let sx = x + px;
+                        if (sx >= 0 && sx < s.w) GDIP[id].px[py * w + px] = s.px[sy * s.w + sx];
+                        px += 1;
+                    }
+                }
+                py += 1;
+            }
+        }
+        if (arg(6) != 0) wrptr(arg(6), id);
+        return 0;
+    });
+    api(g, "GdipBitmapGetPixel", 4, fn (): unsigned long {
+        let id = arg(0);
+        let x = (int)sx32(arg32(1));
+        let y = (int)sx32(arg32(2));
+        let col: unsigned int = 0;
+        if (GDIP.has(id) && GDIP[id].px != null && x >= 0 && x < GDIP[id].w && y >= 0 && y < GDIP[id].h) {
+            col = GDIP[id].px[y * GDIP[id].w + x];
+        }
+        if (arg(3) != 0) wr32(arg(3), (unsigned long)col);
+        return 0;
+    });
+    api(g, "GdipSetImageAttributesColorKeys", 5, fn (): unsigned long { return 0; });
+    api(g, "GdipFillRectangle", 6, fn (): unsigned long {
+        let col = GDIP.has(arg(1)) ? GDIP[arg(1)].color : (unsigned int)0xffffffff;
+        let x = (int)from_bits32(arg32(2));
+        let y = (int)from_bits32(arg32(3));
+        let w = (int)from_bits32(arg32(4));
+        let h = (int)from_bits32(arg32(5));
+        gdip_fill_rect(arg(0), x, y, w, h, col);
+        return 0;
+    });
+    api(g, "GdipDrawImageRectRect", 14, fn (): unsigned long {
+        let dx = (int)from_bits32(arg32(2));
+        let dy = (int)from_bits32(arg32(3));
+        let dw = (int)from_bits32(arg32(4));
+        let dh = (int)from_bits32(arg32(5));
+        let sx = (int)from_bits32(arg32(6));
+        let sy = (int)from_bits32(arg32(7));
+        let sw = (int)from_bits32(arg32(8));
+        let sh = (int)from_bits32(arg32(9));
+        gdip_blit(arg(0), arg(1), dx, dy, dw, dh, sx, sy, sw, sh);
+        return 0;
+    });
+    api(g, "GdipSetClipRect", 6, fn (): unsigned long { return 0; });
+    api(g, "GdipGetClip", 2, fn (): unsigned long { return 0; });
+    api(g, "GdipIsClipEmpty", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 0); return 0; });
+    api(g, "GdipTranslateRegionI", 3, fn (): unsigned long { return 0; });
+    api(g, "GdipGetDC", 2, fn (): unsigned long {
+        let gr = arg(0);
+        let hdc: unsigned long = 0;
+        if (GDIP.has(gr)) {
+            if (GDIP[gr].hdc != 0) {
+                hdc = GDIP[gr].hdc;
+            } else if (GDIP[gr].bm != 0 && GDIP.has(GDIP[gr].bm)) {
+                let bm = GDIP[GDIP[gr].bm];
+                let hb = new_bitmap(bm.w, bm.h, 32);
+                if (bm.px != null && GOBJS.has(hb) && len(GOBJS[hb].px) >= bm.w * bm.h) {
+                    for (i, bm.w * bm.h) GOBJS[hb].px[i] = (int)(bm.px[i] & 0xffffff);
+                }
+                hdc = new_dc(0);
+                DCS[hdc].bitmap = hb;
+                GDIP[gr].hdc = hdc;
+            }
+        }
+        if (hdc == 0) hdc = new_dc(0);
+        if (arg(1) != 0) wrptr(arg(1), hdc);
+        return 0;
+    });
+    api(g, "GdipReleaseDC", 2, fn (): unsigned long {
+        let gr = arg(0);
+        let hdc = arg(1);
+        if (GDIP.has(gr) && GDIP[gr].bm != 0 && GDIP.has(GDIP[gr].bm) && DCS.has(hdc)) {
+            let hb = DCS[hdc].bitmap;
+            let bm = GDIP[GDIP[gr].bm];
+            if (GOBJS.has(hb) && bm.px != null && len(GOBJS[hb].px) >= bm.w * bm.h) {
+                let y = 0;
+                while (y < bm.h) {
+                    let x = 0;
+                    while (x < bm.w) {
+                        let rgb = (unsigned int)GOBJS[hb].px[y * bm.w + x] & 0xffffff;
+                        gdip_put_bm_px(bm, x, y, 0xff000000 | rgb, true);
+                        x += 1;
+                    }
+                    y += 1;
+                }
+            }
+            GDIP[gr].hdc = 0;
+        }
+        return 0;
+    });
+    api(g, "GdipResetWorldTransform", 1, fn (): unsigned long { return 0; });
+    api(g, "GdipSaveGraphics", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 1); return 0; });
+    api(g, "GdipRestoreGraphics", 2, fn (): unsigned long { return 0; });
+    api(g, "GdipSetCompositingQuality", 2, fn (): unsigned long { return 0; });
+    api(g, "GdipGetCompositingQuality", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 0); return 0; });
+    api(g, "GdipSetInterpolationMode", 2, fn (): unsigned long { return 0; });
+    api(g, "GdipGetInterpolationMode", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 0); return 0; });
+    api(g, "GdipSetPixelOffsetMode", 2, fn (): unsigned long { return 0; });
+    api(g, "GdipGetPixelOffsetMode", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 0); return 0; });
+    api(g, "GdipSetTextContrast", 2, fn (): unsigned long { return 0; });
+    api(g, "GdipGetTextContrast", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 4); return 0; });
+    api(g, "GdipSetTextRenderingHint", 2, fn (): unsigned long { return 0; });
+    api(g, "GdipGetTextRenderingHint", 2, fn (): unsigned long { if (arg(1) != 0) wr32(arg(1), 0); return 0; });
 }
