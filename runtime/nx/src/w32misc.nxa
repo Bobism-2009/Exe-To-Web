@@ -333,6 +333,174 @@ fn guid_string(p: unsigned long): string {
     return upper(s) + "}";
 }
 
+let UI_VT: map[string]unsigned long;
+let UI_FRAME_HWND: unsigned long = 0;
+let UI_APP: unsigned long = 0;
+let UI_RIBBON_OBJ: unsigned long = 0;
+let UI_IMG_BMP: map[unsigned long]unsigned long;
+let UI_PROPS: map[string]unsigned long;
+
+fn ui_vtable(key: string, names: []string, nargs: []int, handler: fn(): unsigned long): unsigned long {
+    if (UI_VT.has(key)) return UI_VT[key];
+    let ps = ptr_size();
+    let vt = heap_alloc((unsigned long)len(names) * ps, true);
+    for (i, nm in names) {
+        api_p("uiribbon", nm, nargs[i], i, handler);
+        wrptr(vt + (unsigned long)i * ps, new_stub("uiribbon.dll", nm));
+    }
+    UI_VT[key] = vt;
+    return vt;
+}
+
+fn ui_image_new(hbmp: unsigned long): unsigned long {
+    let names: []string = ["IUIImage::QI", "IUIImage::AddRef", "IUIImage::Release", "IUIImage::GetBitmap"];
+    let nargs: []int = [3, 1, 1, 2];
+    let vt = ui_vtable("IUIImage", names, nargs, fn (): unsigned long {
+        let self = arg(0);
+        if (API_P == 0) {
+            if (arg(2) != 0) wrptr(arg(2), self);
+            return 0;
+        }
+        if (API_P == 1) return 2;
+        if (API_P == 2) return 1;
+        if (API_P == 3) {
+            if (arg(1) != 0) wrptr(arg(1), UI_IMG_BMP.has(self) ? UI_IMG_BMP[self] : 0);
+            return 0;
+        }
+        return 0;
+    });
+    let p = heap_alloc(0x20, true);
+    wrptr(p, vt);
+    UI_IMG_BMP[p] = hbmp;
+    return p;
+}
+
+fn ui_imgfactory_new(): unsigned long {
+    let names: []string = ["IUIImageFromBitmap::QI", "IUIImageFromBitmap::AddRef", "IUIImageFromBitmap::Release", "IUIImageFromBitmap::CreateImage"];
+    let nargs: []int = [3, 1, 1, 4];
+    let vt = ui_vtable("IUIImageFromBitmap", names, nargs, fn (): unsigned long {
+        let self = arg(0);
+        if (API_P == 0) {
+            if (arg(2) != 0) wrptr(arg(2), self);
+            return 0;
+        }
+        if (API_P == 1) return 2;
+        if (API_P == 2) return 1;
+        if (API_P == 3) {
+            if (arg(3) != 0) wrptr(arg(3), ui_image_new(arg(1)));
+            return 0;
+        }
+        return 0;
+    });
+    let p = heap_alloc(0x20, true);
+    wrptr(p, vt);
+    return p;
+}
+
+fn ui_ribbon_new(): unsigned long {
+    let names: []string = ["IUIRibbon::QI", "IUIRibbon::AddRef", "IUIRibbon::Release", "IUIRibbon::GetHeight", "IUIRibbon::LoadSettingsFromStream", "IUIRibbon::SaveSettingsToStream"];
+    let nargs: []int = [3, 1, 1, 2, 2, 2];
+    let vt = ui_vtable("IUIRibbon", names, nargs, fn (): unsigned long {
+        let self = arg(0);
+        if (API_P == 0) {
+            let iid = guid_string(arg(1));
+            if (iid == "{00000000-0000-0000-C000-000000000046}" || iid == "{803982AB-370A-4F7E-A9E7-8784036A6DFE}") {
+                if (arg(2) != 0) wrptr(arg(2), self);
+                return 0;
+            }
+            if (arg(2) != 0) wrptr(arg(2), 0);
+            return 0x80004002;
+        }
+        if (API_P == 1) return 2;
+        if (API_P == 2) return 1;
+        if (API_P == 3) {
+            if (arg(1) != 0) wr32(arg(1), 0);
+            return 0;
+        }
+        return 0;
+    });
+    let p = heap_alloc(0x20, true);
+    wrptr(p, vt);
+    return p;
+}
+
+fn ui_framework_new(): unsigned long {
+    let names: []string = [
+        "IUIFramework::QI", "IUIFramework::AddRef", "IUIFramework::Release",
+        "IUIFramework::Initialize", "IUIFramework::Destroy", "IUIFramework::LoadUI",
+        "IUIFramework::GetView", "IUIFramework::GetUICommandProperty", "IUIFramework::SetUICommandProperty",
+        "IUIFramework::InvalidateUICommand", "IUIFramework::FlushPendingInvalidations", "IUIFramework::SetModes"
+    ];
+    let nargs: []int = [3, 1, 1, 3, 1, 3, 4, 4, 4, 4, 1, 2];
+    let vt = ui_vtable("IUIFramework", names, nargs, fn (): unsigned long {
+        let self = arg(0);
+        if (API_P == 0) {
+            let iid = guid_string(arg(1));
+            if (iid == "{00000000-0000-0000-C000-000000000046}" || iid == "{F4F0385D-6872-43A8-AD09-4C339CB3F5C5}") {
+                if (arg(2) != 0) wrptr(arg(2), self);
+                return 0;
+            }
+            if (arg(2) != 0) wrptr(arg(2), 0);
+            return 0x80004002;
+        }
+        if (API_P == 1) return 2;
+        if (API_P == 2) return 1;
+        if (API_P == 3) {
+            UI_FRAME_HWND = arg(1);
+            UI_APP = arg(2);
+            if (UI_RIBBON_OBJ == 0) UI_RIBBON_OBJ = ui_ribbon_new();
+            return 0;
+        }
+        if (API_P == 4) {
+            UI_APP = 0;
+            return 0;
+        }
+        if (API_P == 5) {
+            if (UI_RIBBON_OBJ == 0) UI_RIBBON_OBJ = ui_ribbon_new();
+            if (UI_APP != 0) {
+                let avt = rdptr(UI_APP);
+                let on_view = rdptr(avt + 3 * ptr_size());
+                let va: []unsigned long = [UI_APP, 0, 1, UI_RIBBON_OBJ, 0, 0];
+                call_guest(on_view, va);
+            }
+            return 0;
+        }
+        if (API_P == 6) {
+            if (UI_RIBBON_OBJ == 0) UI_RIBBON_OBJ = ui_ribbon_new();
+            if (arg(3) != 0) wrptr(arg(3), UI_RIBBON_OBJ);
+            return 0;
+        }
+        if (API_P == 7) {
+            let cmd = arg32(1);
+            let pid = arg(2) != 0 ? (unsigned long)rd32(arg(2) + 16) : 0;
+            let k = (string)cmd + ":" + (string)pid;
+            if (arg(3) != 0) {
+                if (UI_PROPS.has(k)) {
+                    mem_copy(arg(3), UI_PROPS[k], 16);
+                    return 0;
+                }
+                mem_fill(arg(3), 0, 16);
+            }
+            return 0x80004005;
+        }
+        if (API_P == 8) {
+            let cmd = arg32(1);
+            let pid = arg(2) != 0 ? (unsigned long)rd32(arg(2) + 16) : 0;
+            let k = (string)cmd + ":" + (string)pid;
+            if (arg(3) != 0) {
+                let buf = UI_PROPS.has(k) ? UI_PROPS[k] : heap_alloc(16, true);
+                mem_copy(buf, arg(3), 16);
+                UI_PROPS[k] = buf;
+            }
+            return 0;
+        }
+        return 0;
+    });
+    let p = heap_alloc(0x20, true);
+    wrptr(p, vt);
+    return p;
+}
+
 fn reg_ole32() {
     let o = "ole32";
     api(o, "CoInitialize", 1, fn (): unsigned long { return 0; });
@@ -358,8 +526,30 @@ fn reg_ole32() {
     api(o, "CoTaskMemRealloc", 2, fn (): unsigned long { return heap_realloc(arg(0), arg(1)); });
     api(o, "CoCreateInstance", 5, fn (): unsigned long {
         if (arg(4) != 0) wrptr(arg(4), 0);
-        con_log("[ole32] CoCreateInstance " + guid_string(arg(0)) + ": class not available");
+        let clsid = guid_string(arg(0));
+        if (clsid == "{926749FA-2615-4987-8845-C33E65F2B957}") {
+            let p = ui_framework_new();
+            if (arg(4) != 0) wrptr(arg(4), p);
+            return 0;
+        }
+        if (clsid == "{0F7434B6-59B6-4250-999E-D168D6AE4293}") {
+            let p = ui_imgfactory_new();
+            if (arg(4) != 0) wrptr(arg(4), p);
+            return 0;
+        }
+        con_log("[ole32] CoCreateInstance " + clsid + ": class not available");
         return 0x80040154;
+    });
+    api(o, "CoFreeUnusedLibraries", 0, fn (): unsigned long { return 0; });
+    api(o, "CoFreeUnusedLibrariesEx", 2, fn (): unsigned long { return 0; });
+    api(o, "CoLockObjectExternal", 3, fn (): unsigned long { return 0; });
+    api(o, "CoDisconnectObject", 2, fn (): unsigned long { return 0; });
+    api(o, "OleSetClipboard", 1, fn (): unsigned long { return 0; });
+    api(o, "OleFlushClipboard", 0, fn (): unsigned long { return 0; });
+    api(o, "OleIsCurrentClipboard", 1, fn (): unsigned long { return 1; });
+    api(o, "OleGetClipboard", 1, fn (): unsigned long {
+        if (arg(0) != 0) wrptr(arg(0), 0);
+        return 0x80004005;
     });
     api(o, "CoGetClassObject", 5, fn (): unsigned long {
         if (arg(4) != 0) wrptr(arg(4), 0);
@@ -383,6 +573,19 @@ fn reg_ole32() {
     api(o, "RegisterDragDrop", 2, fn (): unsigned long { return 0; });
     api(o, "RevokeDragDrop", 1, fn (): unsigned long { return 0; });
     api(o, "PropVariantClear", 1, fn (): unsigned long { return 0; });
+    api(o, "PropVariantCopy", 2, fn (): unsigned long {
+        if (arg(0) != 0 && arg(1) != 0) mem_copy(arg(0), arg(1), 16);
+        return 0;
+    });
+    api(o, "FreePropVariantArray", 2, fn (): unsigned long { return 0; });
+    api("msftedit", "CreateTextServices", 3, fn (): unsigned long {
+        if (arg(2) != 0) wrptr(arg(2), 0);
+        return 0x80004001;
+    });
+    api("riched20", "CreateTextServices", 3, fn (): unsigned long {
+        if (arg(2) != 0) wrptr(arg(2), 0);
+        return 0x80004001;
+    });
 }
 
 // ------------------------------------------------------------ shell32
@@ -946,6 +1149,245 @@ fn reg_comctl32() {
     api(cc, "DefSubclassProc", 4, fn (): unsigned long {
         return def_window_proc(arg(0), arg32(1), arg(2), arg(3), true);
     });
+    api(cc, "ImageList_Create", 5, fn (): unsigned long { return heap_alloc(32, true); });
+    api(cc, "ImageList_Destroy", 1, fn (): unsigned long { return 1; });
+    api(cc, "ImageList_GetImageCount", 1, fn (): unsigned long { return 0; });
+    api(cc, "ImageList_Remove", 2, fn (): unsigned long { return 1; });
+    api(cc, "ImageList_ReplaceIcon", 3, fn (): unsigned long { return 0; });
+    api(cc, "ImageList_Draw", 6, fn (): unsigned long { return 1; });
+    api(cc, "#345", 4, fn (): unsigned long { return 0; });
+    api(cc, "TaskDialogIndirect", 4, fn (): unsigned long { return 0; });
+    api(cc, "#381", 5, fn (): unsigned long {
+        if (arg(4) != 0) wrptr(arg(4), 0x30001);
+        return 0;
+    });
+    api(cc, "LoadIconWithScaleDown", 5, fn (): unsigned long {
+        if (arg(4) != 0) wrptr(arg(4), 0x30001);
+        return 0;
+    });
+    api("shell32", "#155", 1, fn (): unsigned long { return 0; });
+    api("shell32", "ILFree", 1, fn (): unsigned long { return 0; });
+    api("shell32", "#75", 4, fn (): unsigned long { return 0; });
+    api("shell32", "#165", 2, fn (): unsigned long { return 0; });
+    let oa = "oleaut32";
+    for (nm in ["SysAllocString", "#2"]) {
+        api(oa, nm, 1, fn (): unsigned long {
+            let s = arg(0) != 0 ? read_wstr(arg(0), 65536) : "";
+            let u = utf16_units(s);
+            let blen = (unsigned long)(len(u) * 2);
+            let p = heap_alloc(blen + 6, true);
+            if (p == 0) return 0;
+            wr32(p, blen);
+            write_wstr(p + 4, s);
+            return p + 4;
+        });
+    }
+    for (nm in ["SysAllocStringLen", "#4"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            let n = (int)arg32(1);
+            let blen = (unsigned long)(n * 2);
+            let p = heap_alloc(blen + 6, true);
+            if (p == 0) return 0;
+            wr32(p, blen);
+            if (arg(0) != 0 && n > 0) mem_copy(p + 4, arg(0), blen);
+            return p + 4;
+        });
+    }
+    for (nm in ["SysReAllocStringLen", "#5"]) {
+        api(oa, nm, 3, fn (): unsigned long {
+            let pb = arg(0);
+            if (pb == 0) return 0;
+            let n = (int)arg32(2);
+            let blen = (unsigned long)(n * 2);
+            let p = heap_alloc(blen + 6, true);
+            if (p == 0) return 0;
+            wr32(p, blen);
+            if (arg(1) != 0 && n > 0) mem_copy(p + 4, arg(1), blen);
+            let old = rdptr(pb);
+            if (old > 4) heap_free(old - 4);
+            wrptr(pb, p + 4);
+            return 1;
+        });
+    }
+    for (nm in ["SysAllocStringByteLen", "#150"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            let blen = (unsigned long)arg32(1);
+            let p = heap_alloc(blen + 6, true);
+            if (p == 0) return 0;
+            wr32(p, blen);
+            if (arg(0) != 0 && blen > 0) mem_copy(p + 4, arg(0), blen);
+            return p + 4;
+        });
+    }
+    for (nm in ["SysFreeString", "#6"]) {
+        api(oa, nm, 1, fn (): unsigned long {
+            let p = arg(0);
+            if (p > 4) heap_free(p - 4);
+            return 0;
+        });
+    }
+    for (nm in ["SysStringLen", "#7"]) {
+        api(oa, nm, 1, fn (): unsigned long {
+            let p = arg(0);
+            if (p <= 4) return 0;
+            return (unsigned long)(rd32(p - 4) / 2);
+        });
+    }
+    for (nm in ["SysStringByteLen", "#149"]) {
+        api(oa, nm, 1, fn (): unsigned long {
+            let p = arg(0);
+            if (p <= 4) return 0;
+            return (unsigned long)rd32(p - 4);
+        });
+    }
+    for (nm in ["VariantInit", "#8"]) {
+        api(oa, nm, 1, fn (): unsigned long {
+            if (arg(0) != 0) mem_fill(arg(0), 0, 16);
+            return 0;
+        });
+    }
+    for (nm in ["VariantClear", "#9"]) {
+        api(oa, nm, 1, fn (): unsigned long {
+            if (arg(0) != 0) mem_fill(arg(0), 0, 16);
+            return 0;
+        });
+    }
+    for (nm in ["VariantCopy", "#10"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            if (arg(0) != 0 && arg(1) != 0) mem_copy(arg(0), arg(1), 16);
+            return 0;
+        });
+    }
+    for (nm in ["VariantChangeType", "#12"]) {
+        api(oa, nm, 4, fn (): unsigned long {
+            if (arg(0) != 0 && arg(1) != 0) mem_copy(arg(0), arg(1), 16);
+            return 0;
+        });
+    }
+    for (nm in ["SafeArrayCreate", "#15", "SafeArrayCreateVector", "#411"]) {
+        api(oa, nm, 3, fn (): unsigned long { return heap_alloc(32, true); });
+    }
+    for (nm in ["SafeArrayDestroy", "#16", "SafeArrayLock", "#21", "SafeArrayUnlock", "#22", "SafeArrayUnaccessData", "#24", "SafeArrayAllocData", "#37", "SafeArrayDestroyDescriptor", "#38", "SafeArrayDestroyData", "#39"]) {
+        api(oa, nm, 1, fn (): unsigned long { return 0; });
+    }
+    for (nm in ["SafeArrayGetDim", "#17"]) { api(oa, nm, 1, fn (): unsigned long { return 1; }); }
+    for (nm in ["SafeArrayGetElemsize", "#18"]) { api(oa, nm, 1, fn (): unsigned long { return 4; }); }
+    for (nm in ["SafeArrayAccessData", "#23"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            if (arg(1) != 0) wrptr(arg(1), heap_alloc(64, true));
+            return 0;
+        });
+    }
+    for (nm in ["SafeArrayGetUBound", "#19", "SafeArrayGetLBound", "#20"]) {
+        api(oa, nm, 3, fn (): unsigned long {
+            if (arg(2) != 0) wr32(arg(2), 0);
+            return 0;
+        });
+    }
+    for (nm in ["SafeArrayGetElement", "#25", "SafeArrayPutElement", "#26", "SafeArrayPtrOfIndex", "#148"]) {
+        api(oa, nm, 3, fn (): unsigned long { return 0; });
+    }
+    for (nm in ["SafeArrayCopy", "#27", "SafeArrayAllocDescriptor", "#36", "SafeArrayRedim", "#40"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            if (API_FN == "SafeArrayCopy" || API_FN == "#27" || API_FN == "SafeArrayAllocDescriptor" || API_FN == "#36") {
+                if (arg(1) != 0) wrptr(arg(1), heap_alloc(32, true));
+            }
+            return 0;
+        });
+    }
+    for (nm in ["VarDecFromI4", "#192"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            let v = (int)arg32(0);
+            let p = arg(1);
+            if (p != 0) {
+                mem_fill(p, 0, 16);
+                if (v < 0) { wr8(p + 3, 0x80); v = -v; }
+                wr32(p + 8, (unsigned long)v);
+            }
+            return 0;
+        });
+    }
+    for (nm in ["VarDecFromR8", "#194"]) {
+        api(oa, nm, PE64 ? 2 : 3, fn (): unsigned long {
+            let bits_in = PE64 ? arg(0) : ((arg32(0) & 0xffffffff) | ((arg32(1) & 0xffffffff) << 32));
+            let p = PE64 ? arg(1) : arg(2);
+            let d = from_bits64(bits_in);
+            if (p != 0) {
+                mem_fill(p, 0, 16);
+                if (d < 0.0) { wr8(p + 3, 0x80); d = -d; }
+                let iv = (unsigned long)(long)(d * 100.0 + 0.5);
+                wr8(p + 2, 2);
+                wr32(p + 8, iv & 0xffffffff);
+                wr32(p + 12, (iv >> 32) & 0xffffffff);
+            }
+            return 0;
+        });
+    }
+    for (nm in ["VarR8FromDec", "#220"]) {
+        api(oa, nm, 2, fn (): unsigned long {
+            let p = arg(0);
+            let out = arg(1);
+            if (p != 0 && out != 0) {
+                let sc = (int)rd8(p + 2);
+                let neg = (rd8(p + 3) & 0x80) != 0;
+                let lo = (unsigned long)rd32(p + 8) | ((unsigned long)rd32(p + 12) << 32);
+                let v = (float)lo;
+                while (sc > 0) { v = v / 10.0; sc -= 1; }
+                if (neg) v = -v;
+                let b = bits(v);
+                wr32(out, b & 0xffffffff);
+                wr32(out + 4, (b >> 32) & 0xffffffff);
+            }
+            return 0;
+        });
+    }
+    for (nm in ["OleTranslateColor", "#421"]) {
+        api(oa, nm, 3, fn (): unsigned long {
+            if (arg(2) != 0) wr32(arg(2), arg32(0) & 0xffffff);
+            return 0;
+        });
+    }
+    let shl = "shlwapi";
+    api(shl, "#628", 4, fn (): unsigned long { return 0; });
+    for (nm in ["PathFileExistsA", "PathFileExistsW"]) {
+        api_p(shl, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            return fs_exists(full_path(arg_tstr(0, API_P == 1))) ? (unsigned long)1 : (unsigned long)0;
+        });
+    }
+    for (nm in ["PathFindFileNameA", "PathFindFileNameW"]) {
+        api_p(shl, nm, 1, nm.ends_with("W") ? 1 : 0, fn (): unsigned long {
+            let p = arg(0);
+            if (p == 0) return 0;
+            let s = arg_tstr(0, API_P == 1);
+            let sl = s.last_index_of("\\");
+            let sl2 = s.last_index_of("/");
+            if (sl2 > sl) sl = sl2;
+            if (sl < 0) return p;
+            return p + (unsigned long)((sl + 1) * (API_P == 1 ? 2 : 1));
+        });
+    }
+    let rpc = "rpcrt4";
+    api(rpc, "UuidCreate", 1, fn (): unsigned long {
+        let p = arg(0);
+        if (p != 0) { wr32(p, 0x12345678); wr32(p + 4, 0x41239876); wr32(p + 8, 0x89abcdef); wr32(p + 12, (unsigned long)STEPS); }
+        return 0;
+    });
+    api(rpc, "UuidToStringW", 2, fn (): unsigned long {
+        if (arg(1) != 0) {
+            let s = "12345678-9876-4123-89ab-cdef01234567";
+            let b = heap_alloc((unsigned long)(len(s) + 1) * 2, true);
+            write_wstr(b, s);
+            wrptr(arg(1), b);
+        }
+        return 0;
+    });
+    api(rpc, "RpcStringFreeW", 1, fn (): unsigned long { return 0; });
+    let nt = "ntdll";
+    api(nt, "WinSqmStartSession", 3, fn (): unsigned long { return 0; });
+    api(nt, "WinSqmEndSession", 1, fn (): unsigned long { return 0; });
+    api(nt, "WinSqmIncrementDWORD", 3, fn (): unsigned long { return 0; });
+    api(nt, "WinSqmSetIfMaxDWORD", 3, fn (): unsigned long { return 0; });
+    api(nt, "WinSqmAddToStream", 4, fn (): unsigned long { return 0; });
 }
 
 fn reg_misc() {

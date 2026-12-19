@@ -41,6 +41,17 @@ let LOAD_ERR: string = "";
 let PE64: bool = false;
 let MAIN_TEB: unsigned long = 0;
 let MAIN_PEB: unsigned long = 0;
+struct TlsMod {
+    base: unsigned long;
+    start: unsigned long;
+    end: unsigned long;
+    zero: unsigned long;
+    index_va: unsigned long;
+    callbacks: unsigned long;
+    slot: int;
+}
+
+let TLS_MODS: []TlsMod;
 let TLS_START: unsigned long = 0;
 let TLS_END: unsigned long = 0;
 let TLS_ZERO: unsigned long = 0;
@@ -320,33 +331,48 @@ fn patch_imports(mi: int) {
 }
 
 fn load_tls_template() {
-    let m = MODS[ENTRY_MOD];
-    let base = m.base;
-    let pe = base + (unsigned long)rd32(base + 0x3c);
-    let opt = pe + 24;
-    let is64 = rd16(opt) == 0x20b;
-    let dd = opt + (is64 ? 112 : 96);
-    let rva = (unsigned long)rd32(dd + 9 * 8);
-    let size = rd32(dd + 9 * 8 + 4);
+    TLS_MODS.clear();
     TLS_START = 0;
     TLS_END = 0;
     TLS_ZERO = 0;
     TLS_INDEX_VA = 0;
     TLS_CALLBACKS = 0;
-    if (rva == 0 || size < 24) return;
-    let t = base + rva;
-    if (is64) {
-        TLS_START = rd64(t);
-        TLS_END = rd64(t + 8);
-        TLS_INDEX_VA = rd64(t + 16);
-        TLS_CALLBACKS = rd64(t + 24);
-        TLS_ZERO = (unsigned long)rd32(t + 32);
-    } else {
-        TLS_START = (unsigned long)rd32(t);
-        TLS_END = (unsigned long)rd32(t + 4);
-        TLS_INDEX_VA = (unsigned long)rd32(t + 8);
-        TLS_CALLBACKS = (unsigned long)rd32(t + 12);
-        TLS_ZERO = (unsigned long)rd32(t + 16);
+    for (mi, m in MODS) {
+        if (m.synthetic || m.base == 0) continue;
+        let base = m.base;
+        let pe = base + (unsigned long)rd32(base + 0x3c);
+        let opt = pe + 24;
+        let is64 = rd16(opt) == 0x20b;
+        let dd = opt + (is64 ? 112 : 96);
+        let rva = (unsigned long)rd32(dd + 9 * 8);
+        let size = rd32(dd + 9 * 8 + 4);
+        if (rva == 0 || size < 24) continue;
+        let t = base + rva;
+        let tm: TlsMod;
+        tm.base = base;
+        tm.slot = len(TLS_MODS);
+        if (is64) {
+            tm.start = rd64(t);
+            tm.end = rd64(t + 8);
+            tm.index_va = rd64(t + 16);
+            tm.callbacks = rd64(t + 24);
+            tm.zero = (unsigned long)rd32(t + 32);
+        } else {
+            tm.start = (unsigned long)rd32(t);
+            tm.end = (unsigned long)rd32(t + 4);
+            tm.index_va = (unsigned long)rd32(t + 8);
+            tm.callbacks = (unsigned long)rd32(t + 12);
+            tm.zero = (unsigned long)rd32(t + 16);
+        }
+        if (tm.index_va != 0) wr32(tm.index_va, (unsigned long)tm.slot);
+        TLS_MODS.push(tm);
+        if (mi == ENTRY_MOD) {
+            TLS_START = tm.start;
+            TLS_END = tm.end;
+            TLS_ZERO = tm.zero;
+            TLS_INDEX_VA = tm.index_va;
+            TLS_CALLBACKS = tm.callbacks;
+        }
     }
 }
 
@@ -388,12 +414,14 @@ fn make_teb(stack_top: unsigned long, stack_size: unsigned long, tid: unsigned l
         wr32(teb + 0x2c, slots);
         wr32(teb + 0x30, MAIN_PEB);
     }
-    if (TLS_END > TLS_START || TLS_ZERO > 0) {
-        let raw = TLS_END > TLS_START ? TLS_END - TLS_START : (unsigned long)0;
-        let total = raw + TLS_ZERO;
+    let ps = PE64 ? (unsigned long)8 : (unsigned long)4;
+    for (tm in TLS_MODS) {
+        let raw = tm.end > tm.start ? tm.end - tm.start : (unsigned long)0;
+        let total = raw + tm.zero;
         let block = heap_alloc(total < 16 ? 16 : total, true);
-        mem_copy(block, TLS_START, raw);
-        if (PE64) wr64(slots, block); else wr32(slots, block);
+        if (raw > 0) mem_copy(block, tm.start, raw);
+        let saddr = slots + (unsigned long)tm.slot * ps;
+        if (PE64) wr64(saddr, block); else wr32(saddr, block);
     }
     return teb;
 }

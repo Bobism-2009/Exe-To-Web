@@ -731,10 +731,85 @@ fn res_find_in_dir(base: unsigned long, dir: unsigned long, id: unsigned long, n
     return 0;
 }
 
-// Returns the address of the IMAGE_RESOURCE_DATA_ENTRY (the HRSRC), or 0.
-fn find_resource(mi: int, type_v: unsigned long, name_v: unsigned long, lang: unsigned long, wide: bool): unsigned long {
-    if (mi < 0 || MODS[mi].synthetic) return 0;
-    let mb = MODS[mi].base;
+let MUI_BASE: map[int]unsigned long;
+let MUN_BASE: map[int]unsigned long;
+let RES_BASE: map[unsigned long]unsigned long;
+
+fn map_res_pe(raw: string): unsigned long {
+    if (len(raw) < 0x100 || b8(raw, 0) != 0x4d || b8(raw, 1) != 0x5a) return 0;
+    let pe = (int)b32(raw, 0x3c);
+    if (pe <= 0 || pe + 24 + 64 > len(raw)) return 0;
+    let nsec = (int)b16(raw, pe + 6);
+    let opt_sz = (int)b16(raw, pe + 20);
+    let img_sz = (unsigned long)b32(raw, pe + 24 + 56);
+    if (img_sz < 0x1000 || img_sz > 0x4000000) return 0;
+    let base = heap_alloc(img_sz, true);
+    if (base == 0) return 0;
+    let hdr_sz = (int)b32(raw, pe + 24 + 60);
+    if (hdr_sz > len(raw)) hdr_sz = len(raw);
+    mem_write_str(base, raw.substring(0, hdr_sz));
+    let sec_off = pe + 24 + opt_sz;
+    for (i, nsec) {
+        let so = sec_off + i * 40;
+        if (so + 40 > len(raw)) break;
+        let va = (unsigned long)b32(raw, so + 12);
+        let rs = (int)b32(raw, so + 16);
+        let rp = (int)b32(raw, so + 20);
+        if (rs > 0 && rp >= 0 && rp + rs <= len(raw) && va + (unsigned long)rs <= img_sz) {
+            mem_write_str(base + va, raw.substring(rp, rp + rs));
+        }
+    }
+    return base;
+}
+
+fn mod_stem(mi: int): string {
+    let stem = lower(MODS[mi].name);
+    if (stem.ends_with(".nxw") || stem.ends_with(".nxd") || stem.ends_with(".exe") || stem.ends_with(".dll")) {
+        stem = stem.substring(0, len(stem) - 4);
+    }
+    return stem;
+}
+
+fn mui_base_for(mi: int): unsigned long {
+    if (MUI_BASE.has(mi)) return MUI_BASE[mi];
+    MUI_BASE[mi] = 0;
+    let stem = mod_stem(mi);
+    let cands: []string = [
+        "C:\\NXW\\en-US\\" + stem + ".exe.mui",
+        "C:\\NXW\\en-US\\" + stem + ".dll.mui",
+        "C:\\NXW\\" + stem + ".exe.mui",
+        "C:\\NXW\\" + stem + ".dll.mui"
+    ];
+    let raw = "";
+    for (p in cands) {
+        if (fs_has_file(p)) { raw = fs_get(p); break; }
+    }
+    let base = map_res_pe(raw);
+    MUI_BASE[mi] = base;
+    return base;
+}
+
+fn mun_base_for(mi: int): unsigned long {
+    if (MUN_BASE.has(mi)) return MUN_BASE[mi];
+    MUN_BASE[mi] = 0;
+    let stem = mod_stem(mi);
+    let cands: []string = [
+        "C:\\NXW\\SystemResources\\" + stem + ".exe.mun",
+        "C:\\NXW\\SystemResources\\" + stem + ".dll.mun",
+        "C:\\NXW\\" + stem + ".exe.mun",
+        "C:\\NXW\\" + stem + ".dll.mun"
+    ];
+    let raw = "";
+    for (p in cands) {
+        if (fs_has_file(p)) { raw = fs_get(p); break; }
+    }
+    let base = map_res_pe(raw);
+    MUN_BASE[mi] = base;
+    return base;
+}
+
+fn find_resource_in_base(mb: unsigned long, type_v: unsigned long, name_v: unsigned long, lang: unsigned long, wide: bool): unsigned long {
+    if (mb == 0) return 0;
     let pe = mb + (unsigned long)rd32(mb + 0x3c);
     let opt = pe + 24;
     let is64 = rd16(opt) == 0x20b;
@@ -763,9 +838,34 @@ fn find_resource(mi: int, type_v: unsigned long, name_v: unsigned long, lang: un
     return root + (off3 & 0x7fffffff);
 }
 
+// Returns the address of the IMAGE_RESOURCE_DATA_ENTRY (the HRSRC), or 0.
+fn find_resource(mi: int, type_v: unsigned long, name_v: unsigned long, lang: unsigned long, wide: bool): unsigned long {
+    if (mi < 0 || MODS[mi].synthetic) return 0;
+    let r = find_resource_in_base(MODS[mi].base, type_v, name_v, lang, wide);
+    if (r != 0) return r;
+    let mun = mun_base_for(mi);
+    if (mun != 0) {
+        r = find_resource_in_base(mun, type_v, name_v, lang, wide);
+        if (r != 0) {
+            RES_BASE[r] = mun;
+            return r;
+        }
+    }
+    let mui = mui_base_for(mi);
+    if (mui != 0) {
+        r = find_resource_in_base(mui, type_v, name_v, lang, wide);
+        if (r != 0) {
+            RES_BASE[r] = mui;
+            return r;
+        }
+    }
+    return 0;
+}
+
 fn resource_data(mi: int, hrsrc: unsigned long): unsigned long {
     if (hrsrc == 0 || mi < 0) return 0;
-    return MODS[mi].base + (unsigned long)rd32(hrsrc);
+    let base = RES_BASE.has(hrsrc) ? RES_BASE[hrsrc] : MODS[mi].base;
+    return base + (unsigned long)rd32(hrsrc);
 }
 
 fn resource_module_of(h: unsigned long): int {
@@ -1924,6 +2024,28 @@ fn reg_kernel() {
     api(k, "WaitForThreadpoolWorkCallbacks", 2, fn (): unsigned long { return 0; });
     api(k, "CloseThreadpoolWork", 1, fn (): unsigned long { return 0; });
     api(k, "RegisterApplicationRestart", 2, fn (): unsigned long { return 0; });
+    api(k, "RegisterApplicationRecoveryCallback", 4, fn (): unsigned long { return 0; });
+    api(k, "ApplicationRecoveryInProgress", 1, fn (): unsigned long {
+        if (arg(0) != 0) wr32(arg(0), 0);
+        return 0;
+    });
+    api(k, "ApplicationRecoveryFinished", 1, fn (): unsigned long { return 0; });
+    api(k, "GetProcessMitigationPolicy", 4, fn (): unsigned long { return 0; });
+    api(k, "QueueUserWorkItem", 3, fn (): unsigned long { return 1; });
+    api(k, "DelayLoadFailureHook", 2, fn (): unsigned long { return 0; });
+    api(k, "CreateToolhelp32Snapshot", 2, fn (): unsigned long { return invalid_handle(); });
+    api(k, "Process32First", 2, fn (): unsigned long { return 0; });
+    api(k, "Process32FirstW", 2, fn (): unsigned long { return 0; });
+    api(k, "Process32Next", 2, fn (): unsigned long { return 0; });
+    api(k, "Process32NextW", 2, fn (): unsigned long { return 0; });
+    api(k, "RegDeleteKeyExW", 4, fn (): unsigned long { return 2; });
+    api(k, "RegDeleteKeyExA", 4, fn (): unsigned long { return 2; });
+    api(k, "QueryFullProcessImageNameW", 4, fn (): unsigned long {
+        let cap = arg(3) != 0 ? (unsigned long)rd32(arg(3)) : (unsigned long)0;
+        let n = put_wstr_buf(arg(2), cap, PROGRAM_PATH);
+        if (arg(3) != 0) wr32(arg(3), n);
+        return 1;
+    });
     api(k, "MulDiv", 3, fn (): unsigned long {
         let a = (long)sx32(arg32(0));
         let b = (long)sx32(arg32(1));
@@ -3672,6 +3794,9 @@ fn win32_init() {
     IN_EXCEPTION = 0;
     VM_REGIONS.clear();
     TLS_USED.clear();
+    MUI_BASE.clear();
+    MUN_BASE.clear();
+    RES_BASE.clear();
     FLS_USED.clear();
     TIMER_DUE.clear();
     TIMER_PERIOD.clear();
@@ -3727,8 +3852,10 @@ fn win32_after_load() {
         CWD = p;
     }
     let ret = THREAD_EXIT_STUB;
-    // TLS callbacks of the exe
-    if (TLS_INDEX_VA != 0) wr32(TLS_INDEX_VA, 0);
+    // Ensure every module's PE TLS index matches its assigned slot
+    for (tm in TLS_MODS) {
+        if (tm.index_va != 0) wr32(tm.index_va, (unsigned long)tm.slot);
+    }
     // DLL entry points (DLL_PROCESS_ATTACH), dependencies were mapped in package order
     let i = len(MODS) - 1;
     while (i >= 0) {
@@ -3745,16 +3872,18 @@ fn win32_after_load() {
         if (mi < 0) mi = ensure_system_module(dll_name);
         if (mi >= 0) con_log("[nxcfg] preloaded " + MODS[mi].name);
     }
-    if (TLS_CALLBACKS != 0) {
-        let p = TLS_CALLBACKS;
-        let guard = 0;
-        while (guard < 64) {
-            let cb = rdptr(p);
-            if (cb == 0) break;
-            call_guest3(cb, MODS[ENTRY_MOD].base, 1, 0);
-            if (CPU_STOP != STOP_NONE) return;
-            p += ptr_size();
-            guard += 1;
+    for (tm in TLS_MODS) {
+        if (tm.callbacks != 0) {
+            let p = tm.callbacks;
+            let guard = 0;
+            while (guard < 64) {
+                let cb = rdptr(p);
+                if (cb == 0) break;
+                call_guest3(cb, tm.base, 1, 0);
+                if (CPU_STOP != STOP_NONE) return;
+                p += ptr_size();
+                guard += 1;
+            }
         }
     }
     let em = MODS[ENTRY_MOD];

@@ -528,8 +528,92 @@ fn register_class(name: string, proc: unsigned long, style: unsigned long, brush
     return atom;
 }
 
+fn is_edit_class(k: string): bool {
+    return k == "edit" || k == "richedit50w" || k == "richedit20w" || k == "richedit20a" || k == "richedit";
+}
+
 fn builtin_class(k: string): bool {
-    return k == "button" || k == "static" || k == "edit" || k == "listbox" || k == "combobox" || k == "scrollbar" || k == "msctls_progress32" || k == "msctls_statusbar32" || k == "#32770";
+    return k == "button" || k == "static" || is_edit_class(k) || k == "listbox" || k == "combobox" || k == "scrollbar" || k == "msctls_progress32" || k == "msctls_statusbar32" || k == "msctls_trackbar32" || k == "msctls_updown32" || k == "tooltips_class32" || k == "toolbarwindow32" || k == "rebarwindow32" || k == "syslistview32" || k == "systreeview32" || k == "systabcontrol32" || k == "#32770";
+}
+
+struct WinHook {
+    h: unsigned long;
+    kind: int;
+    proc: unsigned long;
+    tid: unsigned long;
+}
+
+let WIN_HOOKS: []WinHook;
+let NEXT_HOOK: unsigned long = 0x73000;
+let HOOK_ACTIVE: []unsigned long;
+let SB_PARTS: map[unsigned long][]int;
+let SB_TEXT: map[string]string;
+
+fn hook_install(kind: int, proc: unsigned long, tid: unsigned long): unsigned long {
+    if (proc == 0) return 0;
+    let h = NEXT_HOOK;
+    NEXT_HOOK += 1;
+    let hk: WinHook;
+    hk.h = h;
+    hk.kind = kind;
+    hk.proc = proc;
+    hk.tid = tid;
+    WIN_HOOKS.push(hk);
+    return h;
+}
+
+fn hook_remove(h: unsigned long): unsigned long {
+    for (i, hk in WIN_HOOKS) {
+        if (hk.h == h) {
+            WIN_HOOKS.remove(i);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+fn hook_call_next(hhk: unsigned long, code: unsigned long, wp: unsigned long, lp: unsigned long): unsigned long {
+    let cur = hhk;
+    if (cur == 0 && len(HOOK_ACTIVE) > 0) cur = HOOK_ACTIVE[len(HOOK_ACTIVE) - 1];
+    let kind = -1;
+    let idx = -1;
+    for (i, hk in WIN_HOOKS) {
+        if (hk.h == cur) {
+            kind = hk.kind;
+            idx = i;
+            break;
+        }
+    }
+    if (idx <= 0) return 0;
+    let i = idx - 1;
+    while (i >= 0) {
+        if (WIN_HOOKS[i].kind == kind) {
+            let nh = WIN_HOOKS[i].h;
+            let proc = WIN_HOOKS[i].proc;
+            HOOK_ACTIVE.push(nh);
+            let r = call_guest3(proc, code, wp, lp);
+            if (len(HOOK_ACTIVE) > 0) HOOK_ACTIVE.remove(len(HOOK_ACTIVE) - 1);
+            return r;
+        }
+        i -= 1;
+    }
+    return 0;
+}
+
+fn hook_fire_cbt(code: unsigned long, wp: unsigned long, lp: unsigned long): unsigned long {
+    let i = len(WIN_HOOKS) - 1;
+    while (i >= 0) {
+        if (WIN_HOOKS[i].kind == 5) {
+            let nh = WIN_HOOKS[i].h;
+            let proc = WIN_HOOKS[i].proc;
+            HOOK_ACTIVE.push(nh);
+            let r = call_guest3(proc, code, wp, lp);
+            if (len(HOOK_ACTIVE) > 0) HOOK_ACTIVE.remove(len(HOOK_ACTIVE) - 1);
+            return r;
+        }
+        i -= 1;
+    }
+    return 0;
 }
 
 fn create_window(ex: unsigned long, cls: string, title: string, style: unsigned long, x0: unsigned long, y0: unsigned long, w0: unsigned long, h0: unsigned long, parent: unsigned long, menu: unsigned long, inst: unsigned long, param: unsigned long, wide: bool): unsigned long {
@@ -573,6 +657,10 @@ fn create_window(ex: unsigned long, cls: string, title: string, style: unsigned 
         ww = 816;
         hh = 639;
     }
+    if (k == "msctls_statusbar32") {
+        if ((unsigned int)(w0 & 0xffffffff) == cw_default) ww = win_alive(parent) ? client_w(WINS[parent]) : 800;
+        if ((unsigned int)(h0 & 0xffffffff) == cw_default || hh > 40) hh = 22;
+    }
     if (ww < 0) ww = 0;
     if (hh < 0) hh = 0;
     w.x = x;
@@ -585,6 +673,15 @@ fn create_window(ex: unsigned long, cls: string, title: string, style: unsigned 
     // CREATESTRUCT
     let ps = ptr_size();
     let cs = heap_alloc(ps * 12, true);
+    let p_title = heap_alloc((unsigned long)(len(title) + 2) * (wide ? 2 : 1), true);
+    let p_cls = heap_alloc((unsigned long)(len(cls) + 2) * (wide ? 2 : 1), true);
+    if (wide) {
+        write_wstr(p_title, title);
+        write_wstr(p_cls, cls);
+    } else {
+        write_cstr(p_title, title);
+        write_cstr(p_cls, cls);
+    }
     wrptr(cs, param);
     wrptr(cs + ps, inst);
     wrptr(cs + ps * 2, menu);
@@ -594,20 +691,42 @@ fn create_window(ex: unsigned long, cls: string, title: string, style: unsigned 
     wr32(cs + ps * 4 + 8, (unsigned long)y);
     wr32(cs + ps * 4 + 12, (unsigned long)x);
     wr32(cs + ps * 4 + 16, style & 0xffffffff);
+    let name_off = PE64 ? (unsigned long)0x38 : (unsigned long)0x24;
+    wrptr(cs + name_off, p_title);
+    wrptr(cs + name_off + ps, p_cls);
+    wr32(cs + name_off + ps * 2, ex & 0xffffffff);
+    // WH_CBT HCBT_CREATEWND (3) — MFC subclasses every CWnd here
+    let cbt = heap_alloc(ps * 2, true);
+    wrptr(cbt, cs);
+    wrptr(cbt + ps, 0);
+    hook_fire_cbt(3, h, cbt);
+    heap_free(cbt);
+    if (CPU_STOP != STOP_NONE) return 0;
     let r = send_msg(h, 0x81, 0, cs);
     if (CPU_STOP != STOP_NONE) return 0;
     if ((r & 0xffffffff) == 0) {
+        heap_free(p_title);
+        heap_free(p_cls);
+        heap_free(cs);
         WINS[h].alive = false;
         return 0;
     }
-    send_msg(h, 0x83, 0, 0);
+    let ncrc = heap_alloc(16, true);
+    wr32(ncrc, (unsigned long)x);
+    wr32(ncrc + 4, (unsigned long)y);
+    wr32(ncrc + 8, (unsigned long)(x + ww));
+    wr32(ncrc + 12, (unsigned long)(y + hh));
+    send_msg(h, 0x83, 0, ncrc);
+    heap_free(ncrc);
     r = send_msg(h, 0x1, 0, cs);
+    heap_free(p_title);
+    heap_free(p_cls);
+    heap_free(cs);
     if (CPU_STOP != STOP_NONE) return 0;
     if ((r & 0xffffffff) == 0xffffffff) {
         destroy_window(h);
         return 0;
     }
-    heap_free(cs);
     if (win_alive(h)) {
         send_msg(h, 0x5, 0, (unsigned long)(client_w(WINS[h]) & 0xffff) | ((unsigned long)(client_h(WINS[h]) & 0xffff) << 16));
         send_msg(h, 0x3, 0, 0);
@@ -700,7 +819,10 @@ fn move_window(h: unsigned long, x: int, y: int, w: int, hh: int, flags: unsigne
         send_msg(h, 0x5, 0, (unsigned long)(cw & 0xffff) | ((unsigned long)(ch & 0xffff) << 16));
         mark_dirty(h, true);
     }
-    if ((flags & 2) == 0) send_msg(h, 0x3, 0, 0);
+    if ((flags & 2) == 0) {
+        send_msg(h, 0x3, 0, (unsigned long)(win.x & 0xffff) | ((unsigned long)(win.y & 0xffff) << 16));
+        mark_dirty(h, true);
+    }
     if ((flags & 0x40) != 0) show_window(h, 5);
     if ((flags & 0x80) != 0) show_window(h, 0);
     DISPLAY_DIRTY = true;
@@ -1366,7 +1488,7 @@ fn def_window_proc(h: unsigned long, msg: unsigned long, wp: unsigned long, lp: 
         case 0x31:
             return STOCK[17];
         case 0x102:
-            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "edit") {
+            if (win_alive(h) && WINS[h].builtin && is_edit_class(WINS[h].cls)) {
                 let c = (unsigned int)(wp & 0xffffffff);
                 if (c == 8) {
                     let s = WINS[h].title;
@@ -1389,20 +1511,96 @@ fn def_window_proc(h: unsigned long, msg: unsigned long, wp: unsigned long, lp: 
             }
             return 0;
         case 0x201:
-            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "edit") {
+            if (win_alive(h) && WINS[h].builtin && is_edit_class(WINS[h].cls)) {
                 FOCUS_HWND = h;
                 mark_dirty(h, true);
+            }
+            return 0;
+        case 0x404:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "msctls_statusbar32") {
+                let n = (int)wp;
+                if (n < 0) n = 0;
+                if (n > 32) n = 32;
+                let pts: []int;
+                for (i, n) pts.push(lp != 0 ? (int)sx32((unsigned long)rd32(lp + (unsigned long)(i * 4))) : (i + 1) * 120);
+                SB_PARTS[h] = pts;
+                mark_dirty(h, true);
+                return 1;
+            }
+            return 0;
+        case 0x406:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "msctls_statusbar32") {
+                if (!SB_PARTS.has(h)) return 0;
+                let pts = SB_PARTS[h];
+                let n = (int)wp;
+                if (lp != 0 && n > 0) {
+                    let c = n < len(pts) ? n : len(pts);
+                    for (i, c) wr32(lp + (unsigned long)(i * 4), (unsigned long)pts[i]);
+                }
+                return (unsigned long)len(pts);
+            }
+            return 0;
+        case 0x407:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "msctls_statusbar32" && lp != 0) {
+                wr32(lp, 0);
+                wr32(lp + 4, 0);
+                wr32(lp + 8, 2);
+                return 1;
+            }
+            return 0;
+        case 0x408:
+        case 0x409:
+        case 0x40f:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "msctls_statusbar32") return 1;
+            return 0;
+        case 0x40a:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "msctls_statusbar32" && lp != 0) {
+                let cw = client_w(WINS[h]);
+                let ch = client_h(WINS[h]);
+                let idx = (int)wp;
+                let l = 0;
+                let r = cw;
+                if (SB_PARTS.has(h) && idx >= 0 && idx < len(SB_PARTS[h])) {
+                    if (idx > 0) l = SB_PARTS[h][idx - 1];
+                    r = SB_PARTS[h][idx];
+                    if (r < 0 || r > cw) r = cw;
+                }
+                wr32(lp, (unsigned long)l);
+                wr32(lp + 4, 0);
+                wr32(lp + 8, (unsigned long)r);
+                wr32(lp + 12, (unsigned long)ch);
+                return 1;
             }
             return 0;
         case 0x401:
         case 0x40b:
             if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "msctls_statusbar32" && lp != 0) {
                 let txt = msg == 0x40b ? read_wstr(lp, 512) : ansi_to_utf8(read_cstr(lp, 512));
-                if (len(txt) > 0) {
-                    WINS[h].title = txt;
-                    mark_dirty(h, true);
-                }
+                let idx = (int)(wp & 0xff);
+                SB_TEXT[(string)h + ":" + (string)idx] = txt;
+                if (idx == 0 && len(txt) > 0) WINS[h].title = txt;
+                mark_dirty(h, true);
                 return 1;
+            }
+            return 0;
+        case 0x402:
+        case 0x40d:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "msctls_statusbar32") {
+                let k = (string)h + ":" + (string)(wp & 0xff);
+                let txt = SB_TEXT.has(k) ? SB_TEXT[k] : "";
+                if (lp != 0) {
+                    if (msg == 0x40d) write_wstr(lp, txt);
+                    else write_cstr(lp, txt);
+                }
+                return (unsigned long)len(txt);
+            }
+            return 0;
+        case 0x403:
+        case 0x40c:
+            if (win_alive(h) && WINS[h].builtin && WINS[h].cls == "msctls_statusbar32") {
+                let k = (string)h + ":" + (string)(wp & 0xff);
+                let txt = SB_TEXT.has(k) ? SB_TEXT[k] : "";
+                return (unsigned long)len(txt);
             }
             return 0;
         case 0x104:
@@ -1443,13 +1641,15 @@ fn paint_builtin(h: unsigned long) {
         } else {
             tfill(x0, y0, x0 + cw, y0 + ch, 0xadadad);
             tfill(x0 + 1, y0 + 1, x0 + cw - 1, y0 + ch - 1, 0xe1e1e1);
-            let tw = text_width(w.title, font_scale(d.font));
-            ttext(x0 + (cw - tw) / 2, y0 + (ch - text_height(font_scale(d.font))) / 2, w.title, d);
+            if ((w.style & 0xc0) == 0 && kind != 11) {
+                let tw = text_width(w.title, font_scale(d.font));
+                ttext(x0 + (cw - tw) / 2, y0 + (ch - text_height(font_scale(d.font))) / 2, w.title, d);
+            }
         }
     } else if (w.cls == "static") {
         tfill(x0, y0, x0 + cw, y0 + ch, 0xf0f0f0);
         ttext(x0, y0, w.title, d);
-    } else if (w.cls == "edit") {
+    } else if (is_edit_class(w.cls)) {
         tfill(x0, y0, x0 + cw, y0 + ch, 0x7a7a7a);
         tfill(x0 + 1, y0 + 1, x0 + cw - 1, y0 + ch - 1, 0xffffff);
         let sc = font_scale(d.font);
@@ -1476,7 +1676,25 @@ fn paint_builtin(h: unsigned long) {
     } else if (w.cls == "msctls_statusbar32") {
         tfill(x0, y0, x0 + cw, y0 + ch, 0xd8d8d8);
         tfill(x0, y0 + 1, x0 + cw, y0 + ch, 0xf0f0f0);
-        ttext(x0 + 8, y0 + 4, len(w.title) > 0 ? w.title : "Ready", d);
+        if (SB_PARTS.has(h) && len(SB_PARTS[h]) > 0) {
+            let pts = SB_PARTS[h];
+            let l = 0;
+            for (i, r0 in pts) {
+                let r = r0 < 0 || r0 > cw ? cw : r0;
+                if (i > 0 && l > 0 && l < cw) tfill(x0 + l, y0 + 3, x0 + l + 1, y0 + ch - 3, 0xc8c8c8);
+                let k = (string)h + ":" + (string)i;
+                if (SB_TEXT.has(k) && len(SB_TEXT[k]) > 0) ttext(x0 + l + 6, y0 + 4, SB_TEXT[k], d);
+                l = r;
+            }
+        } else {
+            ttext(x0 + 8, y0 + 4, len(w.title) > 0 ? w.title : "Ready", d);
+        }
+    } else if (w.cls == "msctls_trackbar32") {
+        tfill(x0, y0, x0 + cw, y0 + ch, 0xf0f0f0);
+        let mid = y0 + ch / 2;
+        tfill(x0 + 6, mid - 1, x0 + cw - 6, mid + 2, 0xb8b8b8);
+        let tx = x0 + cw / 2;
+        tfill(tx - 3, mid - 6, tx + 4, mid + 6, 0x0078d7);
     } else if (w.cls == "msctls_progress32") {
         tfill(x0, y0, x0 + cw, y0 + ch, 0xbcbcbc);
         tfill(x0 + 1, y0 + 1, x0 + cw - 1, y0 + ch - 1, 0xe6e6e6);
@@ -1649,11 +1867,24 @@ fn gui_reset() {
     LAST_SURF.clear();
     LAST_W = 0;
     LAST_H = 0;
+    WIN_HOOKS.clear();
+    HOOK_ACTIVE.clear();
+    NEXT_HOOK = 0x73000;
+    SB_PARTS.clear();
+    SB_TEXT.clear();
     gl_reset();
 }
 
 // write the main window surface as a 24-bit BMP file
 fn gui_screenshot(path: string): bool {
+    if (API_TRACE) {
+        con_log("[wins] MAIN_HWND=0x" + hex(MAIN_HWND));
+        for (h in WIN_ORDER) {
+            if (!win_alive(h)) continue;
+            let ww = WINS[h];
+            con_log("  win 0x" + hex(h) + " p=0x" + hex(ww.parent) + " cls=" + ww.cls + " (" + (string)ww.x + "," + (string)ww.y + " " + (string)ww.w + "x" + (string)ww.h + ") vis=" + (ww.visible ? "1" : "0") + " surf=" + (string)ww.sw + "x" + (string)ww.sh);
+        }
+    }
     let px: []int;
     let w = 0;
     let h = 0;
@@ -1711,6 +1942,7 @@ fn reg_gui() {
     stock_init();
     reg_user32();
     reg_gdi32();
+    reg_gdiplus();
     reg_gl();
     DEF_PROC_A = new_stub("user32.dll", "DefWindowProcA");
     DEF_PROC_W = new_stub("user32.dll", "DefWindowProcW");

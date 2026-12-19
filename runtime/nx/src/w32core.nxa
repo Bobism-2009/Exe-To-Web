@@ -61,7 +61,7 @@ fn dll_family(dll: string): string {
     if (b.starts_with("api-ms-win-core-com-")) return "ole32";
     if (b.starts_with("api-ms-win-core-registry-")) return "advapi32";
     if (b.starts_with("api-ms-win-shcore-")) return "shcore";
-    if (b.starts_with("api-ms-win-core-") || b == "kernelbase" || b.starts_with("api-ms-win-security-")) return "kernel32";
+    if (b.starts_with("api-ms-win-core-") || b == "kernelbase" || b.starts_with("api-ms-win-security-") || b.starts_with("api-ms-win-eventing-")) return "kernel32";
     if (b == "msvcp140" || b.starts_with("msvcp")) return "msvcp";
     if (b.starts_with("d3dx9")) return "d3dx9";
     return b;
@@ -754,12 +754,14 @@ fn dispatch_stub() {
     let v: unsigned long = 0;
     let nargs = 0;
     if (st->api >= 0) {
-        if (API_TRACE) con_log("[api] " + st->dll + "!" + st->name);
+        let ra: unsigned long = API_TRACE ? rdptr(R[4]) : 0;
+        if (API_TRACE) con_log("[api] " + st->dll + "!" + st->name + " @0x" + hex(ra));
         API_LAST_IDX = idx;
         let ai = st->api;
         if (!API_LIST[ai].no_fn) API_FN = st->name;
         API_P = API_LIST[ai].p;
         v = API_LIST[ai].f();
+        if (API_TRACE) con_log("[ret] " + st->dll + "!" + st->name + " = 0x" + hex(v));
         nargs = API_LIST[ai].nargs;
     } else {
         let k = lower(st->dll) + "!" + st->name;

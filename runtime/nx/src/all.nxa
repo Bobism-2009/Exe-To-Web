@@ -17,6 +17,7 @@
 #include "w32kernel.nxa"
 #include "w32gui.nxa"
 #include "w32user.nxa"
+#include "w32gdip.nxa"
 #include "w32gl.nxa"
 #include "display.nxa"
 #include "w32misc.nxa"
