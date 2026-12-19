@@ -5,6 +5,7 @@
 #include <std/gfx>
 
 extern fn d9k_scale_nn(dst: *int, dw: int, dh: int, src: *int, sw: int, sh: int, xmap: *int): void;
+extern fn d9k_scale_bilinear(dst: *int, dw: int, dh: int, src: *int, sw: int, sh: int): void;
 
 let DISP_OPEN: bool = false;
 let DISP_W: int = 0;
@@ -138,8 +139,9 @@ fn disp_image_fit(gw: int, gh: int): int {
         for (x, gw) DISP_XMAP.push((int)((long)x * (long)w / (long)gw));
     }
     let comp = composite_frame(&w, &h);
-    if (comp) d9k_scale_nn(&DISP_SPX[0], gw, gh, &COMP_SURF[0], w, h, &DISP_XMAP[0]);
-    else d9k_scale_nn(&DISP_SPX[0], gw, gh, &WSURF[MAIN_HWND][0], w, h, &DISP_XMAP[0]);
+    let src_ptr = comp ? &COMP_SURF[0] : &WSURF[MAIN_HWND][0];
+    if (gw < w || gh < h) d9k_scale_bilinear(&DISP_SPX[0], gw, gh, src_ptr, w, h);
+    else d9k_scale_nn(&DISP_SPX[0], gw, gh, src_ptr, w, h, &DISP_XMAP[0]);
     let fresh = DISP_SIMG == 0 || gw != DISP_SW || gh != DISP_SH;
     DISP_SW = gw;
     DISP_SH = gh;

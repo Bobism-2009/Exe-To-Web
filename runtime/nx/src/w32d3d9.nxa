@@ -1474,6 +1474,53 @@ extern "C" void d9k_scale_nn(int* dst, int dw, int dh, int* src, int sw, int sh,
     }
 }
 
+// Host display fit: fixed-point bilinear filter for crisp downscaled UI text.
+extern "C" void d9k_scale_bilinear(int* dst, int dw, int dh, int* src, int sw, int sh) {
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    int maxx = sw - 1;
+    int maxy = sh - 1;
+    long long stepx = ((long long)sw << 16) / (long long)dw;
+    long long stepy = ((long long)sh << 16) / (long long)dh;
+    for (int y = 0; y < dh; y++) {
+        long long fy = ((long long)y * stepy) + (stepy >> 1) - 32768;
+        if (fy < 0) fy = 0;
+        int y0 = (int)(fy >> 16);
+        int wy = (int)((fy >> 8) & 255);
+        if (y0 >= maxy) { y0 = maxy; wy = 0; }
+        int y1 = y0 < maxy ? y0 + 1 : maxy;
+        int iwy = 256 - wy;
+        const int* r0 = src + y0 * sw;
+        const int* r1 = src + y1 * sw;
+        int* d = dst + y * dw;
+        long long fx = (stepx >> 1) - 32768;
+        for (int x = 0; x < dw; x++, fx += stepx) {
+            long long cfx = fx < 0 ? 0 : fx;
+            int x0 = (int)(cfx >> 16);
+            int wx = (int)((cfx >> 8) & 255);
+            if (x0 >= maxx) { x0 = maxx; wx = 0; }
+            int x1 = x0 < maxx ? x0 + 1 : maxx;
+            int iwx = 256 - wx;
+            int w00 = (iwx * iwy) >> 8;
+            int w10 = (wx * iwy) >> 8;
+            int w01 = (iwx * wy) >> 8;
+            int w11 = 256 - w00 - w10 - w01;
+            unsigned int c00 = (unsigned int)r0[x0];
+            unsigned int c10 = (unsigned int)r0[x1];
+            unsigned int c01 = (unsigned int)r1[x0];
+            unsigned int c11 = (unsigned int)r1[x1];
+            unsigned int rb = (((c00 & 0x00ff00ffu) * (unsigned int)w00
+                              + (c10 & 0x00ff00ffu) * (unsigned int)w10
+                              + (c01 & 0x00ff00ffu) * (unsigned int)w01
+                              + (c11 & 0x00ff00ffu) * (unsigned int)w11) >> 8) & 0x00ff00ffu;
+            unsigned int g  = (((c00 & 0x0000ff00u) * (unsigned int)w00
+                              + (c10 & 0x0000ff00u) * (unsigned int)w10
+                              + (c01 & 0x0000ff00u) * (unsigned int)w01
+                              + (c11 & 0x0000ff00u) * (unsigned int)w11) >> 8) & 0x0000ff00u;
+            d[x] = (int)(rb | g);
+        }
+    }
+}
+
 // Solid ColorFill / clear into a clipped rectangle.
 extern "C" void d9k_fill_rect(uint32_t* dst, int dw, int dh, int x0, int y0, int x1, int y1, uint32_t c) {
     if (x0 < 0) x0 = 0;

@@ -142,8 +142,8 @@ let MOUSE_X: int = 0;
 let MOUSE_Y: int = 0;
 let MOUSE_BTN: int = 0;
 let CURSOR_SHOWN: int = 0;
-let SCREEN_W: int = 1440;
-let SCREEN_H: int = 800;
+let SCREEN_W: int = 1264;
+let SCREEN_H: int = 720;
 let GUI_HEADLESS: bool = false;
 let GUI_CLOSE_AFTER: float = 0.0;
 let GUI_CLOSE_SENT: bool = false;
@@ -487,13 +487,25 @@ fn mark_dirty(h: unsigned long, erase: bool) {
 }
 
 fn post_msg(h: unsigned long, msg: unsigned long, wp: unsigned long, lp: unsigned long) {
+    let tid = win_alive(h) ? THREADS[WINS[h].thread].tid : cur_tid();
+    let t = (unsigned long)(long)(game_ms() + 1000000.0) & 0xffffffff;
+    // Coalesce consecutive WM_MOUSEMOVE messages for the same window/thread.
+    if (msg == 0x200 && len(MSGQ) > 0) {
+        let last = &MSGQ[len(MSGQ) - 1];
+        if (last.hwnd == h && last.msg == 0x200 && last.tid == tid) {
+            last.wp = wp;
+            last.lp = lp;
+            last.time = t;
+            return;
+        }
+    }
     let m: GMsg;
     m.hwnd = h;
     m.msg = msg;
     m.wp = wp;
     m.lp = lp;
-    m.tid = win_alive(h) ? THREADS[WINS[h].thread].tid : cur_tid();
-    m.time = (unsigned long)(long)(game_ms() + 1000000.0) & 0xffffffff;
+    m.tid = tid;
+    m.time = t;
     MSGQ.push(m);
 }
 
@@ -1483,11 +1495,17 @@ fn dib_load(b: unsigned long) {
     if (o.bits == 0) return;
     let w = o.w;
     let h = o.h;
+    if (w <= 0 || h <= 0) return;
     if (o.bpp == 32) {
+        let row_bytes = (unsigned long)(w * 4);
         for (y, h) {
             let row = o.topdown ? y : h - 1 - y;
             let p = o.bits + (unsigned long)(row * o.stride);
-            for (x, w) o.px[y * w + x] = (int)rd32(p + (unsigned long)(x * 4));
+            if (in_mem(p, row_bytes)) {
+                memcpy(&o.px[y * w], &MEM[p - MEM_BASE], (size_t)row_bytes);
+            } else {
+                for (x, w) o.px[y * w + x] = (int)rd32(p + (unsigned long)(x * 4));
+            }
         }
         return;
     }
@@ -1509,13 +1527,26 @@ fn dib_store(b: unsigned long) {
     if (o.bits == 0) return;
     let w = o.w;
     let h = o.h;
+    if (w <= 0 || h <= 0) return;
+    if (o.bpp == 32) {
+        let row_bytes = (unsigned long)(w * 4);
+        for (y, h) {
+            let row = o.topdown ? y : h - 1 - y;
+            let p = o.bits + (unsigned long)(row * o.stride);
+            if (in_mem(p, row_bytes)) {
+                memcpy(&MEM[p - MEM_BASE], &o.px[y * w], (size_t)row_bytes);
+            } else {
+                for (x, w) wr32(p + (unsigned long)(x * 4), (unsigned long)o.px[y * w + x]);
+            }
+        }
+        return;
+    }
     for (y, h) {
         let row = o.topdown ? y : h - 1 - y;
         let p = o.bits + (unsigned long)(row * o.stride);
         for (x, w) {
             let c = (unsigned long)o.px[y * w + x];
-            if (o.bpp == 32) wr32(p + (unsigned long)(x * 4), c);
-            else if (o.bpp == 24) {
+            if (o.bpp == 24) {
                 let q = p + (unsigned long)(x * 3);
                 wr8(q, c & 0xff);
                 wr8(q + 1, (c >> 8) & 0xff);
@@ -1561,44 +1592,73 @@ fn blit_px(src: *[]int, sw: int, sh: int, sx: int, sy: int, sww: int, shh: int, 
     let sx0 = sww < 0 ? sx + sww : sx;
     let sy0 = shh < 0 ? sy + shh : sy;
     let same = adw == asw && adh == ash;
+    let is_bmp = T_BMP != 0;
+    let dst_px = is_bmp ? &GOBJS[T_BMP].px : &WSURF[T_WIN];
+    // Fast path: unscaled, unflipped, opaque SRCCOPY.
+    if (same && !flipx && !flipy && transparent < 0 && (rop == 0xcc0020 || rop == 0)) {
+        let j0 = T_CY0 - y0; if (j0 < 0) j0 = 0;
+        let j1 = T_CY1 - y0; if (j1 > adh) j1 = adh;
+        if (sy0 + j0 < 0) j0 = -sy0;
+        if (sy0 + j1 > sh) j1 = sh - sy0;
+        let i0 = T_CX0 - x0; if (i0 < 0) i0 = 0;
+        let i1 = T_CX1 - x0; if (i1 > adw) i1 = adw;
+        if (sx0 + i0 < 0) i0 = -sx0;
+        if (sx0 + i1 > sw) i1 = sw - sx0;
+        let cnt = i1 - i0;
+        if (cnt <= 0 || j0 >= j1) return;
+        for (j in j0..<j1) {
+            let drow = (y0 + j) * T_W + (x0 + i0);
+            let srow = (sy0 + j) * sw + (sx0 + i0);
+            if (is_bmp) {
+                memcpy(&(*dst_px)[drow], &(*src)[srow], (size_t)(cnt * 4));
+            } else {
+                for (k, cnt) (*dst_px)[drow + k] = (*src)[srow + k] & 0xffffff;
+            }
+        }
+        return;
+    }
+    let mask = is_bmp ? (int)0xffffffff : (int)0xffffff;
     for (j, adh) {
         let ty = y0 + j;
         if (ty < T_CY0 || ty >= T_CY1) continue;
         let jj = flipy ? adh - 1 - j : j;
         let syy = sy0 + (same ? jj : jj * ash / adh);
         if (syy < 0 || syy >= sh) continue;
+        let drow = ty * T_W;
+        let srow = syy * sw;
         for (i, adw) {
             let tx = x0 + i;
             if (tx < T_CX0 || tx >= T_CX1) continue;
             let ii = flipx ? adw - 1 - i : i;
             let sxx = sx0 + (same ? ii : ii * asw / adw);
             if (sxx < 0 || sxx >= sw) continue;
-            let c = (*src)[syy * sw + sxx];
+            let c = (*src)[srow + sxx];
             if (transparent >= 0 && (c & 0xffffff) == (transparent & 0xffffff)) continue;
+            let di = drow + tx;
             if (rop == 0xcc0020 || rop == 0) {
-                tpx_set(tx, ty, c);
+                (*dst_px)[di] = c & mask;
             } else if (rop == 0x8800c6) {
-                tpx_set(tx, ty, tpx_get(tx, ty) & c);
+                (*dst_px)[di] = ((*dst_px)[di] & c) & mask;
             } else if (rop == 0xee0086) {
-                tpx_set(tx, ty, tpx_get(tx, ty) | c);
+                (*dst_px)[di] = ((*dst_px)[di] | c) & mask;
             } else if (rop == 0x660046) {
-                tpx_set(tx, ty, tpx_get(tx, ty) ^ c);
+                (*dst_px)[di] = ((*dst_px)[di] ^ c) & mask;
             } else if (rop == 0x330008) {
-                tpx_set(tx, ty, (~c) & 0xffffff);
+                (*dst_px)[di] = (~c) & 0xffffff;
             } else if (rop == 0x550009) {
-                tpx_set(tx, ty, (~tpx_get(tx, ty)) & 0xffffff);
+                (*dst_px)[di] = (~(*dst_px)[di]) & 0xffffff;
             } else if (rop == 0x42) {
-                tpx_set(tx, ty, 0);
+                (*dst_px)[di] = 0;
             } else if (rop == 0xff0062) {
-                tpx_set(tx, ty, 0xffffff);
+                (*dst_px)[di] = 0xffffff;
             } else if (rop == 0x440328) {
-                tpx_set(tx, ty, c & ((~tpx_get(tx, ty)) & 0xffffff));
+                (*dst_px)[di] = (c & ((~(*dst_px)[di]) & 0xffffff)) & mask;
             } else if (rop == 0x1100a6) {
-                tpx_set(tx, ty, (~(c | tpx_get(tx, ty))) & 0xffffff);
+                (*dst_px)[di] = (~(c | (*dst_px)[di])) & 0xffffff;
             } else if (rop == 0xbb0226) {
-                tpx_set(tx, ty, tpx_get(tx, ty) | ((~c) & 0xffffff));
+                (*dst_px)[di] = ((*dst_px)[di] | ((~c) & 0xffffff)) & mask;
             } else {
-                tpx_set(tx, ty, c);
+                (*dst_px)[di] = c & mask;
             }
         }
     }
@@ -1610,49 +1670,73 @@ fn blit_alpha_px(src: *[]int, sw: int, sh: int, sx: int, sy: int, sww: int, shh:
     let use_alpha = ((blendfn >> 24) & 1) != 0;
     if (sca == 0) return;
     let same = dw == sww && dh == shh;
+    let is_bmp = T_BMP != 0;
+    let dst_px = is_bmp ? &GOBJS[T_BMP].px : &WSURF[T_WIN];
+    let mask = is_bmp ? (int)0xffffffff : (int)0xffffff;
     for (j, dh) {
         let ty = dy + j;
         if (ty < T_CY0 || ty >= T_CY1) continue;
         let syy = sy + (same ? j : j * shh / dh);
         if (syy < 0 || syy >= sh) continue;
+        let drow = ty * T_W;
+        let srow = syy * sw;
         for (i, dw) {
             let tx = dx + i;
             if (tx < T_CX0 || tx >= T_CX1) continue;
             let sxx = sx + (same ? i : i * sww / dw);
             if (sxx < 0 || sxx >= sw) continue;
-            let sc = (unsigned int)(*src)[syy * sw + sxx];
-            let sr = (int)((sc >> 16) & 0xff);
-            let sg = (int)((sc >> 8) & 0xff);
-            let sb = (int)(sc & 0xff);
-            let dc = (unsigned int)tpx_get(tx, ty);
-            let dr = (int)((dc >> 16) & 0xff);
-            let dg = (int)((dc >> 8) & 0xff);
-            let db = (int)(dc & 0xff);
+            let sc = (unsigned int)(*src)[srow + sxx];
             if (use_alpha) {
                 let sa = (int)((sc >> 24) & 0xff);
                 if (sa == 0) continue;
+                let sr = (int)((sc >> 16) & 0xff);
+                let sg = (int)((sc >> 8) & 0xff);
+                let sb = (int)(sc & 0xff);
                 if (sca < 255) {
                     sr = (sr * sca) / 255;
                     sg = (sg * sca) / 255;
                     sb = (sb * sca) / 255;
                     sa = (sa * sca) / 255;
                 }
+                let dc = (unsigned int)(*dst_px)[drow + tx];
+                let dr = (int)((dc >> 16) & 0xff);
+                let dg = (int)((dc >> 8) & 0xff);
+                let db = (int)(dc & 0xff);
                 let inv = 255 - sa;
                 let or_ = sr + (dr * inv) / 255; if (or_ > 255) or_ = 255;
                 let og = sg + (dg * inv) / 255; if (og > 255) og = 255;
                 let ob = sb + (db * inv) / 255; if (ob > 255) ob = 255;
                 let da = (int)((dc >> 24) & 0xff);
                 let oa = sa + (da * inv) / 255; if (oa > 255) oa = 255;
-                tpx_set(tx, ty, (oa << 24) | (or_ << 16) | (og << 8) | ob);
+                (*dst_px)[drow + tx] = ((oa << 24) | (or_ << 16) | (og << 8) | ob) & mask;
             } else {
+                let sr = (int)((sc >> 16) & 0xff);
+                let sg = (int)((sc >> 8) & 0xff);
+                let sb = (int)(sc & 0xff);
+                let dc = (unsigned int)(*dst_px)[drow + tx];
+                let dr = (int)((dc >> 16) & 0xff);
+                let dg = (int)((dc >> 8) & 0xff);
+                let db = (int)(dc & 0xff);
                 let inv = 255 - sca;
                 let or_ = (sr * sca + dr * inv) / 255;
                 let og = (sg * sca + dg * inv) / 255;
                 let ob = (sb * sca + db * inv) / 255;
-                tpx_set(tx, ty, (0xff << 24) | (or_ << 16) | (og << 8) | ob);
+                (*dst_px)[drow + tx] = ((0xff << 24) | (or_ << 16) | (og << 8) | ob) & mask;
             }
         }
     }
+}
+
+// Resolve source DC backing surface without copying pixels.
+fn dc_src_ref(hdc: unsigned long, sbmp: *unsigned long, swin: *unsigned long, w: *int, h: *int, ox: *int, oy: *int): bool {
+    if (!dc_target(hdc)) return false;
+    *sbmp = T_BMP;
+    *swin = T_WIN;
+    *w = T_W;
+    *h = T_H;
+    *ox = T_OX;
+    *oy = T_OY;
+    return true;
 }
 
 // copy the source DC's pixels into a temporary slice

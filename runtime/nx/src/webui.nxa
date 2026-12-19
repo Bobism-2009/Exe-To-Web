@@ -86,7 +86,12 @@ EM_JS(void, nx_js_mouse_install, (), {
         if (r.width <= 0 || r.height <= 0) return;
         var x = Math.floor((e.clientX - r.left) * (Module.__nxfbw || r.width) / r.width);
         var y = Math.floor((e.clientY - r.top) * (Module.__nxfbh || r.height) / r.height);
-        Module.__nxmq.push(kind, x, y, e.buttons & 7);
+        var bs = e.buttons & 7;
+        if (kind === 2) {
+            var bit = e.button === 2 ? 2 : (e.button === 1 ? 4 : 1);
+            bs &= ~bit;
+        }
+        Module.__nxmq.push(kind, x, y, bs);
         if (Module.__nxmq.length > 4096) Module.__nxmq.splice(0, Module.__nxmq.length - 4096);
     };
     c.addEventListener("mousedown", function(e) { put(e, 1); }, true);
@@ -1735,8 +1740,8 @@ extern "C" void nx_jit_reset() {
 }
 }
 
-let const UI_W: int = 1024;
-let const UI_H: int = 768;
+let const UI_W: int = 1280;
+let const UI_H: int = 800;
 let const UI_BAR: int = 52;
 let const CON_CW: int = 8;
 let const CON_LH: int = 14;
@@ -2112,7 +2117,7 @@ fn ui_frame() {
     // Fast guest-only present path: avoid redrawing toolbar/console at 60 Hz
     // when only the guest framebuffer changed.
     let wgpu_on = wgpu_ready() && D3D_PRES > 0;
-    let chrome_iv = wgpu_on ? (CON_DIRTY ? 2000.0 : 10000.0) : 250.0;
+    let chrome_iv = wgpu_on ? (CON_DIRTY ? 2000.0 : 10000.0) : (CON_DIRTY ? 250.0 : 2000.0);
     let cur_mx = gfx.mouse_x();
     let cur_my = gfx.mouse_y();
     let bar_active = (cur_my > 0 && cur_my <= UI_BAR) && (cur_mx != UI_LAST_MX || cur_my != UI_LAST_MY || gfx.mouse("left") == 1);

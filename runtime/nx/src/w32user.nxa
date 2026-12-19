@@ -328,27 +328,47 @@ fn bitblt(dst: unsigned long, dx: int, dy: int, dw: int, dh: int, src: unsigned 
         dc_done();
         return;
     }
-    let px: []int;
+    let sbmp: unsigned long = 0;
+    let swin: unsigned long = 0;
     let w = 0;
     let h = 0;
     let ox = 0;
     let oy = 0;
-    if (!dc_pixels(src, &px, &w, &h, &ox, &oy)) return;
+    if (!dc_src_ref(src, &sbmp, &swin, &w, &h, &ox, &oy)) return;
     if (!dc_target(dst)) return;
-    blit_px(&px, w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, r, transparent);
+    if ((sbmp != 0 && sbmp == T_BMP) || (swin != 0 && swin == T_WIN)) {
+        let px: []int;
+        if (sbmp != 0) px = GOBJS[sbmp].px;
+        else px = WSURF[swin];
+        blit_px(&px, w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, r, transparent);
+    } else if (sbmp != 0) {
+        blit_px(&GOBJS[sbmp].px, w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, r, transparent);
+    } else {
+        blit_px(&WSURF[swin], w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, r, transparent);
+    }
     dc_done();
 }
 
 fn alpha_blend(dst: unsigned long, dx: int, dy: int, dw: int, dh: int, src: unsigned long, sx: int, sy: int, sw: int, sh: int, blendfn: unsigned long) {
     if (src == 0) return;
-    let px: []int;
+    let sbmp: unsigned long = 0;
+    let swin: unsigned long = 0;
     let w = 0;
     let h = 0;
     let ox = 0;
     let oy = 0;
-    if (!dc_pixels(src, &px, &w, &h, &ox, &oy)) return;
+    if (!dc_src_ref(src, &sbmp, &swin, &w, &h, &ox, &oy)) return;
     if (!dc_target(dst)) return;
-    blit_alpha_px(&px, w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, blendfn);
+    if ((sbmp != 0 && sbmp == T_BMP) || (swin != 0 && swin == T_WIN)) {
+        let px: []int;
+        if (sbmp != 0) px = GOBJS[sbmp].px;
+        else px = WSURF[swin];
+        blit_alpha_px(&px, w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, blendfn);
+    } else if (sbmp != 0) {
+        blit_alpha_px(&GOBJS[sbmp].px, w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, blendfn);
+    } else {
+        blit_alpha_px(&WSURF[swin], w, h, ox + sx, oy + sy, sw, sh, T_OX + dx, T_OY + dy, dw, dh, blendfn);
+    }
     dc_done();
 }
 
